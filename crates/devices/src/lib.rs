@@ -14,6 +14,7 @@ mod ioapic;
 mod hpet;
 mod fw_cfg;
 mod guest_ram;
+mod i8042;
 pub mod input;
 pub mod irq;
 mod manual_time;
@@ -49,6 +50,7 @@ pub use reset::{
 pub use manual_time::{ManualClock, ManualTimers};
 pub use fw_cfg::{FILE_FIRST_KEY, FW_CFG_BASE, FW_CFG_LEN, FwCfg, FwCfgBuilder, FwCfgError, KEY_FILE_DIR};
 pub use guest_ram::{GuestMemoryMapper, GuestRam};
+pub use i8042::{I8042, I8042_CMD_PORT, I8042_DATA_PORT, I8042_KBD_IRQ, I8042_MOUSE_IRQ};
 pub use sink::SharedBuffer;
 pub use timer_thread::{HostClock, TimerThread};
 pub use uart::{COM1_BASE, COM1_IRQ, COM1_LEN, Serial16550};
