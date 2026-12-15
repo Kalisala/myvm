@@ -8,6 +8,7 @@
 //! `RUST_LOG=devices=trace` to see unmapped port and MMIO accesses).
 
 mod boot;
+mod console;
 
 use std::process::ExitCode;
 

@@ -229,9 +229,11 @@ dependencies = [
 name = "myvm"
 version = "0.1.0"
 dependencies = [
+ "devices",
  "env_logger",
  "hv",
  "machine",
+ "windows",
 ]
 
 [[package]]

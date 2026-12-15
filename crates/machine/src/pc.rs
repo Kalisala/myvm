@@ -378,13 +378,14 @@ where
         self.mch.ecam_span()
     }
 
-    /// Run until a stop is requested or `timeout` elapses. Every vCPU starts at
-    /// once: vCPU 0 at the architectural reset state, the others waiting for SIPI.
+    /// Run until a stop is requested or `timeout` elapses (`None` waits
+    /// indefinitely until a stop event arrives). Every vCPU starts at once:
+    /// vCPU 0 at the architectural reset state, the others waiting for SIPI.
     ///
     /// Stops are processed here: on the first stop event every vCPU is cancelled and
     /// the cancel is repeated until each one has exited. Returns once all vCPU
     /// threads have finished.
-    pub fn run(&mut self, timeout: Duration) -> Result<PcOutcome> {
+    pub fn run(&mut self, timeout: Option<Duration>) -> Result<PcOutcome> {
         if self.started {
             return Err(Error::InvalidConfig("a PC machine runs only once; build a new one to boot again".into()));
         }
@@ -413,7 +414,7 @@ where
         let mut reason: Option<StopReason> = None;
         let mut reports: Vec<Option<VcpuReport>> = vec![None; count as usize];
         let mut finished = 0usize;
-        let deadline = started + timeout;
+        let deadline = timeout.and_then(|t| started.checked_add(t));
 
         thread::scope(|scope| {
             for (index, vcpu) in vcpus.into_iter().enumerate() {
@@ -421,12 +422,14 @@ where
                 scope.spawn(move || vcpu_thread(index as u32, vcpu, ctx));
             }
             while finished < reports.len() {
-                let wait = if reason.is_some() {
-                    RUN_POLL
-                } else {
-                    deadline.saturating_duration_since(Instant::now()).min(RUN_POLL)
+                let event = match (reason.as_ref(), deadline) {
+                    (None, None) => events.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                    (Some(_), _) => events.recv_timeout(RUN_POLL),
+                    (None, Some(dl)) => {
+                        events.recv_timeout(dl.saturating_duration_since(Instant::now()).min(RUN_POLL))
+                    }
                 };
-                match events.recv_timeout(wait) {
+                match event {
                     Ok(Event::Stop(r)) => {
                         reason.get_or_insert(r);
                     }
@@ -439,7 +442,10 @@ where
                     // `self.stop` keeps a sender alive, so the channel cannot disconnect.
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                if reason.is_none() && Instant::now() >= deadline {
+                if reason.is_none()
+                    && let Some(dl) = deadline
+                    && Instant::now() >= dl
+                {
                     reason = Some(StopReason::Timeout);
                 }
                 if reason.is_some() {
@@ -630,44 +636,115 @@ mod tests {
         assert_eq!(*ioapic.0.lock().unwrap(), [(2, true), (9, true)]);
     }
 
-    #[test]
-    fn ioapic_is_mapped_on_mmio_bus() {
-        use hv::IoHandler;
-        struct NullHv;
-        struct NullVm;
-        struct NullVcpu;
-        impl Hypervisor for NullHv {
-            type Vm = NullVm;
-            fn is_available() -> bool { true }
-            fn create_vm(&self, _cfg: &VmConfig) -> hv::Result<NullVm> { Ok(NullVm) }
-        }
-        impl Vm for NullVm {
-            type Vcpu = NullVcpu;
-            unsafe fn map_memory(&self, _: hv::Gpa, _: *mut u8, _: u64, _: MemFlags) -> hv::Result<()> { Ok(()) }
-            fn unmap_memory(&self, _: hv::Gpa, _: u64) -> hv::Result<()> { Ok(()) }
-            fn create_vcpu(&self, _: u32) -> hv::Result<NullVcpu> { unreachable!() }
-            fn cancel_vcpu(&self, _: u32) -> hv::Result<()> { Ok(()) }
-            fn query_dirty(&self, _: hv::Gpa, _: u64, _: &mut [u64]) -> hv::Result<()> { Ok(()) }
-        }
-        impl Vcpu for NullVcpu {
-            fn index(&self) -> u32 { 0 }
-            fn run(&mut self, _: &dyn hv::IoHandler) -> hv::Result<VcpuExit> { unreachable!() }
-            fn get_regs(&self) -> hv::Result<StandardRegs> { unreachable!() }
-            fn set_regs(&mut self, _: &StandardRegs) -> hv::Result<()> { Ok(()) }
-            fn get_sregs(&self) -> hv::Result<SpecialRegs> { unreachable!() }
-            fn set_sregs(&mut self, _: &SpecialRegs) -> hv::Result<()> { Ok(()) }
-        }
+    struct FakeHv;
+    struct FakeVm {
+        canceled: Arc<AtomicBool>,
+    }
+    struct FakeVcpu {
+        canceled: Arc<AtomicBool>,
+    }
 
+    impl Hypervisor for FakeHv {
+        type Vm = FakeVm;
+        fn is_available() -> bool {
+            true
+        }
+        fn create_vm(&self, _cfg: &VmConfig) -> hv::Result<FakeVm> {
+            Ok(FakeVm { canceled: Arc::new(AtomicBool::new(false)) })
+        }
+    }
+
+    impl Vm for FakeVm {
+        type Vcpu = FakeVcpu;
+        unsafe fn map_memory(&self, _: hv::Gpa, _: *mut u8, _: u64, _: MemFlags) -> hv::Result<()> {
+            Ok(())
+        }
+        fn unmap_memory(&self, _: hv::Gpa, _: u64) -> hv::Result<()> {
+            Ok(())
+        }
+        fn create_vcpu(&self, _: u32) -> hv::Result<FakeVcpu> {
+            Ok(FakeVcpu { canceled: Arc::clone(&self.canceled) })
+        }
+        fn cancel_vcpu(&self, _: u32) -> hv::Result<()> {
+            self.canceled.store(true, Ordering::Release);
+            Ok(())
+        }
+        fn query_dirty(&self, _: hv::Gpa, _: u64, _: &mut [u64]) -> hv::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Vcpu for FakeVcpu {
+        fn index(&self) -> u32 {
+            0
+        }
+        fn run(&mut self, _: &dyn hv::IoHandler) -> hv::Result<VcpuExit> {
+            while !self.canceled.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Ok(VcpuExit::Canceled)
+        }
+        fn get_regs(&self) -> hv::Result<StandardRegs> {
+            Ok(StandardRegs::default())
+        }
+        fn set_regs(&mut self, _: &StandardRegs) -> hv::Result<()> {
+            Ok(())
+        }
+        fn get_sregs(&self) -> hv::Result<SpecialRegs> {
+            Ok(SpecialRegs::default())
+        }
+        fn set_sregs(&mut self, _: &SpecialRegs) -> hv::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn fake_pc() -> (PcMachine<FakeHv>, StopHandle) {
         let fw = Firmware { code: vec![0; 4096], vars: vec![0; 4096] };
         let cfg = PcConfig { ram_bytes: 16 << 20, vcpus: 1, large_pages: false };
         let io = PcIo { serial: Box::new(io::sink()), debugcon: Box::new(io::sink()) };
         let (stop, events) = stop_channel();
-        let pc = PcMachine::new(&NullHv, cfg, &fw, io, stop, events).unwrap();
+        let pc = PcMachine::new(&FakeHv, cfg, &fw, io, stop.clone(), events).unwrap();
+        (pc, stop)
+    }
+
+    #[test]
+    fn ioapic_is_mapped_on_mmio_bus() {
+        use hv::IoHandler;
+        let (pc, _stop) = fake_pc();
 
         // Select IOAPIC VER register (index 1) at +0x00 and read it from +0x10.
         pc.bus().mmio_write(IOAPIC_BASE, &1u32.to_le_bytes());
         let mut ver = [0u8; 4];
         pc.bus().mmio_read(IOAPIC_BASE + 0x10, &mut ver);
         assert_eq!(u32::from_le_bytes(ver), 0x0017_0020);
+    }
+
+    #[test]
+    fn ecam_span_reflects_q35_pciexbar() {
+        use hv::IoHandler;
+        let (pc, _stop) = fake_pc();
+        assert_eq!(pc.ecam_span(), None);
+
+        // Select 00:00.0 offset 0x60 (PCIEXBAR) via 0xCF8 and enable 256 MiB ECAM at 0xE000_0000.
+        let addr = 0x8000_0000u32 | 0x60;
+        pc.bus().pio_write(0xCF8, &addr.to_le_bytes());
+        pc.bus().pio_write(0xCFC, &0xE000_0001u32.to_le_bytes());
+        assert_eq!(
+            pc.ecam_span(),
+            Some(devices::pci::Span { base: 0xE000_0000, len: 0x1000_0000 })
+        );
+    }
+
+    #[test]
+    fn run_without_timeout_stops_cleanly_on_request() {
+        let (mut pc, stop) = fake_pc();
+        let requester = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            stop.request(StopReason::Requested);
+        });
+        let outcome = pc.run(None).unwrap();
+        requester.join().unwrap();
+        assert_eq!(outcome.reason, StopReason::Requested);
+        assert_eq!(outcome.vcpus.len(), 1);
     }
 }

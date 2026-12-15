@@ -6,12 +6,14 @@
 use std::collections::VecDeque;
 #[cfg(windows)]
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use crate::console::{ConsoleRawGuard, INTERACTIVE_HINT, StdinForwarder};
 #[cfg(windows)]
 use machine::StatsSnapshot;
 #[cfg(windows)]
@@ -24,7 +26,9 @@ options:
   --firmware <dir>      directory with code.fd and vars.fd (required)
   --ram <size>          guest RAM, e.g. 512M or 2G (default 2G)
   --vcpus <n>           virtual CPUs, 1 to 255 (default 1)
-  --timeout <secs>      stop with failure after this many seconds (default 60)
+  -i, --interactive     forward stdin to COM1 (default when stdin is a terminal and --until is unset)
+  --no-interactive      disable stdin forwarding even in a terminal
+  --timeout <secs>      stop with failure after this many seconds (default 60, or none when interactive)
   --until <text>        stop with success when this text appears on the serial console
   --stats               print exit statistics at the end
   --debugcon <file|->   write port 0x402 output to a file, or to stderr with '-'
@@ -45,12 +49,34 @@ pub struct Options {
     pub firmware: PathBuf,
     pub ram_bytes: u64,
     pub vcpus: u32,
-    pub timeout: Duration,
+    pub timeout: Option<Duration>,
+    pub interactive: Option<bool>,
     pub stats: bool,
     pub debugcon: Option<String>,
     pub until: Option<String>,
     pub max_restarts: u32,
     pub large_pages: bool,
+}
+
+impl Options {
+    /// Resolve whether interactive stdin forwarding is enabled, given whether
+    /// host stdin is a terminal.
+    pub fn resolve_interactive(&self, stdin_is_terminal: bool) -> bool {
+        match self.interactive {
+            Some(v) => v,
+            None => self.until.is_none() && stdin_is_terminal,
+        }
+    }
+
+    /// Resolve the effective run timeout: explicit `--timeout` wins, otherwise
+    /// `None` in interactive mode and 60s in non-interactive mode.
+    pub fn resolve_timeout(&self, interactive: bool) -> Option<Duration> {
+        match self.timeout {
+            Some(t) => Some(t),
+            None if interactive => None,
+            None => Some(Duration::from_secs_f64(DEFAULT_TIMEOUT_SECS)),
+        }
+    }
 }
 
 /// Entry point for `myvm boot <args…>`.
@@ -74,7 +100,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut firmware = None;
     let mut ram_bytes = DEFAULT_RAM;
     let mut vcpus = 1u32;
-    let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
+    let mut timeout_secs: Option<f64> = None;
+    let mut interactive_flag = false;
+    let mut no_interactive_flag = false;
     let mut stats = false;
     let mut debugcon = None;
     let mut until = None;
@@ -94,12 +122,15 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--vcpus" => {
                 vcpus = value()?.parse().map_err(|_| "--vcpus needs a number".to_owned())?;
             }
+            "-i" | "--interactive" => interactive_flag = true,
+            "--no-interactive" => no_interactive_flag = true,
             "--timeout" => {
-                timeout_secs = value()?
+                let secs = value()?
                     .parse::<f64>()
                     .ok()
                     .filter(|s| s.is_finite() && *s > 0.0)
                     .ok_or_else(|| "--timeout needs a positive number of seconds".to_owned())?;
+                timeout_secs = Some(secs);
             }
             "--stats" => stats = true,
             "--debugcon" => debugcon = Some(value()?),
@@ -112,6 +143,17 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         }
     }
 
+    if interactive_flag && no_interactive_flag {
+        return Err("cannot pass both --interactive and --no-interactive".to_owned());
+    }
+    let interactive = if interactive_flag {
+        Some(true)
+    } else if no_interactive_flag {
+        Some(false)
+    } else {
+        None
+    };
+
     let firmware = firmware.ok_or_else(|| "--firmware is required".to_owned())?;
     if !(1..=255).contains(&vcpus) {
         return Err(format!("--vcpus {vcpus}: must be 1 to 255"));
@@ -119,12 +161,16 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     if until.as_deref() == Some("") {
         return Err("--until needs a non-empty text".to_owned());
     }
-    let timeout = Duration::try_from_secs_f64(timeout_secs).map_err(|e| format!("--timeout: {e}"))?;
+    let timeout = timeout_secs
+        .map(Duration::try_from_secs_f64)
+        .transpose()
+        .map_err(|e| format!("--timeout: {e}"))?;
     Ok(Options {
         firmware,
         ram_bytes,
         vcpus,
         timeout,
+        interactive,
         stats,
         debugcon,
         until,
@@ -170,13 +216,15 @@ impl Until {
     }
 }
 
-/// COM1's sink: stdout, with a flush after each newline and every [`FLUSH_EVERY`].
-/// When the `--until` text appears it records the time and asks the machine to stop.
+/// COM1's sink: stdout, with a flush after each newline and every [`FLUSH_EVERY`]
+/// (or on every write when interactive). When the `--until` text appears it
+/// records the time and asks the machine to stop.
 struct SerialOut {
     stop: StopHandle,
     until: Option<Until>,
     matched: Arc<OnceLock<Instant>>,
     last_flush: Instant,
+    flush_every_write: bool,
 }
 
 impl Write for SerialOut {
@@ -184,7 +232,7 @@ impl Write for SerialOut {
         {
             let mut out = io::stdout().lock();
             out.write_all(buf)?;
-            if buf.contains(&b'\n') || self.last_flush.elapsed() >= FLUSH_EVERY {
+            if self.flush_every_write || buf.contains(&b'\n') || self.last_flush.elapsed() >= FLUSH_EVERY {
                 out.flush()?;
                 self.last_flush = Instant::now();
             }
@@ -221,9 +269,18 @@ fn boot(opts: &Options) -> ExitCode {
         }
     };
 
+    let interactive = opts.resolve_interactive(io::stdin().is_terminal());
+    let timeout = opts.resolve_timeout(interactive);
+    let stdin_forwarder = if interactive {
+        eprintln!("{INTERACTIVE_HINT}");
+        Some(StdinForwarder::spawn(ConsoleRawGuard::new()))
+    } else {
+        None
+    };
+
     let mut restarts = 0u32;
     loop {
-        let attempt = match boot_once(&hv, opts, &firmware) {
+        let attempt = match boot_once(&hv, opts, &firmware, interactive, timeout, stdin_forwarder.as_ref()) {
             Ok(a) => a,
             Err(msg) => {
                 eprintln!("boot failed: {msg}");
@@ -236,7 +293,7 @@ fn boot(opts: &Options) -> ExitCode {
             eprintln!("guest reset; booting again ({restarts} of {})", opts.max_restarts);
             continue;
         }
-        return finish(opts, &attempt);
+        return finish(opts, interactive, &attempt);
     }
 }
 
@@ -259,7 +316,14 @@ struct Attempt {
 }
 
 #[cfg(windows)]
-fn boot_once(hv: &hv::whpx::Whpx, opts: &Options, firmware: &Firmware) -> Result<Attempt, String> {
+fn boot_once(
+    hv: &hv::whpx::Whpx,
+    opts: &Options,
+    firmware: &Firmware,
+    interactive: bool,
+    timeout: Option<Duration>,
+    stdin: Option<&StdinForwarder>,
+) -> Result<Attempt, String> {
     let (stop, events) = stop_channel();
     let matched = Arc::new(OnceLock::new());
     let serial = SerialOut {
@@ -270,6 +334,7 @@ fn boot_once(hv: &hv::whpx::Whpx, opts: &Options, firmware: &Firmware) -> Result
         }),
         matched: Arc::clone(&matched),
         last_flush: Instant::now(),
+        flush_every_write: interactive,
     };
     let debugcon: Box<dyn Write + Send> = match opts.debugcon.as_deref() {
         None => Box::new(io::sink()),
@@ -285,9 +350,17 @@ fn boot_once(hv: &hv::whpx::Whpx, opts: &Options, firmware: &Firmware) -> Result
         serial: Box::new(serial),
         debugcon,
     };
+    let stop_for_stdin = stop.clone();
     let mut pc = PcMachine::new(hv, config, firmware, io, stop, events).map_err(|e| e.to_string())?;
+    if let Some(stdin) = stdin {
+        stdin.set_target(Arc::downgrade(pc.serial()), stop_for_stdin);
+    }
     let run_started = Instant::now();
-    let outcome = pc.run(opts.timeout).map_err(|e| e.to_string())?;
+    let run_result = pc.run(timeout);
+    if let Some(stdin) = stdin {
+        stdin.clear_target();
+    }
+    let outcome = run_result.map_err(|e| e.to_string())?;
     let _ = io::stdout().flush();
 
     let stats = pc.stats();
@@ -303,7 +376,7 @@ fn boot_once(hv: &hv::whpx::Whpx, opts: &Options, firmware: &Firmware) -> Result
 
 /// Report an attempt and choose the exit code.
 #[cfg(windows)]
-fn finish(opts: &Options, attempt: &Attempt) -> ExitCode {
+fn finish(opts: &Options, interactive: bool, attempt: &Attempt) -> ExitCode {
     let reason = &attempt.outcome.reason;
     let success = match (&opts.until, attempt.matched) {
         (Some(text), Some(at)) => {
@@ -315,7 +388,7 @@ fn finish(opts: &Options, attempt: &Attempt) -> ExitCode {
             eprintln!("did not reach {text:?}: {reason}");
             false
         }
-        (None, _) => *reason == StopReason::PowerOff,
+        (None, _) => *reason == StopReason::PowerOff || (interactive && *reason == StopReason::Requested),
     };
 
     if !success || opts.stats {
@@ -373,7 +446,8 @@ mod tests {
         assert_eq!(o.firmware, PathBuf::from("firmware/ovmf"));
         assert_eq!(o.ram_bytes, 2 << 30);
         assert_eq!(o.vcpus, 1);
-        assert_eq!(o.timeout, Duration::from_secs(60));
+        assert_eq!(o.timeout, None);
+        assert_eq!(o.interactive, None);
         assert_eq!(o.until.as_deref(), Some("Shell>"));
         assert!(o.large_pages);
         assert_eq!(o.max_restarts, DEFAULT_RESTARTS);
@@ -383,16 +457,41 @@ mod tests {
     fn parses_every_option() {
         let o = parse(&args(&[
             "--firmware", "fw", "--ram", "512M", "--vcpus", "4", "--timeout", "2.5", "--stats",
-            "--debugcon", "-", "--max-restarts", "0", "--no-large-pages",
+            "--debugcon", "-", "--max-restarts", "0", "--no-large-pages", "-i",
         ]))
         .unwrap();
         assert_eq!(o.ram_bytes, 512 << 20);
         assert_eq!(o.vcpus, 4);
-        assert_eq!(o.timeout, Duration::from_millis(2500));
+        assert_eq!(o.timeout, Some(Duration::from_millis(2500)));
+        assert_eq!(o.interactive, Some(true));
         assert!(o.stats);
         assert_eq!(o.debugcon.as_deref(), Some("-"));
         assert_eq!(o.max_restarts, 0);
         assert!(!o.large_pages);
+    }
+
+    #[test]
+    fn resolves_interactive_and_timeout_defaults() {
+        let default_o = parse(&args(&["--firmware", "fw"])).unwrap();
+        assert!(default_o.resolve_interactive(true));
+        assert!(!default_o.resolve_interactive(false));
+        assert_eq!(default_o.resolve_timeout(true), None);
+        assert_eq!(default_o.resolve_timeout(false), Some(Duration::from_secs(60)));
+
+        let with_until = parse(&args(&["--firmware", "fw", "--until", "Shell>"])).unwrap();
+        assert!(!with_until.resolve_interactive(true));
+
+        let explicit_i = parse(&args(&["--firmware", "fw", "--interactive", "--until", "Shell>"])).unwrap();
+        assert!(explicit_i.resolve_interactive(false));
+        assert_eq!(explicit_i.resolve_timeout(true), None);
+
+        let explicit_short_i = parse(&args(&["--firmware", "fw", "-i", "--timeout", "30"])).unwrap();
+        assert!(explicit_short_i.resolve_interactive(false));
+        assert_eq!(explicit_short_i.resolve_timeout(true), Some(Duration::from_secs(30)));
+
+        let no_i = parse(&args(&["--firmware", "fw", "--no-interactive"])).unwrap();
+        assert!(!no_i.resolve_interactive(true));
+        assert_eq!(no_i.resolve_timeout(false), Some(Duration::from_secs(60)));
     }
 
     #[test]
@@ -402,6 +501,16 @@ mod tests {
         assert!(parse(&args(&["--firmware", "fw", "--timeout", "-1"])).is_err());
         assert!(parse(&args(&["--firmware", "fw", "--bogus"])).unwrap_err().contains("--bogus"));
         assert!(parse(&args(&["--firmware"])).unwrap_err().contains("needs a value"));
+        assert!(
+            parse(&args(&["--firmware", "fw", "--interactive", "--no-interactive"]))
+                .unwrap_err()
+                .contains("--no-interactive")
+        );
+        assert!(
+            parse(&args(&["--firmware", "fw", "-i", "--no-interactive"]))
+                .unwrap_err()
+                .contains("--no-interactive")
+        );
     }
 
     #[test]

@@ -78,7 +78,7 @@ mod ovmf {
         let io = PcIo { serial: Box::new(serial), debugcon: Box::new(io::sink()) };
         let cfg = PcConfig { ram_bytes: 512 << 20, vcpus: 1, large_pages: true };
         let mut pc = PcMachine::new(&hv, cfg, &fw, io, stop, events).unwrap();
-        let outcome = pc.run(TIMEOUT).unwrap();
+        let outcome = pc.run(Some(TIMEOUT)).unwrap();
         assert_eq!(
             pc.ecam_span(),
             Some(devices::pci::Span { base: pc.layout().ecam.base, len: pc.layout().ecam.len })
@@ -137,7 +137,7 @@ mod ovmf {
             }
         });
 
-        let outcome = pc.run(TIMEOUT).unwrap();
+        let outcome = pc.run(Some(TIMEOUT)).unwrap();
         drop(pc);
         let _ = driver.join();
         let output = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
