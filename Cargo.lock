@@ -9,6 +9,7 @@ dependencies = [
  "hv",
  "log",
  "thiserror",
+ "windows",
 ]
 
 [[package]]

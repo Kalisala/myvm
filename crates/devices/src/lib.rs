@@ -8,14 +8,21 @@
 mod bus;
 mod debugcon;
 pub mod irq;
+mod manual_time;
 pub mod pci;
+pub mod pit;
+pub mod rtc;
 mod sink;
+mod timer_agenda;
+mod timer_thread;
 pub mod time;
 mod uart;
 
 pub use bus::{Bus, BusError};
 pub use debugcon::{DEBUGCON_PORT, DebugCon};
+pub use manual_time::{ManualClock, ManualTimers};
 pub use sink::SharedBuffer;
+pub use timer_thread::{HostClock, TimerThread};
 pub use uart::{COM1_BASE, COM1_IRQ, COM1_LEN, Serial16550};
 
 /// A port-I/O device. `offset` is relative to the base port it was registered at.
