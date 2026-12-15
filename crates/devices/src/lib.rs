@@ -28,6 +28,7 @@ mod timer_agenda;
 mod timer_thread;
 pub mod time;
 mod uart;
+mod xhci;
 
 pub use acpi_pm::{
     AcpiPm, GPE0_EVENTS, GPE0_LEN, GPE0_OFFSET, PM_LEN, PM_TMR_LEN, PM_TMR_OFFSET,
@@ -54,6 +55,7 @@ pub use i8042::{I8042, I8042_CMD_PORT, I8042_DATA_PORT, I8042_KBD_IRQ, I8042_MOU
 pub use sink::SharedBuffer;
 pub use timer_thread::{HostClock, TimerThread};
 pub use uart::{COM1_BASE, COM1_IRQ, COM1_LEN, Serial16550};
+pub use xhci::{BAR0_SIZE as XHCI_BAR0_SIZE, DEFAULT_ADDRESS as XHCI_PCI_ADDRESS, Xhci};
 
 /// A port-I/O device. `offset` is relative to the base port it was registered at.
 /// `data.len()` is the access size; the bus never passes an access that

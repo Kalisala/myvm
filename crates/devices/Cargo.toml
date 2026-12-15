@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 hv.workspace = true
+usb.workspace = true
 log.workspace = true
 thiserror.workspace = true
 arc-swap = "1"

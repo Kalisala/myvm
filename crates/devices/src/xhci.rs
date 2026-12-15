@@ -1,0 +1,1296 @@
+//! Minimal PCI xHCI 1.1 host controller (`1B36:000D`, class `0C:03:30`).
+//!
+//! Supports 4 root hub ports (ports 1-2 USB 2.0, ports 3-4 USB 3.0), up to 16
+//! device slots, 32-byte contexts, Command/Transfer/Event rings with Link TRBs,
+//! control transfers on EP0, and asynchronous interrupt-IN transfers for
+//! [`usb::UsbDevice`] implementations such as [`usb::UsbTablet`].
+
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+use usb::{ControlResult, SetupPacket, UsbDevice};
+
+use crate::irq::IrqLine;
+use crate::pci::{
+    BarKind, BarSpec, ConfigSpace, Header, PciAddress, PciDevice, PciError, PciRoot, Region,
+    Type0Function,
+};
+use crate::{Bus, GuestRam, MmioDevice};
+
+pub const VENDOR_ID: u16 = 0x1B36;
+pub const DEVICE_ID: u16 = 0x000D;
+pub const REVISION: u8 = 0x01;
+/// Serial Bus Controller / USB / xHCI.
+pub const CLASS_CODE: u32 = 0x0C_03_30;
+pub const SUBSYSTEM_VENDOR_ID: u16 = 0x1AF4;
+pub const SUBSYSTEM_ID: u16 = 0x1100;
+/// Default PCI slot on bus 0 (`00:02.0`, INTA -> IOAPIC GSI 18).
+pub const DEFAULT_ADDRESS: PciAddress = PciAddress { bus: 0, device: 2, function: 0 };
+
+pub const BAR0_SIZE: u64 = 0x4000;
+pub const MAX_SLOTS: usize = 16;
+pub const MAX_PORTS: usize = 4;
+
+const CAP_LENGTH: u64 = 0x40;
+const OP_BASE: u64 = CAP_LENGTH;
+const PORT_BASE: u64 = OP_BASE + 0x400;
+const RT_BASE: u64 = 0x1000;
+#[cfg(test)]
+const IR0_BASE: u64 = RT_BASE + 0x20;
+const DB_BASE: u64 = 0x2000;
+
+// USBCMD / USBSTS bits.
+const USBCMD_RS: u32 = 1 << 0;
+const USBCMD_HCRST: u32 = 1 << 1;
+const USBCMD_INTE: u32 = 1 << 2;
+const USBSTS_HCH: u32 = 1 << 0;
+const USBSTS_EINT: u32 = 1 << 3;
+const USBSTS_PCD: u32 = 1 << 4;
+
+// PORTSC bits.
+const PORTSC_CCS: u32 = 1 << 0;
+const PORTSC_PED: u32 = 1 << 1;
+const PORTSC_PR: u32 = 1 << 4;
+const PORTSC_PLS_SHIFT: u32 = 5;
+const PORTSC_PLS_MASK: u32 = 0xF << PORTSC_PLS_SHIFT;
+const PORTSC_PP: u32 = 1 << 9;
+const PORTSC_SPEED_SHIFT: u32 = 10;
+const PORTSC_CSC: u32 = 1 << 17;
+const PORTSC_PEC: u32 = 1 << 18;
+const PORTSC_WRC: u32 = 1 << 19;
+const PORTSC_OCC: u32 = 1 << 20;
+const PORTSC_PRC: u32 = 1 << 21;
+const PORTSC_PLC: u32 = 1 << 22;
+const PORTSC_CEC: u32 = 1 << 23;
+const PORTSC_W1C_MASK: u32 =
+    PORTSC_CSC | PORTSC_PEC | PORTSC_WRC | PORTSC_OCC | PORTSC_PRC | PORTSC_PLC | PORTSC_CEC;
+
+const IMAN_IP: u32 = 1 << 0;
+const IMAN_IE: u32 = 1 << 1;
+
+// TRB types (xHCI 1.1 Table 6-91).
+const TRB_NORMAL: u32 = 1;
+const TRB_SETUP: u32 = 2;
+const TRB_DATA: u32 = 3;
+const TRB_STATUS: u32 = 4;
+const TRB_LINK: u32 = 6;
+const TRB_EVENT_DATA: u32 = 7;
+const TRB_NOOP: u32 = 8;
+const TRB_CMD_ENABLE_SLOT: u32 = 9;
+const TRB_CMD_DISABLE_SLOT: u32 = 10;
+const TRB_CMD_ADDRESS_DEVICE: u32 = 11;
+const TRB_CMD_CONFIGURE_EP: u32 = 12;
+const TRB_CMD_EVALUATE_CTX: u32 = 13;
+const TRB_CMD_RESET_EP: u32 = 14;
+const TRB_CMD_STOP_EP: u32 = 15;
+const TRB_CMD_SET_TR_DEQUEUE: u32 = 16;
+const TRB_CMD_RESET_DEVICE: u32 = 17;
+const TRB_CMD_NOOP: u32 = 23;
+const TRB_EVT_TRANSFER: u32 = 32;
+const TRB_EVT_CMD_COMPLETION: u32 = 33;
+const TRB_EVT_PORT_STATUS_CHANGE: u32 = 34;
+
+// Completion codes (xHCI 1.1 Table 6-90).
+const CC_SUCCESS: u32 = 1;
+const CC_STALL_ERROR: u32 = 6;
+const CC_NO_SLOTS_ERROR: u32 = 9;
+const CC_SLOT_NOT_ENABLED: u32 = 11;
+const CC_SHORT_PACKET: u32 = 13;
+const CC_TRB_ERROR: u32 = 5;
+
+const TRB_IOC: u32 = 1 << 5;
+const TRB_LINK_TC: u32 = 1 << 1;
+const MAX_RING_STEPS: usize = 512;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Trb {
+    param: u64,
+    status: u32,
+    control: u32,
+}
+
+impl Trb {
+    fn from_bytes(b: [u8; 16]) -> Self {
+        Self {
+            param: u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            status: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+            control: u32::from_le_bytes(b[12..16].try_into().unwrap()),
+        }
+    }
+
+    fn to_bytes(self) -> [u8; 16] {
+        let mut b = [0u8; 16];
+        b[0..8].copy_from_slice(&self.param.to_le_bytes());
+        b[8..12].copy_from_slice(&self.status.to_le_bytes());
+        b[12..16].copy_from_slice(&self.control.to_le_bytes());
+        b
+    }
+
+    fn cycle(self) -> bool {
+        self.control & 1 != 0
+    }
+
+    fn trb_type(self) -> u32 {
+        (self.control >> 10) & 0x3F
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct RingCursor {
+    dequeue: u64,
+    cycle: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ControlState {
+    setup: Option<SetupPacket>,
+    data_out: [u8; 256],
+    data_out_len: usize,
+    pending_result: Option<bool>,
+}
+
+impl Default for ControlState {
+    fn default() -> Self {
+        Self {
+            setup: None,
+            data_out: [0; 256],
+            data_out_len: 0,
+            pending_result: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct EndpointState {
+    enabled: bool,
+    ring: RingCursor,
+    ctrl: ControlState,
+}
+
+#[derive(Default)]
+struct SlotState {
+    enabled: bool,
+    port_idx: Option<usize>, // 0-based root hub port
+    output_ctx: u64,
+    endpoints: [EndpointState; 32],
+}
+
+struct PortState {
+    device: Option<Arc<dyn UsbDevice>>,
+    portsc: u32,
+}
+
+impl Default for PortState {
+    fn default() -> Self {
+        Self {
+            device: None,
+            portsc: PORTSC_PP | (5 << PORTSC_PLS_SHIFT), // powered, RxDetect
+        }
+    }
+}
+
+struct Interrupter {
+    iman: u32,
+    imod: u32,
+    erstsz: u32,
+    erstba: u64,
+    erdp: u64,
+    ring_base: u64,
+    ring_size: u32,
+    ring_idx: u32,
+    ring_cycle: bool,
+}
+
+impl Default for Interrupter {
+    fn default() -> Self {
+        Self {
+            iman: 0,
+            imod: 0,
+            erstsz: 0,
+            erstba: 0,
+            erdp: 0,
+            ring_base: 0,
+            ring_size: 0,
+            ring_idx: 0,
+            ring_cycle: true,
+        }
+    }
+}
+
+struct State {
+    usbcmd: u32,
+    usbsts: u32,
+    dnctrl: u32,
+    crcr: u64,
+    cmd_ring: RingCursor,
+    dcbaap: u64,
+    max_slots_en: usize,
+    mfindex: u32,
+    ir0: Interrupter,
+    ports: [PortState; MAX_PORTS],
+    slots: [SlotState; MAX_SLOTS + 1], // 1-based slot IDs
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            usbcmd: 0,
+            usbsts: USBSTS_HCH,
+            dnctrl: 0,
+            crcr: 0,
+            cmd_ring: RingCursor::default(),
+            dcbaap: 0,
+            max_slots_en: 0,
+            mfindex: 0,
+            ir0: Interrupter::default(),
+            ports: std::array::from_fn(|_| PortState::default()),
+            slots: std::array::from_fn(|_| SlotState::default()),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.usbcmd = 0;
+        self.usbsts = USBSTS_HCH;
+        self.dnctrl = 0;
+        self.crcr = 0;
+        self.cmd_ring = RingCursor::default();
+        self.dcbaap = 0;
+        self.max_slots_en = 0;
+        self.mfindex = 0;
+        self.ir0 = Interrupter::default();
+        for slot in &mut self.slots {
+            *slot = SlotState::default();
+        }
+        for port in &mut self.ports {
+            if let Some(dev) = &port.device {
+                dev.reset();
+                let spd = u32::from(dev.speed().xhci_port_speed_id());
+                port.portsc =
+                    PORTSC_PP | PORTSC_CCS | PORTSC_CSC | (7 << PORTSC_PLS_SHIFT) | (spd << PORTSC_SPEED_SHIFT);
+            } else {
+                port.portsc = PORTSC_PP | (5 << PORTSC_PLS_SHIFT);
+            }
+        }
+    }
+
+    fn irq_level(&self) -> bool {
+        (self.usbcmd & USBCMD_INTE != 0) && (self.ir0.iman & IMAN_IE != 0) && (self.ir0.iman & IMAN_IP != 0)
+    }
+
+    fn reload_erst(&mut self, ram: &dyn GuestRam) {
+        if self.ir0.erstsz == 0 || self.ir0.erstba == 0 {
+            self.ir0.ring_base = 0;
+            self.ir0.ring_size = 0;
+            return;
+        }
+        let mut entry = [0u8; 16];
+        if ram.read(self.ir0.erstba & !0x3F, &mut entry) {
+            self.ir0.ring_base = u64::from_le_bytes(entry[0..8].try_into().unwrap()) & !0x3F;
+            self.ir0.ring_size = u32::from_le_bytes(entry[8..12].try_into().unwrap()) & 0xFFFF;
+            self.ir0.ring_idx = 0;
+            self.ir0.ring_cycle = true;
+        }
+    }
+
+    fn push_event(&mut self, ram: &dyn GuestRam, trb: Trb) {
+        if self.ir0.ring_base == 0 || self.ir0.ring_size == 0 {
+            return;
+        }
+        let mut out = trb;
+        if self.ir0.ring_cycle {
+            out.control |= 1;
+        } else {
+            out.control &= !1;
+        }
+        let addr = self.ir0.ring_base + u64::from(self.ir0.ring_idx) * 16;
+        let _ = ram.write(addr, &out.to_bytes());
+        self.ir0.ring_idx += 1;
+        if self.ir0.ring_idx >= self.ir0.ring_size {
+            self.ir0.ring_idx = 0;
+            self.ir0.ring_cycle = !self.ir0.ring_cycle;
+        }
+        self.usbsts |= USBSTS_EINT;
+        self.ir0.iman |= IMAN_IP;
+    }
+
+    fn push_cmd_completion(&mut self, ram: &dyn GuestRam, cmd_gpa: u64, cc: u32, slot_id: u8) {
+        self.push_event(
+            ram,
+            Trb {
+                param: cmd_gpa,
+                status: cc << 24,
+                control: (TRB_EVT_CMD_COMPLETION << 10) | (u32::from(slot_id) << 24),
+            },
+        );
+    }
+
+    fn push_transfer_event(
+        &mut self,
+        ram: &dyn GuestRam,
+        trb_gpa: u64,
+        cc: u32,
+        residual: u32,
+        slot_id: u8,
+        dci: u8,
+    ) {
+        self.push_event(
+            ram,
+            Trb {
+                param: trb_gpa,
+                status: (cc << 24) | (residual & 0x00FF_FFFF),
+                control: (TRB_EVT_TRANSFER << 10)
+                    | (u32::from(dci) << 16)
+                    | (u32::from(slot_id) << 24),
+            },
+        );
+    }
+
+    fn push_port_change(&mut self, ram: &dyn GuestRam, port_1based: u8) {
+        self.usbsts |= USBSTS_PCD;
+        self.push_event(
+            ram,
+            Trb {
+                param: u64::from(port_1based) << 24,
+                status: CC_SUCCESS << 24,
+                control: TRB_EVT_PORT_STATUS_CHANGE << 10,
+            },
+        );
+    }
+
+    fn process_command_ring(&mut self, ram: &dyn GuestRam) {
+        if self.usbcmd & USBCMD_RS == 0 || self.cmd_ring.dequeue == 0 {
+            return;
+        }
+        for _ in 0..MAX_RING_STEPS {
+            let trb_gpa = self.cmd_ring.dequeue;
+            let mut raw = [0u8; 16];
+            if !ram.read(trb_gpa, &mut raw) {
+                break;
+            }
+            let trb = Trb::from_bytes(raw);
+            if trb.cycle() != self.cmd_ring.cycle {
+                break;
+            }
+            if trb.trb_type() == TRB_LINK {
+                self.cmd_ring.dequeue = trb.param & !0xF;
+                if trb.control & TRB_LINK_TC != 0 {
+                    self.cmd_ring.cycle = !self.cmd_ring.cycle;
+                }
+                continue;
+            }
+            self.cmd_ring.dequeue = self.cmd_ring.dequeue.wrapping_add(16);
+            self.handle_command(ram, trb_gpa, trb);
+        }
+    }
+
+    fn handle_command(&mut self, ram: &dyn GuestRam, trb_gpa: u64, trb: Trb) {
+        let slot_id = ((trb.control >> 24) & 0xFF) as usize;
+        match trb.trb_type() {
+            TRB_CMD_NOOP => {
+                self.push_cmd_completion(ram, trb_gpa, CC_SUCCESS, 0);
+            }
+            TRB_CMD_ENABLE_SLOT => {
+                let limit = self.max_slots_en.min(MAX_SLOTS);
+                if let Some(id) = (1..=limit).find(|&i| !self.slots[i].enabled) {
+                    self.slots[id] = SlotState { enabled: true, ..SlotState::default() };
+                    self.push_cmd_completion(ram, trb_gpa, CC_SUCCESS, id as u8);
+                } else {
+                    self.push_cmd_completion(ram, trb_gpa, CC_NO_SLOTS_ERROR, 0);
+                }
+            }
+            TRB_CMD_DISABLE_SLOT => {
+                if (1..=MAX_SLOTS).contains(&slot_id) && self.slots[slot_id].enabled {
+                    self.slots[slot_id] = SlotState::default();
+                    self.push_cmd_completion(ram, trb_gpa, CC_SUCCESS, slot_id as u8);
+                } else {
+                    self.push_cmd_completion(ram, trb_gpa, CC_SLOT_NOT_ENABLED, slot_id as u8);
+                }
+            }
+            TRB_CMD_ADDRESS_DEVICE => {
+                self.cmd_address_device(ram, trb_gpa, trb, slot_id);
+            }
+            TRB_CMD_CONFIGURE_EP => {
+                self.cmd_configure_ep(ram, trb_gpa, trb, slot_id);
+            }
+            TRB_CMD_EVALUATE_CTX => {
+                self.cmd_evaluate_ctx(ram, trb_gpa, trb, slot_id);
+            }
+            TRB_CMD_RESET_EP | TRB_CMD_STOP_EP => {
+                if (1..=MAX_SLOTS).contains(&slot_id) && self.slots[slot_id].enabled {
+                    self.push_cmd_completion(ram, trb_gpa, CC_SUCCESS, slot_id as u8);
+                } else {
+                    self.push_cmd_completion(ram, trb_gpa, CC_SLOT_NOT_ENABLED, slot_id as u8);
+                }
+            }
+            TRB_CMD_SET_TR_DEQUEUE => {
+                let dci = ((trb.control >> 16) & 0x1F) as usize;
+                if (1..=MAX_SLOTS).contains(&slot_id) && self.slots[slot_id].enabled && dci >= 1 {
+                    self.slots[slot_id].endpoints[dci].ring = RingCursor {
+                        dequeue: trb.param & !0xF,
+                        cycle: trb.param & 1 != 0,
+                    };
+                    self.push_cmd_completion(ram, trb_gpa, CC_SUCCESS, slot_id as u8);
+                } else {
+                    self.push_cmd_completion(ram, trb_gpa, CC_SLOT_NOT_ENABLED, slot_id as u8);
+                }
+            }
+            TRB_CMD_RESET_DEVICE => {
+                if (1..=MAX_SLOTS).contains(&slot_id) && self.slots[slot_id].enabled {
+                    if let Some(p) = self.slots[slot_id].port_idx
+                        && let Some(dev) = &self.ports[p].device
+                    {
+                        dev.reset();
+                    }
+                    self.push_cmd_completion(ram, trb_gpa, CC_SUCCESS, slot_id as u8);
+                } else {
+                    self.push_cmd_completion(ram, trb_gpa, CC_SLOT_NOT_ENABLED, slot_id as u8);
+                }
+            }
+            other => {
+                log::debug!("xhci: unsupported command TRB type {other}");
+                self.push_cmd_completion(ram, trb_gpa, CC_TRB_ERROR, slot_id as u8);
+            }
+        }
+    }
+
+    fn cmd_address_device(&mut self, ram: &dyn GuestRam, trb_gpa: u64, trb: Trb, slot_id: usize) {
+        if slot_id == 0 || slot_id > MAX_SLOTS || !self.slots[slot_id].enabled {
+            self.push_cmd_completion(ram, trb_gpa, CC_SLOT_NOT_ENABLED, slot_id as u8);
+            return;
+        }
+        let bsr = (trb.control >> 9) & 1 != 0;
+        let input_ctx = trb.param & !0xF;
+        let Some(output_ctx) = read_u64(ram, self.dcbaap + (slot_id as u64) * 8) else {
+            self.push_cmd_completion(ram, trb_gpa, CC_TRB_ERROR, slot_id as u8);
+            return;
+        };
+
+        // 32-byte contexts: Input Control at +0x00, Slot at +0x20, EP0 at +0x40.
+        let mut slot_ctx = [0u32; 8];
+        let mut ep0_ctx = [0u32; 8];
+        if !read_ctx(ram, input_ctx + 32, &mut slot_ctx) || !read_ctx(ram, input_ctx + 64, &mut ep0_ctx) {
+            self.push_cmd_completion(ram, trb_gpa, CC_TRB_ERROR, slot_id as u8);
+            return;
+        }
+
+        let root_port_1based = ((slot_ctx[1] >> 16) & 0xFF) as usize;
+        if root_port_1based == 0 || root_port_1based > MAX_PORTS {
+            self.push_cmd_completion(ram, trb_gpa, CC_TRB_ERROR, slot_id as u8);
+            return;
+        }
+
+        let tr_raw = u64::from(ep0_ctx[2]) | (u64::from(ep0_ctx[3]) << 32);
+        let ring = RingCursor { dequeue: tr_raw & !0xF, cycle: tr_raw & 1 != 0 };
+
+        // Output Slot Context: state = Default (1) if BSR else Addressed (2), address = slot_id.
+        let state_val = if bsr { 1u32 } else { 2u32 };
+        let dev_addr = if bsr { 0u32 } else { slot_id as u32 };
+        slot_ctx[3] = (state_val << 27) | (dev_addr & 0xFF);
+        // Output EP0 Context: EP State = Running (1).
+        ep0_ctx[0] = (ep0_ctx[0] & !0x7) | 1;
+
+        let _ = write_ctx(ram, output_ctx, &slot_ctx);
+        let _ = write_ctx(ram, output_ctx + 32, &ep0_ctx);
+
+        let slot = &mut self.slots[slot_id];
+        slot.port_idx = Some(root_port_1based - 1);
+        slot.output_ctx = output_ctx;
+        slot.endpoints[1] = EndpointState { enabled: true, ring, ctrl: ControlState::default() };
+
+        self.push_cmd_completion(ram, trb_gpa, CC_SUCCESS, slot_id as u8);
+    }
+
+    fn cmd_configure_ep(&mut self, ram: &dyn GuestRam, trb_gpa: u64, trb: Trb, slot_id: usize) {
+        if slot_id == 0 || slot_id > MAX_SLOTS || !self.slots[slot_id].enabled {
+            self.push_cmd_completion(ram, trb_gpa, CC_SLOT_NOT_ENABLED, slot_id as u8);
+            return;
+        }
+        let deconfigure = (trb.control >> 9) & 1 != 0;
+        let output_ctx = self.slots[slot_id].output_ctx;
+        if output_ctx == 0 {
+            self.push_cmd_completion(ram, trb_gpa, CC_TRB_ERROR, slot_id as u8);
+            return;
+        }
+
+        if deconfigure {
+            for dci in 2..32 {
+                self.slots[slot_id].endpoints[dci] = EndpointState::default();
+            }
+            let mut slot_ctx = [0u32; 8];
+            if read_ctx(ram, output_ctx, &mut slot_ctx) {
+                slot_ctx[3] = (slot_ctx[3] & !(0x1F << 27)) | (2 << 27); // Addressed
+                let _ = write_ctx(ram, output_ctx, &slot_ctx);
+            }
+            self.push_cmd_completion(ram, trb_gpa, CC_SUCCESS, slot_id as u8);
+            return;
+        }
+
+        let input_ctx = trb.param & !0xF;
+        let mut icc = [0u32; 8];
+        let mut in_slot = [0u32; 8];
+        if !read_ctx(ram, input_ctx, &mut icc) || !read_ctx(ram, input_ctx + 32, &mut in_slot) {
+            self.push_cmd_completion(ram, trb_gpa, CC_TRB_ERROR, slot_id as u8);
+            return;
+        }
+        let drop_flags = icc[0];
+        let add_flags = icc[1];
+
+        let mut out_slot = [0u32; 8];
+        let _ = read_ctx(ram, output_ctx, &mut out_slot);
+        out_slot[0] = in_slot[0];
+        out_slot[3] = (out_slot[3] & !(0x1F << 27)) | (3 << 27); // Configured
+        let _ = write_ctx(ram, output_ctx, &out_slot);
+
+        for dci in 2..32usize {
+            if drop_flags & (1 << dci) != 0 {
+                self.slots[slot_id].endpoints[dci] = EndpointState::default();
+                let _ = write_ctx(ram, output_ctx + (dci as u64) * 32, &[0u32; 8]);
+            }
+            if add_flags & (1 << dci) != 0 {
+                let mut ep_ctx = [0u32; 8];
+                if read_ctx(ram, input_ctx + ((1 + dci) as u64) * 32, &mut ep_ctx) {
+                    let tr_raw = u64::from(ep_ctx[2]) | (u64::from(ep_ctx[3]) << 32);
+                    self.slots[slot_id].endpoints[dci] = EndpointState {
+                        enabled: true,
+                        ring: RingCursor { dequeue: tr_raw & !0xF, cycle: tr_raw & 1 != 0 },
+                        ctrl: ControlState::default(),
+                    };
+                    ep_ctx[0] = (ep_ctx[0] & !0x7) | 1; // Running
+                    let _ = write_ctx(ram, output_ctx + (dci as u64) * 32, &ep_ctx);
+                }
+            }
+        }
+        self.push_cmd_completion(ram, trb_gpa, CC_SUCCESS, slot_id as u8);
+    }
+
+    fn cmd_evaluate_ctx(&mut self, ram: &dyn GuestRam, trb_gpa: u64, trb: Trb, slot_id: usize) {
+        if slot_id == 0 || slot_id > MAX_SLOTS || !self.slots[slot_id].enabled {
+            self.push_cmd_completion(ram, trb_gpa, CC_SLOT_NOT_ENABLED, slot_id as u8);
+            return;
+        }
+        let input_ctx = trb.param & !0xF;
+        let output_ctx = self.slots[slot_id].output_ctx;
+        let mut icc = [0u32; 8];
+        if read_ctx(ram, input_ctx, &mut icc) && output_ctx != 0 {
+            let add_flags = icc[1];
+            if add_flags & (1 << 1) != 0 {
+                let mut in_ep0 = [0u32; 8];
+                let mut out_ep0 = [0u32; 8];
+                if read_ctx(ram, input_ctx + 64, &mut in_ep0) && read_ctx(ram, output_ctx + 32, &mut out_ep0) {
+                    // Update Max Packet Size (bits 31:16 of dword 1).
+                    out_ep0[1] = (out_ep0[1] & 0x0000_FFFF) | (in_ep0[1] & 0xFFFF_0000);
+                    let _ = write_ctx(ram, output_ctx + 32, &out_ep0);
+                }
+            }
+        }
+        self.push_cmd_completion(ram, trb_gpa, CC_SUCCESS, slot_id as u8);
+    }
+
+    fn process_endpoint_ring(&mut self, ram: &dyn GuestRam, slot_id: usize, dci: usize) {
+        if self.usbcmd & USBCMD_RS == 0 || slot_id == 0 || slot_id > MAX_SLOTS || dci == 0 || dci >= 32 {
+            return;
+        }
+        if !self.slots[slot_id].enabled || !self.slots[slot_id].endpoints[dci].enabled {
+            return;
+        }
+        let Some(port_idx) = self.slots[slot_id].port_idx else {
+            return;
+        };
+        let Some(dev) = self.ports[port_idx].device.clone() else {
+            return;
+        };
+
+        for _ in 0..MAX_RING_STEPS {
+            let ring = self.slots[slot_id].endpoints[dci].ring;
+            if ring.dequeue == 0 {
+                break;
+            }
+            let trb_gpa = ring.dequeue;
+            let mut raw = [0u8; 16];
+            if !ram.read(trb_gpa, &mut raw) {
+                break;
+            }
+            let trb = Trb::from_bytes(raw);
+            if trb.cycle() != ring.cycle {
+                break;
+            }
+            match trb.trb_type() {
+                TRB_LINK => {
+                    let ep = &mut self.slots[slot_id].endpoints[dci];
+                    ep.ring.dequeue = trb.param & !0xF;
+                    if trb.control & TRB_LINK_TC != 0 {
+                        ep.ring.cycle = !ep.ring.cycle;
+                    }
+                }
+                TRB_NOOP => {
+                    self.slots[slot_id].endpoints[dci].ring.dequeue = trb_gpa.wrapping_add(16);
+                    if trb.control & TRB_IOC != 0 {
+                        self.push_transfer_event(ram, trb_gpa, CC_SUCCESS, 0, slot_id as u8, dci as u8);
+                    }
+                }
+                TRB_EVENT_DATA => {
+                    self.slots[slot_id].endpoints[dci].ring.dequeue = trb_gpa.wrapping_add(16);
+                    if trb.control & TRB_IOC != 0 {
+                        self.push_transfer_event(ram, trb.param, CC_SUCCESS, 0, slot_id as u8, dci as u8);
+                    }
+                }
+                TRB_SETUP if dci == 1 => {
+                    let setup = SetupPacket::from_le_bytes(trb.param.to_le_bytes());
+                    let ep = &mut self.slots[slot_id].endpoints[dci];
+                    ep.ring.dequeue = trb_gpa.wrapping_add(16);
+                    ep.ctrl = ControlState {
+                        setup: Some(setup),
+                        data_out: [0; 256],
+                        data_out_len: 0,
+                        pending_result: None,
+                    };
+                    if trb.control & TRB_IOC != 0 {
+                        self.push_transfer_event(ram, trb_gpa, CC_SUCCESS, 0, slot_id as u8, dci as u8);
+                    }
+                }
+                TRB_DATA if dci == 1 => {
+                    let len = (trb.status & 0x1_FFFF) as usize;
+                    let dir_in = (trb.control >> 16) & 1 != 0;
+                    let setup = self.slots[slot_id].endpoints[dci].ctrl.setup;
+                    self.slots[slot_id].endpoints[dci].ring.dequeue = trb_gpa.wrapping_add(16);
+                    let Some(setup) = setup else {
+                        self.push_transfer_event(ram, trb_gpa, CC_TRB_ERROR, len as u32, slot_id as u8, dci as u8);
+                        continue;
+                    };
+                    if dir_in {
+                        match dev.control_transfer(setup, &[]) {
+                            ControlResult::Data(bytes) => {
+                                let n = bytes.len().min(len);
+                                if n > 0 {
+                                    let _ = ram.write(trb.param, &bytes[..n]);
+                                }
+                                let residual = (len - n) as u32;
+                                let cc = if residual > 0 { CC_SHORT_PACKET } else { CC_SUCCESS };
+                                self.slots[slot_id].endpoints[dci].ctrl.pending_result = Some(true);
+                                if trb.control & TRB_IOC != 0 {
+                                    self.push_transfer_event(ram, trb_gpa, cc, residual, slot_id as u8, dci as u8);
+                                }
+                            }
+                            ControlResult::Ack => {
+                                self.slots[slot_id].endpoints[dci].ctrl.pending_result = Some(true);
+                                if trb.control & TRB_IOC != 0 {
+                                    self.push_transfer_event(ram, trb_gpa, CC_SUCCESS, len as u32, slot_id as u8, dci as u8);
+                                }
+                            }
+                            ControlResult::Stall => {
+                                self.slots[slot_id].endpoints[dci].ctrl.pending_result = Some(false);
+                                self.push_transfer_event(ram, trb_gpa, CC_STALL_ERROR, len as u32, slot_id as u8, dci as u8);
+                            }
+                        }
+                    } else {
+                        let ep = &mut self.slots[slot_id].endpoints[dci];
+                        let n = len.min(ep.ctrl.data_out.len());
+                        if n > 0 {
+                            let _ = ram.read(trb.param, &mut ep.ctrl.data_out[..n]);
+                        }
+                        ep.ctrl.data_out_len = n;
+                        if trb.control & TRB_IOC != 0 {
+                            self.push_transfer_event(ram, trb_gpa, CC_SUCCESS, 0, slot_id as u8, dci as u8);
+                        }
+                    }
+                }
+                TRB_STATUS if dci == 1 => {
+                    let ctrl = self.slots[slot_id].endpoints[dci].ctrl;
+                    self.slots[slot_id].endpoints[dci].ring.dequeue = trb_gpa.wrapping_add(16);
+                    self.slots[slot_id].endpoints[dci].ctrl = ControlState::default();
+                    let ok = match (ctrl.pending_result, ctrl.setup) {
+                        (Some(ok), _) => ok,
+                        (None, Some(setup)) => {
+                            !matches!(
+                                dev.control_transfer(setup, &ctrl.data_out[..ctrl.data_out_len]),
+                                ControlResult::Stall
+                            )
+                        }
+                        (None, None) => false,
+                    };
+                    let cc = if ok { CC_SUCCESS } else { CC_STALL_ERROR };
+                    if trb.control & TRB_IOC != 0 || !ok {
+                        self.push_transfer_event(ram, trb_gpa, cc, 0, slot_id as u8, dci as u8);
+                    }
+                }
+                TRB_NORMAL if dci >= 2 && dci % 2 == 1 => {
+                    let len = (trb.status & 0x1_FFFF) as usize;
+                    let ep_num = (dci >> 1) as u8;
+                    let Some(bytes) = dev.interrupt_in(ep_num, len) else {
+                        // No report ready yet; leave TRB parked until `kick_port` fires.
+                        break;
+                    };
+                    self.slots[slot_id].endpoints[dci].ring.dequeue = trb_gpa.wrapping_add(16);
+                    let n = bytes.len().min(len);
+                    if n > 0 {
+                        let _ = ram.write(trb.param, &bytes[..n]);
+                    }
+                    let residual = (len - n) as u32;
+                    let cc = if residual > 0 { CC_SHORT_PACKET } else { CC_SUCCESS };
+                    if trb.control & TRB_IOC != 0 || residual > 0 {
+                        self.push_transfer_event(ram, trb_gpa, cc, residual, slot_id as u8, dci as u8);
+                    }
+                }
+                other => {
+                    log::debug!("xhci: unsupported transfer TRB type {other} on slot {slot_id} dci {dci}");
+                    self.slots[slot_id].endpoints[dci].ring.dequeue = trb_gpa.wrapping_add(16);
+                    self.push_transfer_event(ram, trb_gpa, CC_TRB_ERROR, 0, slot_id as u8, dci as u8);
+                }
+            }
+        }
+    }
+
+    fn read_u32(&mut self, offset: u64) -> u32 {
+        match offset {
+            // Capability registers (0x0000..0x0040).
+            0x0000 => (0x0100 << 16) | (CAP_LENGTH as u32),
+            0x0004 => ((MAX_PORTS as u32) << 24) | (1 << 8) | (MAX_SLOTS as u32),
+            0x0008 => 4 << 4, // ERSTMax = 4 (16 segments), 0 scratchpad bufs
+            0x000C => 0,
+            0x0010 => (8 << 16) | 1, // xECP = 0x20 >> 2, AC64 = 1, CSZ = 0
+            0x0014 => DB_BASE as u32,
+            0x0018 => RT_BASE as u32,
+            0x001C => 0,
+            // Extended Cap 1: USB 2.0 Supported Protocol (ports 1..=2).
+            0x0020 => 0x0200_0402,
+            0x0024 => 0x2042_5355, // "USB "
+            0x0028 => (2 << 8) | 1,
+            0x002C => 0,
+            // Extended Cap 2: USB 3.0 Supported Protocol (ports 3..=4).
+            0x0030 => 0x0300_0002,
+            0x0034 => 0x2042_5355, // "USB "
+            0x0038 => (2 << 8) | 3,
+            0x003C => 0,
+            // Operational registers (0x0040..).
+            0x0040 => self.usbcmd,
+            0x0044 => self.usbsts,
+            0x0048 => 1, // PAGESIZE = 4 KiB
+            0x0054 => self.dnctrl,
+            0x0058 => (self.crcr as u32) & 0x3F, // CRR/RCS (pointer reads 0 per spec)
+            0x005C => 0,
+            0x0070 => self.dcbaap as u32,
+            0x0074 => (self.dcbaap >> 32) as u32,
+            0x0078 => self.max_slots_en as u32,
+            // Root hub port registers (0x0440..0x0480).
+            o if (PORT_BASE..PORT_BASE + (MAX_PORTS as u64) * 0x10).contains(&o) => {
+                let port = ((o - PORT_BASE) / 0x10) as usize;
+                let reg = (o - PORT_BASE) % 0x10;
+                if reg == 0 { self.ports[port].portsc } else { 0 }
+            }
+            // Runtime registers (0x1000..).
+            RT_BASE => {
+                self.mfindex = self.mfindex.wrapping_add(1) & 0x3FFF;
+                self.mfindex
+            }
+            0x1020 => self.ir0.iman,
+            0x1024 => self.ir0.imod,
+            0x1028 => self.ir0.erstsz,
+            0x1030 => self.ir0.erstba as u32,
+            0x1034 => (self.ir0.erstba >> 32) as u32,
+            0x1038 => self.ir0.erdp as u32,
+            0x103C => (self.ir0.erdp >> 32) as u32,
+            _ => 0,
+        }
+    }
+
+    fn write_u32(&mut self, ram: &dyn GuestRam, offset: u64, val: u32) {
+        match offset {
+            0x0040 => {
+                if val & USBCMD_HCRST != 0 {
+                    self.reset();
+                    return;
+                }
+                self.usbcmd = val & !USBCMD_HCRST;
+                if self.usbcmd & USBCMD_RS != 0 {
+                    self.usbsts &= !USBSTS_HCH;
+                } else {
+                    self.usbsts |= USBSTS_HCH;
+                }
+            }
+            0x0044 => {
+                // W1C bits: EINT, PCD.
+                self.usbsts &= !(val & (USBSTS_EINT | USBSTS_PCD));
+            }
+            0x0054 => self.dnctrl = val,
+            0x0058 => {
+                self.crcr = (self.crcr & 0xFFFF_FFFF_0000_0000) | u64::from(val);
+                self.cmd_ring.dequeue = self.crcr & !0x3F;
+                self.cmd_ring.cycle = self.crcr & 1 != 0;
+            }
+            0x005C => {
+                self.crcr = (self.crcr & 0x0000_0000_FFFF_FFFF) | (u64::from(val) << 32);
+                self.cmd_ring.dequeue = self.crcr & !0x3F;
+                self.cmd_ring.cycle = self.crcr & 1 != 0;
+            }
+            0x0070 => self.dcbaap = (self.dcbaap & 0xFFFF_FFFF_0000_0000) | u64::from(val & !0x3F),
+            0x0074 => self.dcbaap = (self.dcbaap & 0x0000_0000_FFFF_FFFF) | (u64::from(val) << 32),
+            0x0078 => self.max_slots_en = (val & 0xFF) as usize,
+            o if (PORT_BASE..PORT_BASE + (MAX_PORTS as u64) * 0x10).contains(&o) => {
+                let port_idx = ((o - PORT_BASE) / 0x10) as usize;
+                let reg = (o - PORT_BASE) % 0x10;
+                if reg == 0 {
+                    let port = &mut self.ports[port_idx];
+                    // W1C status-change bits.
+                    port.portsc &= !(val & PORTSC_W1C_MASK);
+                    // Writing 1 to PED disables the port.
+                    if val & PORTSC_PED != 0 {
+                        port.portsc &= !PORTSC_PED;
+                    }
+                    // Writing 1 to PR resets an attached device and transitions port to Enabled / U0.
+                    if val & PORTSC_PR != 0
+                        && let Some(dev) = &port.device
+                    {
+                        dev.reset();
+                        let spd = u32::from(dev.speed().xhci_port_speed_id());
+                        port.portsc = (port.portsc & !PORTSC_PLS_MASK)
+                            | PORTSC_PP
+                            | PORTSC_CCS
+                            | PORTSC_PED
+                            | PORTSC_PRC
+                            | (spd << PORTSC_SPEED_SHIFT);
+                        self.push_port_change(ram, (port_idx + 1) as u8);
+                    }
+                }
+            }
+            0x1020 => {
+                // IMAN: IP (bit 0) is W1C, IE (bit 1) is RW.
+                if val & IMAN_IP != 0 {
+                    self.ir0.iman &= !IMAN_IP;
+                }
+                self.ir0.iman = (self.ir0.iman & !IMAN_IE) | (val & IMAN_IE);
+            }
+            0x1024 => self.ir0.imod = val,
+            0x1028 => self.ir0.erstsz = val & 0xFFFF,
+            0x1030 => {
+                self.ir0.erstba = (self.ir0.erstba & 0xFFFF_FFFF_0000_0000) | u64::from(val & !0x3F);
+                self.reload_erst(ram);
+            }
+            0x1034 => {
+                self.ir0.erstba = (self.ir0.erstba & 0x0000_0000_FFFF_FFFF) | (u64::from(val) << 32);
+                self.reload_erst(ram);
+            }
+            0x1038 => {
+                let ehb_clear = val & (1 << 3) != 0;
+                let prev_ehb = self.ir0.erdp & (1 << 3);
+                self.ir0.erdp = (self.ir0.erdp & 0xFFFF_FFFF_0000_0000)
+                    | u64::from(val & !(1 << 3))
+                    | if ehb_clear { 0 } else { prev_ehb };
+            }
+            0x103C => {
+                self.ir0.erdp = (self.ir0.erdp & 0x0000_0000_FFFF_FFFF) | (u64::from(val) << 32);
+            }
+            o if (DB_BASE..DB_BASE + ((MAX_SLOTS + 1) as u64) * 4).contains(&o) => {
+                let db = ((o - DB_BASE) / 4) as usize;
+                if db == 0 {
+                    self.process_command_ring(ram);
+                } else {
+                    let dci = (val & 0xFF) as usize;
+                    self.process_endpoint_ring(ram, db, dci);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn read_u64(ram: &dyn GuestRam, gpa: u64) -> Option<u64> {
+    let mut b = [0u8; 8];
+    ram.read(gpa, &mut b).then(|| u64::from_le_bytes(b))
+}
+
+fn read_ctx(ram: &dyn GuestRam, gpa: u64, out: &mut [u32; 8]) -> bool {
+    let mut b = [0u8; 32];
+    if !ram.read(gpa, &mut b) {
+        return false;
+    }
+    for (slot, chunk) in out.iter_mut().zip(b.as_chunks::<4>().0) {
+        *slot = u32::from_le_bytes(*chunk);
+    }
+    true
+}
+
+fn write_ctx(ram: &dyn GuestRam, gpa: u64, ctx: &[u32; 8]) -> bool {
+    let mut b = [0u8; 32];
+    for (chunk, &word) in b.as_chunks_mut::<4>().0.iter_mut().zip(ctx) {
+        *chunk = word.to_le_bytes();
+    }
+    ram.write(gpa, &b)
+}
+
+struct XhciMmio {
+    state: Mutex<State>,
+    ram: Arc<dyn GuestRam>,
+    irq: Arc<dyn IrqLine>,
+}
+
+impl XhciMmio {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn kick_port(&self, port_idx: usize) {
+        let level = {
+            let mut st = self.lock();
+            let ram: &dyn GuestRam = &*self.ram;
+            for slot_id in 1..=MAX_SLOTS {
+                if st.slots[slot_id].enabled && st.slots[slot_id].port_idx == Some(port_idx) {
+                    for dci in (3..32).step_by(2) {
+                        if st.slots[slot_id].endpoints[dci].enabled {
+                            st.process_endpoint_ring(ram, slot_id, dci);
+                        }
+                    }
+                }
+            }
+            st.irq_level()
+        };
+        self.irq.set_level(level);
+    }
+}
+
+impl MmioDevice for XhciMmio {
+    fn read(&self, offset: u64, data: &mut [u8]) {
+        let mut st = self.lock();
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let cur = offset + pos as u64;
+            let aligned = cur & !3;
+            let val = st.read_u32(aligned).to_le_bytes();
+            let byte_off = (cur & 3) as usize;
+            let take = (4 - byte_off).min(data.len() - pos);
+            data[pos..pos + take].copy_from_slice(&val[byte_off..byte_off + take]);
+            pos += take;
+        }
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) {
+        let level = {
+            let mut st = self.lock();
+            let ram: &dyn GuestRam = &*self.ram;
+            let mut pos = 0usize;
+            while pos < data.len() {
+                let cur = offset + pos as u64;
+                let aligned = cur & !3;
+                if cur.is_multiple_of(4) && pos + 4 <= data.len() {
+                    let word = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+                    st.write_u32(ram, aligned, word);
+                    pos += 4;
+                } else {
+                    let mut bytes = st.read_u32(aligned).to_le_bytes();
+                    let byte_off = (cur & 3) as usize;
+                    let take = (4 - byte_off).min(data.len() - pos);
+                    bytes[byte_off..byte_off + take].copy_from_slice(&data[pos..pos + take]);
+                    st.write_u32(ram, aligned, u32::from_le_bytes(bytes));
+                    pos += take;
+                }
+            }
+            st.irq_level()
+        };
+        self.irq.set_level(level);
+    }
+}
+
+/// PCI xHCI 1.1 controller.
+pub struct Xhci {
+    mmio: Arc<XhciMmio>,
+}
+
+impl Xhci {
+    /// Create the xHCI controller and attach it to `root` at `addr` (typically
+    /// [`DEFAULT_ADDRESS`] = `00:02.0`).
+    pub fn new(
+        bus: Arc<Bus>,
+        root: &Arc<PciRoot>,
+        addr: PciAddress,
+        ram: Arc<dyn GuestRam>,
+        irq: Arc<dyn IrqLine>,
+    ) -> Result<Arc<Self>, PciError> {
+        let mut config = ConfigSpace::new(&Header {
+            vendor_id: VENDOR_ID,
+            device_id: DEVICE_ID,
+            revision: REVISION,
+            class_code: CLASS_CODE,
+            subsystem_vendor_id: SUBSYSTEM_VENDOR_ID,
+            subsystem_id: SUBSYSTEM_ID,
+            multifunction: false,
+        });
+        // Interrupt Pin (0x3D) = 1 (INTA).
+        config.define_register(0x3D, 1, 1, 0);
+        config
+            .define_bar(
+                0,
+                BarSpec { kind: BarKind::Mem64, size: BAR0_SIZE, prefetchable: false },
+            )
+            .expect("valid xHCI BAR0 spec");
+
+        let mmio = Arc::new(XhciMmio { state: Mutex::new(State::new()), ram, irq });
+        let mut func = Type0Function::new(bus, config);
+        func.bind_bar(0, Region::Mmio(Arc::clone(&mmio) as Arc<dyn MmioDevice>))
+            .expect("bind xHCI BAR0");
+        root.attach(addr, Arc::new(func) as Arc<dyn PciDevice>)?;
+        Ok(Arc::new(Self { mmio }))
+    }
+
+    /// Attach a [`UsbDevice`] to 1-based root hub port `port_1based` (`1..=4`).
+    pub fn attach_device(&self, port_1based: u8, dev: Arc<dyn UsbDevice>) {
+        assert!((1..=MAX_PORTS as u8).contains(&port_1based), "port {port_1based} out of range");
+        let port_idx = (port_1based - 1) as usize;
+        let weak: Weak<XhciMmio> = Arc::downgrade(&self.mmio);
+        dev.set_notify(Arc::new(move || {
+            if let Some(m) = weak.upgrade() {
+                m.kick_port(port_idx);
+            }
+        }));
+
+        let level = {
+            let mut st = self.mmio.lock();
+            let spd = u32::from(dev.speed().xhci_port_speed_id());
+            st.ports[port_idx].device = Some(dev);
+            st.ports[port_idx].portsc =
+                PORTSC_PP | PORTSC_CCS | PORTSC_CSC | (7 << PORTSC_PLS_SHIFT) | (spd << PORTSC_SPEED_SHIFT);
+            if st.usbcmd & USBCMD_RS != 0 {
+                st.push_port_change(&*self.mmio.ram, port_1based);
+            }
+            st.irq_level()
+        };
+        self.mmio.irq.set_level(level);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use usb::{HID_REPORT_DESCRIPTOR, UsbTablet};
+
+    use super::*;
+    use crate::pci::COMMAND_MEMORY;
+    use hv::IoHandler;
+
+    struct VecRam(Mutex<Vec<u8>>);
+    impl VecRam {
+        fn new(size: usize) -> Arc<Self> {
+            Arc::new(Self(Mutex::new(vec![0u8; size])))
+        }
+        fn write_bytes(&self, gpa: u64, data: &[u8]) {
+            let mut m = self.0.lock().unwrap();
+            m[gpa as usize..gpa as usize + data.len()].copy_from_slice(data);
+        }
+        fn read_bytes(&self, gpa: u64, len: usize) -> Vec<u8> {
+            let m = self.0.lock().unwrap();
+            m[gpa as usize..gpa as usize + len].to_vec()
+        }
+        fn write_trb(&self, gpa: u64, trb: Trb) {
+            self.write_bytes(gpa, &trb.to_bytes());
+        }
+        fn read_trb(&self, gpa: u64) -> Trb {
+            let b = self.read_bytes(gpa, 16);
+            Trb::from_bytes(b.try_into().unwrap())
+        }
+    }
+    impl GuestRam for VecRam {
+        fn read(&self, gpa: u64, buf: &mut [u8]) -> bool {
+            let m = self.0.lock().unwrap();
+            let Some(src) = m.get(gpa as usize..).and_then(|s| s.get(..buf.len())) else {
+                return false;
+            };
+            buf.copy_from_slice(src);
+            true
+        }
+        fn write(&self, gpa: u64, buf: &[u8]) -> bool {
+            let mut m = self.0.lock().unwrap();
+            let Some(dst) = m.get_mut(gpa as usize..).and_then(|s| s.get_mut(..buf.len())) else {
+                return false;
+            };
+            dst.copy_from_slice(buf);
+            true
+        }
+    }
+
+    struct LevelIrq(AtomicBool);
+    impl LevelIrq {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(AtomicBool::new(false)))
+        }
+        fn asserted(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+    impl IrqLine for LevelIrq {
+        fn set_level(&self, asserted: bool) {
+            self.0.store(asserted, Ordering::SeqCst);
+        }
+    }
+
+    fn rd32(bus: &Bus, addr: u64) -> u32 {
+        let mut b = [0u8; 4];
+        bus.mmio_read(addr, &mut b);
+        u32::from_le_bytes(b)
+    }
+    fn wr32(bus: &Bus, addr: u64, v: u32) {
+        bus.mmio_write(addr, &v.to_le_bytes());
+    }
+    fn wr64(bus: &Bus, addr: u64, v: u64) {
+        wr32(bus, addr, v as u32);
+        wr32(bus, addr + 4, (v >> 32) as u32);
+    }
+
+    #[test]
+    fn xhci_enumerates_usb_tablet_and_delivers_async_interrupt_in_report() {
+        let bus = Arc::new(Bus::new());
+        let root = PciRoot::new();
+        root.map_config_ports(&bus).unwrap();
+        let ram = VecRam::new(0x4_0000);
+        let irq = LevelIrq::new();
+
+        let xhci = Xhci::new(
+            Arc::clone(&bus),
+            &root,
+            DEFAULT_ADDRESS,
+            Arc::clone(&ram) as Arc<dyn GuestRam>,
+            Arc::clone(&irq) as Arc<dyn IrqLine>,
+        )
+        .unwrap();
+        let tablet = UsbTablet::new();
+        xhci.attach_device(1, Arc::clone(&tablet) as Arc<dyn UsbDevice>);
+
+        // Map xHCI BAR0 at 0x8200_0000 via PCI config mechanism #1.
+        let base = 0x8200_0000u64;
+        let cfg = |reg: u16| 0x8000_0000u32 | (2 << 11) | u32::from(reg & 0xFC);
+        bus.pio_write(0xCF8, &cfg(0x10).to_le_bytes());
+        bus.pio_write(0xCFC, &(base as u32).to_le_bytes());
+        bus.pio_write(0xCF8, &cfg(0x14).to_le_bytes());
+        bus.pio_write(0xCFC, &0u32.to_le_bytes());
+        bus.pio_write(0xCF8, &cfg(0x04).to_le_bytes());
+        bus.pio_write(0xCFC, &u32::from(COMMAND_MEMORY).to_le_bytes());
+
+        // 1. Reset controller and configure ERST, DCBAAP, CRCR, CONFIG, IMAN, RS|INTE.
+        wr32(&bus, base + OP_BASE, USBCMD_HCRST);
+        assert_eq!(rd32(&bus, base + OP_BASE) & USBCMD_HCRST, 0);
+
+        let dcbaa = 0x1000u64;
+        let cmd_ring = 0x2000u64;
+        let erst = 0x3000u64;
+        let evt_ring = 0x4000u64;
+        let out_ctx = 0x5000u64;
+        let in_ctx = 0x6000u64;
+        let ep0_ring = 0x7000u64;
+        let ep1_ring = 0x8000u64;
+        let dma_buf = 0x9000u64;
+
+        // ERST entry 0: base = evt_ring, size = 32 TRBs.
+        ram.write_bytes(erst, &evt_ring.to_le_bytes());
+        ram.write_bytes(erst + 8, &32u32.to_le_bytes());
+        wr32(&bus, base + IR0_BASE + 0x08, 1); // ERSTSZ = 1
+        wr64(&bus, base + IR0_BASE + 0x18, evt_ring); // ERDP
+        wr64(&bus, base + IR0_BASE + 0x10, erst); // ERSTBA
+        wr32(&bus, base + IR0_BASE, IMAN_IE); // enable interrupter 0
+
+        wr32(&bus, base + OP_BASE + 0x38, MAX_SLOTS as u32); // CONFIG
+        wr64(&bus, base + OP_BASE + 0x30, dcbaa);
+        wr64(&bus, base + OP_BASE + 0x18, cmd_ring | 1); // CRCR with RCS=1
+        wr32(&bus, base + OP_BASE, USBCMD_RS | USBCMD_INTE);
+
+        // 2. Port 1 must show connected Full-Speed device; issue Port Reset.
+        let psc = rd32(&bus, base + PORT_BASE);
+        assert_ne!(psc & PORTSC_CCS, 0);
+        wr32(&bus, base + PORT_BASE, PORTSC_PP | PORTSC_PR);
+        assert_ne!(rd32(&bus, base + PORT_BASE) & PORTSC_PED, 0);
+        assert!(irq.asserted(), "port status change event raises IRQ");
+        // Clear IMAN.IP -> IRQ deasserts.
+        wr32(&bus, base + IR0_BASE, IMAN_IE | IMAN_IP);
+        assert!(!irq.asserted());
+        let evt0 = ram.read_trb(evt_ring);
+        assert_eq!(evt0.trb_type(), TRB_EVT_PORT_STATUS_CHANGE);
+
+        // 3. Enable Slot command.
+        ram.write_trb(cmd_ring, Trb { param: 0, status: 0, control: (TRB_CMD_ENABLE_SLOT << 10) | 1 });
+        wr32(&bus, base + DB_BASE, 0);
+        let evt1 = ram.read_trb(evt_ring + 16);
+        assert_eq!(evt1.trb_type(), TRB_EVT_CMD_COMPLETION);
+        assert_eq!(evt1.status >> 24, CC_SUCCESS);
+        let slot_id = (evt1.control >> 24) & 0xFF;
+        assert_eq!(slot_id, 1);
+
+        // 4. Address Device (slot 1, port 1, EP0 ring at ep0_ring).
+        ram.write_bytes(dcbaa + 8, &out_ctx.to_le_bytes());
+        let mut slot_ctx = [0u32; 8];
+        slot_ctx[0] = 1 << 27; // Context Entries = 1
+        slot_ctx[1] = 1 << 16; // Root Hub Port = 1
+        let mut ep0_ctx = [0u32; 8];
+        ep0_ctx[1] = (64 << 16) | (4 << 3); // MaxPacketSize=64, Control EP
+        ep0_ctx[2] = (ep0_ring as u32) | 1; // DCS=1
+        write_ctx(&*ram, in_ctx + 32, &slot_ctx);
+        write_ctx(&*ram, in_ctx + 64, &ep0_ctx);
+        ram.write_trb(
+            cmd_ring + 16,
+            Trb { param: in_ctx, status: 0, control: (TRB_CMD_ADDRESS_DEVICE << 10) | (1 << 24) | 1 },
+        );
+        wr32(&bus, base + DB_BASE, 0);
+        let evt2 = ram.read_trb(evt_ring + 32);
+        assert_eq!(evt2.status >> 24, CC_SUCCESS);
+
+        // 5. EP0 control transfer: GET_DESCRIPTOR (HID Report Descriptor) + SET_CONFIGURATION(1).
+        let get_hid = u64::from_le_bytes([0x81, 0x06, 0x00, 0x22, 0x00, 0x00, 0x80, 0x00]);
+        ram.write_trb(ep0_ring, Trb { param: get_hid, status: 8, control: (TRB_SETUP << 10) | (1 << 6) | 1 });
+        ram.write_trb(
+            ep0_ring + 16,
+            Trb { param: dma_buf, status: 128, control: (TRB_DATA << 10) | (1 << 16) | TRB_IOC | 1 },
+        );
+        ram.write_trb(
+            ep0_ring + 32,
+            Trb { param: 0, status: 0, control: (TRB_STATUS << 10) | TRB_IOC | 1 },
+        );
+        wr32(&bus, base + DB_BASE + 4, 1); // Slot 1, DCI 1 (EP0)
+        assert_eq!(&ram.read_bytes(dma_buf, HID_REPORT_DESCRIPTOR.len()), HID_REPORT_DESCRIPTOR);
+
+        let set_cfg = u64::from_le_bytes([0x00, 0x09, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        ram.write_trb(ep0_ring + 48, Trb { param: set_cfg, status: 8, control: (TRB_SETUP << 10) | (1 << 6) | 1 });
+        ram.write_trb(
+            ep0_ring + 64,
+            Trb { param: 0, status: 0, control: (TRB_STATUS << 10) | (1 << 16) | TRB_IOC | 1 },
+        );
+        wr32(&bus, base + DB_BASE + 4, 1);
+        assert!(tablet.is_configured());
+
+        // 6. Configure Endpoint: add EP1 IN (DCI = 3, ring = ep1_ring).
+        let mut icc = [0u32; 8];
+        icc[1] = (1 << 0) | (1 << 3); // add Slot + DCI 3
+        slot_ctx[0] = 3 << 27; // Context Entries = 3
+        let mut ep1_ctx = [0u32; 8];
+        ep1_ctx[1] = (8 << 16) | (7 << 3); // MaxPacketSize=8, Interrupt IN
+        ep1_ctx[2] = (ep1_ring as u32) | 1;
+        write_ctx(&*ram, in_ctx, &icc);
+        write_ctx(&*ram, in_ctx + 32, &slot_ctx);
+        write_ctx(&*ram, in_ctx + 4 * 32, &ep1_ctx);
+        ram.write_trb(
+            cmd_ring + 32,
+            Trb { param: in_ctx, status: 0, control: (TRB_CMD_CONFIGURE_EP << 10) | (1 << 24) | 1 },
+        );
+        wr32(&bus, base + DB_BASE, 0);
+        let evt_cfg = ram.read_trb(evt_ring + 6 * 16);
+        assert_eq!(evt_cfg.trb_type(), TRB_EVT_CMD_COMPLETION);
+        assert_eq!(evt_cfg.status >> 24, CC_SUCCESS);
+
+        // 7. Queue Normal TRB on EP1 IN (DCI 3) before any mouse event -> parked.
+        wr32(&bus, base + IR0_BASE, IMAN_IE | IMAN_IP);
+        assert!(!irq.asserted());
+        let report_buf = 0xA000u64;
+        ram.write_trb(ep1_ring, Trb { param: report_buf, status: 8, control: (TRB_NORMAL << 10) | TRB_IOC | 1 });
+        wr32(&bus, base + DB_BASE + 4, 3); // Slot 1, DCI 3
+        assert!(!irq.asserted(), "no report yet, TRB stays parked");
+
+        // 8. Inject absolute tablet event -> asynchronously completes Normal TRB & asserts IRQ!
+        tablet.inject_abs(16384, 8192, 0b001, 1);
+        assert!(irq.asserted(), "tablet notify must complete Transfer Event and assert IRQ");
+        let report = ram.read_bytes(report_buf, 6);
+        assert_eq!(report, [0b001, 0x00, 0x40, 0x00, 0x20, 1]);
+        let evt_xfer = ram.read_trb(evt_ring + 7 * 16);
+        assert_eq!(evt_xfer.trb_type(), TRB_EVT_TRANSFER);
+        assert_eq!(evt_xfer.status >> 24, CC_SHORT_PACKET, "6 bytes into 8-byte buffer");
+        assert_eq!(evt_xfer.status & 0x00FF_FFFF, 2, "2 bytes residual");
+        assert_eq!((evt_xfer.control >> 16) & 0x1F, 3, "DCI 3");
+
+        // Acknowledge IMAN.IP -> IRQ deasserts.
+        wr32(&bus, base + IR0_BASE, IMAN_IE | IMAN_IP);
+        assert!(!irq.asserted());
+    }
+}
