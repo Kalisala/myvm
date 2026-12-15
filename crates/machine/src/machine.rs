@@ -76,13 +76,10 @@ impl<H: Hypervisor> Machine<H> {
         &mut self.memory
     }
 
+    /// The device bus. Ranges can be added, removed and moved through `&self`,
+    /// including while [`Machine::run_until_halt`] is running on another thread.
     pub fn bus(&self) -> &Bus {
         &self.bus
-    }
-
-    /// Register devices here before calling [`Machine::run_until_halt`].
-    pub fn bus_mut(&mut self) -> &mut Bus {
-        &mut self.bus
     }
 
     pub fn vm(&self) -> &H::Vm {
