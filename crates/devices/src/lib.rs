@@ -11,10 +11,15 @@ mod debugcon;
 mod ioapic;
 mod hpet;
 pub mod irq;
+mod manual_time;
 mod pic;
 pub mod pci;
+pub mod pit;
 mod reset;
+pub mod rtc;
 mod sink;
+mod timer_agenda;
+mod timer_thread;
 pub mod time;
 mod uart;
 
@@ -32,7 +37,9 @@ pub use reset::{
     FADT_RESET_REG_ADDRESS, FADT_RESET_VALUE, RST_CNT_PORT, ResetControl, RstCntPort,
     SYSTEM_CONTROL_A_PORT, SystemControlAPort,
 };
+pub use manual_time::{ManualClock, ManualTimers};
 pub use sink::SharedBuffer;
+pub use timer_thread::{HostClock, TimerThread};
 pub use uart::{COM1_BASE, COM1_IRQ, COM1_LEN, Serial16550};
 
 /// A port-I/O device. `offset` is relative to the base port it was registered at.
