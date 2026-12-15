@@ -14,3 +14,12 @@ thiserror.workspace = true
 
 [dev-dependencies]
 iced-x86.workspace = true
+
+# Large-page guest RAM (VirtualAlloc, MEM_LARGE_PAGES). Linked only on Windows.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }

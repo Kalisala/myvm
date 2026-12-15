@@ -54,12 +54,14 @@ impl<H: Hypervisor> Machine<H> {
             return Err(Error::InvalidConfig("at least one vCPU is required".into()));
         }
         let vm = hv.create_vm(&VmConfig { vcpu_count: cfg.vcpus, ..Default::default() })?;
-        let mut memory = GuestMemory::new(cfg.mem_bytes)?;
-        // SAFETY: `memory` is owned by the returned Machine, which drops `vm`
-        // before `memory` (field order), so the host mapping outlives every
-        // guest mapping of it. The mapping's address does not change when the
-        // Machine is moved.
-        unsafe { vm.map_memory(0, memory.host_ptr(), memory.len(), MemFlags::RWX)? };
+        let memory = GuestMemory::new(cfg.mem_bytes)?;
+        for (gpa, len, host) in memory.host_regions().collect::<Vec<_>>() {
+            // SAFETY: `memory` is owned by the returned Machine, which drops `vm`
+            // before `memory` (field order), so the host mapping outlives every
+            // guest mapping of it. The allocation's address does not change when
+            // the Machine is moved.
+            unsafe { vm.map_memory(gpa, host, len, MemFlags::RWX)? };
+        }
         Ok(Self { vm, memory, bus: Bus::new(), config: cfg })
     }
 

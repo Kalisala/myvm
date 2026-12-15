@@ -78,6 +78,7 @@ dependencies = [
  "log",
  "memmap2",
  "thiserror",
+ "windows",
 ]
 
 [[package]]

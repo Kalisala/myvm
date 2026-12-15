@@ -13,7 +13,7 @@ pub mod selftest;
 pub use acpi::{AcpiConfig, AcpiError, AcpiTables};
 pub use layout::{LayoutError, MemoryLayout};
 pub use machine::{Machine, MachineConfig, RunOutcome, VcpuOf};
-pub use memory::{GuestMemory, PAGE_SIZE};
+pub use memory::{AllocOptions, GuestMemory, PAGE_SIZE, RegionInfo};
 pub use stats::{ExitStats, StatsSnapshot};
 
 /// Errors from building or running a machine.

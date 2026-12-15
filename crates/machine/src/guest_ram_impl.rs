@@ -7,12 +7,11 @@ use devices::GuestRam;
 
 use crate::GuestMemory;
 
-// SAFETY: `GuestMemory` owns its mapping, and `MmapMut` is `Send + Sync`. The
-// extra field, `base`, is a pointer into that mapping and does not own it. It
-// is dereferenced only while the `GuestMemory` is alive, and the mapping does
-// not move. The `&self` methods below copy through `base` and create no Rust
-// references into the RAM, so sharing across threads is no less sound than
-// sharing the mapping itself.
+// SAFETY: `GuestMemory` owns its host allocations, and the pointers it keeps
+// into them are not owners. They are dereferenced only while the `GuestMemory`
+// is alive, and the allocations do not move. The `&self` methods below copy
+// through those pointers and create no Rust references into the RAM, so sharing
+// across threads is no less sound than sharing the allocations themselves.
 unsafe impl Send for GuestMemory {}
 // SAFETY: as for `Send` above.
 unsafe impl Sync for GuestMemory {}
@@ -22,23 +21,23 @@ unsafe impl Sync for GuestMemory {}
 /// on real hardware. Only the bounds check is exact.
 impl GuestRam for GuestMemory {
     fn read(&self, gpa: u64, buf: &mut [u8]) -> bool {
-        let Ok(range) = self.span(gpa, buf.len()) else {
+        let Some(src) = self.raw_span(gpa, buf.len()) else {
             return false;
         };
-        // SAFETY: `span` checked that `range` (of length `buf.len()`) lies inside the
-        // mapping, which `self` keeps alive. `buf` is an exclusive borrow that
-        // Rust code cannot have pointing into the RAM, so the ranges do not overlap.
-        unsafe { ptr::copy_nonoverlapping(self.base_ptr().add(range.start), buf.as_mut_ptr(), buf.len()) };
+        // SAFETY: `raw_span` checked that `buf.len()` bytes at `src` lie inside one
+        // allocation, which `self` keeps alive. `buf` is an exclusive borrow that Rust
+        // code cannot have pointing into the RAM, so the ranges do not overlap.
+        unsafe { ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), buf.len()) };
         true
     }
 
     fn write(&self, gpa: u64, buf: &[u8]) -> bool {
-        let Ok(range) = self.span(gpa, buf.len()) else {
+        let Some(dst) = self.raw_span(gpa, buf.len()) else {
             return false;
         };
-        // SAFETY: as for `read`. The destination is the RAM range `span` checked, and
+        // SAFETY: as for `read`. The destination is the RAM range `raw_span` checked, and
         // `buf` is a shared borrow that cannot point into the RAM mapping.
-        unsafe { ptr::copy_nonoverlapping(buf.as_ptr(), self.base_ptr().add(range.start), buf.len()) };
+        unsafe { ptr::copy_nonoverlapping(buf.as_ptr(), dst, buf.len()) };
         true
     }
 }
@@ -48,7 +47,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::PAGE_SIZE;
+    use crate::{AllocOptions, PAGE_SIZE};
 
     fn assert_send_sync<T: Send + Sync>() {}
 
@@ -110,5 +109,20 @@ mod tests {
         let mem = GuestMemory::new(PAGE_SIZE).unwrap();
         assert!(<GuestMemory as GuestRam>::write(&mem, PAGE_SIZE, &[]));
         assert!(<GuestMemory as GuestRam>::read(&mem, PAGE_SIZE, &mut []));
+    }
+
+    #[test]
+    fn dma_reaches_every_region_and_not_the_hole_between_them() {
+        let mem = GuestMemory::allocate(
+            &[(0, PAGE_SIZE), (0x1_0000_0000, PAGE_SIZE)],
+            AllocOptions::default(),
+        )
+        .unwrap();
+        assert!(<GuestMemory as GuestRam>::write(&mem, 0x1_0000_0000, b"hi"));
+        let mut buf = [0u8; 2];
+        assert!(<GuestMemory as GuestRam>::read(&mem, 0x1_0000_0000, &mut buf));
+        assert_eq!(&buf, b"hi");
+        assert!(!<GuestMemory as GuestRam>::write(&mem, PAGE_SIZE, &[1]), "hole is not RAM");
+        assert!(!<GuestMemory as GuestRam>::read(&mem, PAGE_SIZE - 1, &mut [0u8; 2]), "straddles the end");
     }
 }
