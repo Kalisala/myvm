@@ -17,7 +17,7 @@ pub use config::{BAR_COUNT, BarKind, BarSpec, COMMAND_IO, COMMAND_MEMORY, Config
 pub use ecam::PciEcam;
 pub use ich9::Ich9Lpc;
 pub use q35::Q35Mch;
-pub use region::{Region, Span};
+pub use region::{Region, Span, retarget};
 pub use root::{CONFIG_ADDRESS_PORT, CONFIG_DATA_PORT, PciError, PciRoot};
 pub use type0::Type0Function;
 

@@ -6,8 +6,10 @@
 //! and is then shared read-only with them as an [`hv::IoHandler`].
 
 mod acpi_pm;
+mod bochs_display;
 mod bus;
 mod debugcon;
+pub mod edid;
 mod ioapic;
 mod hpet;
 mod fw_cfg;
@@ -30,6 +32,10 @@ pub use acpi_pm::{
     AcpiPm, GPE0_EVENTS, GPE0_LEN, GPE0_OFFSET, PM_LEN, PM_TMR_LEN, PM_TMR_OFFSET,
     PM1A_CNT_LEN, PM1A_CNT_OFFSET, PM1A_EVT_LEN, PM1A_EVT_OFFSET, SLP_TYP_S3, SLP_TYP_S5,
     SLP_TYP_TABLE, SMI_EN_OFFSET, SMI_STS_OFFSET, SleepState,
+};
+pub use bochs_display::{
+    BAR2_SIZE as BOCHS_BAR2_SIZE, BochsDisplay, DEFAULT_ADDRESS as BOCHS_PCI_ADDRESS,
+    DEFAULT_VRAM_SIZE as BOCHS_DEFAULT_VRAM_SIZE, DirtyUpdate, DisplayMode,
 };
 pub use bus::{Bus, BusError};
 pub use debugcon::{DEBUGCON_PORT, DebugCon};
