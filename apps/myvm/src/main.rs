@@ -1,23 +1,32 @@
 //! MyVM command-line entry point.
 //!
-//! P0 commands:
-//! - `myvm caps`            report whether a hypervisor backend is usable
-//! - `myvm hello [--stats]` boot the built-in real-mode test guest
+//! - `myvm caps`                    report whether a hypervisor backend is usable
+//! - `myvm hello [--stats]`         boot the built-in real-mode test guest
+//! - `myvm boot --firmware <dir> …` boot OVMF on the PC platform (see `boot --help`)
+//!
+//! Logging goes to stderr through `env_logger`; set `RUST_LOG` (for example
+//! `RUST_LOG=devices=trace` to see unmapped port and MMIO accesses).
+
+mod boot;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: myvm <caps | hello [--stats]>";
+const USAGE: &str = "usage:\n  myvm caps\n  myvm hello [--stats]\n  myvm boot --firmware <dir> [options]   (myvm boot --help)";
 
 fn main() -> ExitCode {
+    env_logger::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["caps"] => caps(),
-        ["hello"] => hello(false),
-        ["hello", "--stats"] => hello(true),
-        _ => {
-            eprintln!("{USAGE}");
-            ExitCode::from(2)
-        }
+    match args.first().map(String::as_str) {
+        Some("boot") => boot::run(&args[1..]),
+        _ => match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["caps"] => caps(),
+            ["hello"] => hello(false),
+            ["hello", "--stats"] => hello(true),
+            _ => {
+                eprintln!("{USAGE}");
+                ExitCode::from(2)
+            }
+        },
     }
 }
 

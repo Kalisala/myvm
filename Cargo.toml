@@ -16,3 +16,4 @@ log = "0.4"
 memmap2 = "0.9"
 iced-x86 = { version = "1", default-features = false, features = ["std", "decoder"] }
 acpi_tables = "0.2"
+env_logger = "0.11"

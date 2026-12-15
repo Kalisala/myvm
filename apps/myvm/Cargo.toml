@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 hv.workspace = true
 machine.workspace = true
+env_logger.workspace = true

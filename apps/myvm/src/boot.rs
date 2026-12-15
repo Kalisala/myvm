@@ -1,0 +1,415 @@
+//! `myvm boot`: boot firmware on the PC platform and stream its COM1 console.
+//!
+//! Serial output goes to stdout. Diagnostics (per-vCPU state, exit statistics,
+//! boot time) go to stderr, so the console stays clean.
+
+use std::collections::VecDeque;
+#[cfg(windows)]
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use machine::StatsSnapshot;
+#[cfg(windows)]
+use machine::pc::{Firmware, PcConfig, PcIo, PcMachine, PcOutcome, stop_channel};
+use machine::pc::{StopHandle, StopReason};
+
+pub const USAGE: &str = "usage: myvm boot --firmware <dir> [options]
+
+options:
+  --firmware <dir>      directory with code.fd and vars.fd (required)
+  --ram <size>          guest RAM, e.g. 512M or 2G (default 2G)
+  --vcpus <n>           virtual CPUs, 1 to 255 (default 1)
+  --timeout <secs>      stop with failure after this many seconds (default 60)
+  --until <text>        stop with success when this text appears on the serial console
+  --stats               print exit statistics at the end
+  --debugcon <file|->   write port 0x402 output to a file, or to stderr with '-'
+  --max-restarts <n>    rebuild and boot again on guest reset, at most n times (default 3)
+  --no-large-pages      do not try large pages for guest RAM
+  RUST_LOG=trace        device trace logs (unmapped port and MMIO accesses) on stderr";
+
+/// Serial output is flushed at least this often while the guest writes.
+const FLUSH_EVERY: Duration = Duration::from_millis(100);
+
+const DEFAULT_RAM: u64 = 2 << 30;
+const DEFAULT_TIMEOUT_SECS: f64 = 60.0;
+const DEFAULT_RESTARTS: u32 = 3;
+
+/// Parsed `boot` options.
+#[derive(Debug, PartialEq)]
+pub struct Options {
+    pub firmware: PathBuf,
+    pub ram_bytes: u64,
+    pub vcpus: u32,
+    pub timeout: Duration,
+    pub stats: bool,
+    pub debugcon: Option<String>,
+    pub until: Option<String>,
+    pub max_restarts: u32,
+    pub large_pages: bool,
+}
+
+/// Entry point for `myvm boot <args…>`.
+pub fn run(args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let opts = match parse(args) {
+        Ok(opts) => opts,
+        Err(msg) => {
+            eprintln!("{msg}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    boot(&opts)
+}
+
+/// Parse `boot` arguments. Errors name the offending option.
+pub fn parse(args: &[String]) -> Result<Options, String> {
+    let mut firmware = None;
+    let mut ram_bytes = DEFAULT_RAM;
+    let mut vcpus = 1u32;
+    let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
+    let mut stats = false;
+    let mut debugcon = None;
+    let mut until = None;
+    let mut max_restarts = DEFAULT_RESTARTS;
+    let mut large_pages = true;
+
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut value = || {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{arg} needs a value"))
+        };
+        match arg.as_str() {
+            "--firmware" => firmware = Some(PathBuf::from(value()?)),
+            "--ram" => ram_bytes = parse_size(&value()?).map_err(|e| format!("--ram: {e}"))?,
+            "--vcpus" => {
+                vcpus = value()?.parse().map_err(|_| "--vcpus needs a number".to_owned())?;
+            }
+            "--timeout" => {
+                timeout_secs = value()?
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .ok_or_else(|| "--timeout needs a positive number of seconds".to_owned())?;
+            }
+            "--stats" => stats = true,
+            "--debugcon" => debugcon = Some(value()?),
+            "--until" => until = Some(value()?),
+            "--max-restarts" => {
+                max_restarts = value()?.parse().map_err(|_| "--max-restarts needs a number".to_owned())?;
+            }
+            "--no-large-pages" => large_pages = false,
+            other => return Err(format!("unknown option {other}")),
+        }
+    }
+
+    let firmware = firmware.ok_or_else(|| "--firmware is required".to_owned())?;
+    if !(1..=255).contains(&vcpus) {
+        return Err(format!("--vcpus {vcpus}: must be 1 to 255"));
+    }
+    if until.as_deref() == Some("") {
+        return Err("--until needs a non-empty text".to_owned());
+    }
+    let timeout = Duration::try_from_secs_f64(timeout_secs).map_err(|e| format!("--timeout: {e}"))?;
+    Ok(Options {
+        firmware,
+        ram_bytes,
+        vcpus,
+        timeout,
+        stats,
+        debugcon,
+        until,
+        max_restarts,
+        large_pages,
+    })
+}
+
+/// `512M`, `2G`, `4096K` or a plain byte count.
+pub fn parse_size(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    let (digits, scale) = if let Some(d) = text.strip_suffix(['k', 'K']) {
+        (d, 1u64 << 10)
+    } else if let Some(d) = text.strip_suffix(['m', 'M']) {
+        (d, 1 << 20)
+    } else if let Some(d) = text.strip_suffix(['g', 'G']) {
+        (d, 1 << 30)
+    } else {
+        (text, 1)
+    };
+    let n: u64 = digits.parse().map_err(|_| format!("'{text}' is not a size (try 512M or 2G)"))?;
+    n.checked_mul(scale).ok_or_else(|| format!("'{text}' is too large"))
+}
+
+/// Flags the serial console raises when the text the caller waits for appears.
+struct Until {
+    pattern: Vec<u8>,
+    /// The last `pattern.len()` bytes written.
+    window: VecDeque<u8>,
+}
+
+impl Until {
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        let mut matched = false;
+        for &b in bytes {
+            self.window.push_back(b);
+            if self.window.len() > self.pattern.len() {
+                self.window.pop_front();
+            }
+            matched |= self.window.len() == self.pattern.len() && self.window.iter().eq(self.pattern.iter());
+        }
+        matched
+    }
+}
+
+/// COM1's sink: stdout, with a flush after each newline and every [`FLUSH_EVERY`].
+/// When the `--until` text appears it records the time and asks the machine to stop.
+struct SerialOut {
+    stop: StopHandle,
+    until: Option<Until>,
+    matched: Arc<OnceLock<Instant>>,
+    last_flush: Instant,
+}
+
+impl Write for SerialOut {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        {
+            let mut out = io::stdout().lock();
+            out.write_all(buf)?;
+            if buf.contains(&b'\n') || self.last_flush.elapsed() >= FLUSH_EVERY {
+                out.flush()?;
+                self.last_flush = Instant::now();
+            }
+        }
+        if let Some(until) = &mut self.until
+            && until.feed(buf)
+        {
+            let _ = self.matched.set(Instant::now());
+            io::stdout().flush()?;
+            self.stop.request(StopReason::Requested);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::stdout().flush()
+    }
+}
+
+#[cfg(windows)]
+fn boot(opts: &Options) -> ExitCode {
+    let hv = match crate::backend() {
+        Ok(hv) => hv,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let firmware = match Firmware::load(&opts.firmware) {
+        Ok(fw) => fw,
+        Err(e) => {
+            eprintln!("firmware: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut restarts = 0u32;
+    loop {
+        let attempt = match boot_once(&hv, opts, &firmware) {
+            Ok(a) => a,
+            Err(msg) => {
+                eprintln!("boot failed: {msg}");
+                let _ = io::stdout().flush();
+                return ExitCode::FAILURE;
+            }
+        };
+        if attempt.outcome.reason == StopReason::Reset && restarts < opts.max_restarts {
+            restarts += 1;
+            eprintln!("guest reset; booting again ({restarts} of {})", opts.max_restarts);
+            continue;
+        }
+        return finish(opts, &attempt);
+    }
+}
+
+#[cfg(not(windows))]
+fn boot(_opts: &Options) -> ExitCode {
+    eprintln!("boot needs the WHPX backend, which exists on Windows only (KVM is planned)");
+    ExitCode::FAILURE
+}
+
+/// One boot of the machine, from build to stop.
+#[cfg(windows)]
+struct Attempt {
+    outcome: PcOutcome,
+    /// When the `--until` text was seen, if it was.
+    matched: Option<Instant>,
+    /// When `PcMachine::run` started, for the boot-time report.
+    run_started: Instant,
+    stats: Vec<StatsSnapshot>,
+    total: StatsSnapshot,
+}
+
+#[cfg(windows)]
+fn boot_once(hv: &hv::whpx::Whpx, opts: &Options, firmware: &Firmware) -> Result<Attempt, String> {
+    let (stop, events) = stop_channel();
+    let matched = Arc::new(OnceLock::new());
+    let serial = SerialOut {
+        stop: stop.clone(),
+        until: opts.until.as_ref().map(|text| Until {
+            pattern: text.as_bytes().to_vec(),
+            window: VecDeque::new(),
+        }),
+        matched: Arc::clone(&matched),
+        last_flush: Instant::now(),
+    };
+    let debugcon: Box<dyn Write + Send> = match opts.debugcon.as_deref() {
+        None => Box::new(io::sink()),
+        Some("-") => Box::new(io::stderr()),
+        Some(path) => Box::new(File::create(path).map_err(|e| format!("--debugcon {path}: {e}"))?),
+    };
+    let config = PcConfig {
+        ram_bytes: opts.ram_bytes,
+        vcpus: opts.vcpus,
+        large_pages: opts.large_pages,
+    };
+    let io = PcIo {
+        serial: Box::new(serial),
+        debugcon,
+    };
+    let mut pc = PcMachine::new(hv, config, firmware, io, stop, events).map_err(|e| e.to_string())?;
+    let run_started = Instant::now();
+    let outcome = pc.run(opts.timeout).map_err(|e| e.to_string())?;
+    let _ = io::stdout().flush();
+
+    let stats = pc.stats();
+    let per_vcpu = (0..opts.vcpus as usize).map(|i| stats.snapshot_vcpu(i)).collect();
+    Ok(Attempt {
+        outcome,
+        matched: matched.get().copied(),
+        run_started,
+        stats: per_vcpu,
+        total: stats.snapshot(),
+    })
+}
+
+/// Report an attempt and choose the exit code.
+#[cfg(windows)]
+fn finish(opts: &Options, attempt: &Attempt) -> ExitCode {
+    let reason = &attempt.outcome.reason;
+    let success = match (&opts.until, attempt.matched) {
+        (Some(text), Some(at)) => {
+            let secs = at.duration_since(attempt.run_started).as_secs_f64();
+            eprintln!("reached {text:?} after {secs:.3} s (vCPU run; the run took {:.3} s in all)", attempt.outcome.elapsed.as_secs_f64());
+            true
+        }
+        (Some(text), None) => {
+            eprintln!("did not reach {text:?}: {reason}");
+            false
+        }
+        (None, _) => *reason == StopReason::PowerOff,
+    };
+
+    if !success || opts.stats {
+        for report in &attempt.outcome.vcpus {
+            let s = &report.sregs;
+            let exit = report.last_exit.map_or_else(|| "none".to_owned(), |e| e.to_string());
+            eprintln!(
+                "vCPU {}: rip={:#x} cs={:#x} (base {:#x}) cr0={:#x} rflags={:#x} last exit {exit}{}",
+                report.index,
+                report.regs.rip,
+                s.cs.selector,
+                s.cs.base,
+                s.cr0,
+                report.regs.rflags,
+                report.error.as_deref().map(|e| format!(" error: {e}")).unwrap_or_default(),
+            );
+        }
+    }
+    if !success {
+        eprintln!("stopped: {reason}");
+    }
+    if opts.stats || !success {
+        eprintln!("exit statistics (all vCPUs):\n{}", attempt.total);
+        if attempt.stats.len() > 1 {
+            for (i, s) in attempt.stats.iter().enumerate() {
+                eprintln!("exit statistics, vCPU {i}:\n{s}");
+            }
+        }
+    }
+    if success { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn sizes_take_k_m_g_suffixes() {
+        assert_eq!(parse_size("2G"), Ok(2 << 30));
+        assert_eq!(parse_size("512m"), Ok(512 << 20));
+        assert_eq!(parse_size("4096K"), Ok(4096 << 10));
+        assert_eq!(parse_size("1234"), Ok(1234));
+        assert!(parse_size("G").is_err());
+        assert!(parse_size("2X").is_err());
+        assert!(parse_size("99999999999G").is_err());
+    }
+
+    #[test]
+    fn parses_the_documented_options_with_defaults() {
+        let o = parse(&args(&["--firmware", "firmware/ovmf", "--until", "Shell>"])).unwrap();
+        assert_eq!(o.firmware, PathBuf::from("firmware/ovmf"));
+        assert_eq!(o.ram_bytes, 2 << 30);
+        assert_eq!(o.vcpus, 1);
+        assert_eq!(o.timeout, Duration::from_secs(60));
+        assert_eq!(o.until.as_deref(), Some("Shell>"));
+        assert!(o.large_pages);
+        assert_eq!(o.max_restarts, DEFAULT_RESTARTS);
+    }
+
+    #[test]
+    fn parses_every_option() {
+        let o = parse(&args(&[
+            "--firmware", "fw", "--ram", "512M", "--vcpus", "4", "--timeout", "2.5", "--stats",
+            "--debugcon", "-", "--max-restarts", "0", "--no-large-pages",
+        ]))
+        .unwrap();
+        assert_eq!(o.ram_bytes, 512 << 20);
+        assert_eq!(o.vcpus, 4);
+        assert_eq!(o.timeout, Duration::from_millis(2500));
+        assert!(o.stats);
+        assert_eq!(o.debugcon.as_deref(), Some("-"));
+        assert_eq!(o.max_restarts, 0);
+        assert!(!o.large_pages);
+    }
+
+    #[test]
+    fn rejects_bad_input_with_a_reason() {
+        assert!(parse(&args(&["--vcpus", "1"])).unwrap_err().contains("--firmware"));
+        assert!(parse(&args(&["--firmware", "fw", "--vcpus", "0"])).unwrap_err().contains("1 to 255"));
+        assert!(parse(&args(&["--firmware", "fw", "--timeout", "-1"])).is_err());
+        assert!(parse(&args(&["--firmware", "fw", "--bogus"])).unwrap_err().contains("--bogus"));
+        assert!(parse(&args(&["--firmware"])).unwrap_err().contains("needs a value"));
+    }
+
+    #[test]
+    fn until_matches_text_split_across_writes() {
+        let mut u = Until { pattern: b"Shell>".to_vec(), window: VecDeque::new() };
+        assert!(!u.feed(b"UEFI Interactive Sh"));
+        assert!(!u.feed(b"ell v2\r\nShe"));
+        assert!(u.feed(b"ll>"));
+        assert!(!u.feed(b"x"), "the window moves on after the match");
+    }
+}
