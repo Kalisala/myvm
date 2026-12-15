@@ -118,7 +118,7 @@ pub(super) fn reg64(value: u64) -> WHV_REGISTER_VALUE {
 }
 
 /// Reads a register value as 64 bits.
-fn value_u64(value: &WHV_REGISTER_VALUE) -> u64 {
+pub(super) fn value_u64(value: &WHV_REGISTER_VALUE) -> u64 {
     // SAFETY: every member of WHV_REGISTER_VALUE is plain integer or integer-only data,
     // so reading `Reg64` is defined for any bit pattern.
     unsafe { value.Reg64 }

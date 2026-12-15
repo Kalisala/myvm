@@ -16,9 +16,10 @@ use log::debug;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::Hypervisor::{
     WHV_CAPABILITY, WHV_CAPABILITY_CODE, WHV_EMULATOR_CALLBACKS, WHV_EMULATOR_STATUS,
-    WHV_MAP_GPA_RANGE_FLAGS, WHV_PARTITION_HANDLE, WHV_PARTITION_PROPERTY_CODE, WHV_REGISTER_NAME,
-    WHV_REGISTER_VALUE, WHV_TRANSLATE_GVA_FLAGS, WHV_TRANSLATE_GVA_RESULT, WHV_VP_EXIT_CONTEXT,
-    WHV_X64_IO_PORT_ACCESS_CONTEXT, WHV_MEMORY_ACCESS_CONTEXT, WHvCapabilityCodeHypervisorPresent,
+    WHV_INTERRUPT_CONTROL, WHV_MAP_GPA_RANGE_FLAGS, WHV_PARTITION_HANDLE,
+    WHV_PARTITION_PROPERTY_CODE, WHV_REGISTER_NAME, WHV_REGISTER_VALUE, WHV_TRANSLATE_GVA_FLAGS,
+    WHV_TRANSLATE_GVA_RESULT, WHV_VP_EXIT_CONTEXT, WHV_X64_IO_PORT_ACCESS_CONTEXT,
+    WHV_MEMORY_ACCESS_CONTEXT, WHvCapabilityCodeHypervisorPresent,
 };
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -101,6 +102,19 @@ pub(super) type EmulatorTryMmioFn = unsafe extern "system" fn(
     *const WHV_MEMORY_ACCESS_CONTEXT,
     *mut WHV_EMULATOR_STATUS,
 ) -> HRESULT;
+/// `WHvRequestInterrupt(partition, control, control_size)`.
+pub(super) type RequestInterruptFn =
+    unsafe extern "system" fn(WHV_PARTITION_HANDLE, *const WHV_INTERRUPT_CONTROL, u32) -> HRESULT;
+/// `WHvGetVirtualProcessorState(partition, vp, state_type, buffer, size, written)`. The
+/// state type is a `WHV_VIRTUAL_PROCESSOR_STATE_TYPE`, passed as its i32 value.
+pub(super) type GetVirtualProcessorStateFn = unsafe extern "system" fn(
+    WHV_PARTITION_HANDLE,
+    u32,
+    i32,
+    *mut c_void,
+    u32,
+    *mut u32,
+) -> HRESULT;
 
 /// Looks up an export and reinterprets it as the given function pointer type.
 /// Defined before use: `macro_rules!` is textually scoped.
@@ -112,6 +126,18 @@ macro_rules! proc_as {
         // never unloaded, so the pointer stays valid.
         unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(raw) }
     }};
+}
+
+/// Like [`proc_as`], but evaluates to `None` when the export is missing. Used for
+/// functions that newer Windows builds added, so their absence is not fatal.
+macro_rules! proc_as_optional {
+    ($module:expr, $name:literal, $ty:ty) => {
+        get_proc($module, concat!($name, "\0")).ok().map(|raw| {
+            // SAFETY: as in `proc_as`: the export has the prototype `$ty` and the module is
+            // never unloaded.
+            unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(raw) }
+        })
+    };
 }
 
 /// The loaded WHPX entry points.
@@ -135,6 +161,12 @@ pub(super) struct Api {
     pub(super) emulator_destroy: EmulatorDestroyFn,
     pub(super) emulator_try_io: EmulatorTryIoFn,
     pub(super) emulator_try_mmio: EmulatorTryMmioFn,
+    /// `None` on Windows builds that predate `WHvRequestInterrupt`; the backend then
+    /// reports interrupt requests as unavailable instead of failing to load.
+    pub(super) request_interrupt: Option<RequestInterruptFn>,
+    /// `None` on Windows builds without `WHvGetVirtualProcessorState`. The emulated APIC's
+    /// registers can only be read through it (the register API refuses them).
+    pub(super) get_virtual_processor_state: Option<GetVirtualProcessorStateFn>,
 }
 
 /// Loaded once per process. A failed load is remembered too, so later calls do not
@@ -209,6 +241,12 @@ impl Api {
                 emulation,
                 "WHvEmulatorTryMmioEmulation",
                 EmulatorTryMmioFn
+            ),
+            request_interrupt: proc_as_optional!(platform, "WHvRequestInterrupt", RequestInterruptFn),
+            get_virtual_processor_state: proc_as_optional!(
+                platform,
+                "WHvGetVirtualProcessorState",
+                GetVirtualProcessorStateFn
             ),
         })
     }

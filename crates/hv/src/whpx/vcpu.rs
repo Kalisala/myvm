@@ -13,17 +13,22 @@ use windows::Win32::System::Hypervisor::{
     WHV_EMULATOR_STATUS, WHV_PARTITION_HANDLE, WHV_REGISTER_NAME, WHV_REGISTER_VALUE,
     WHV_RUN_VP_EXIT_CONTEXT, WHV_RUN_VP_EXIT_REASON, WHV_TRANSLATE_GVA_FLAGS,
     WHV_TRANSLATE_GVA_RESULT, WHV_TRANSLATE_GVA_RESULT_CODE, WHV_VP_EXIT_CONTEXT,
+    WHvRegisterInternalActivityState, WHvRegisterInterruptState, WHvRegisterPendingEvent,
+    WHvRegisterPendingInterruption,
     WHvRunVpExitReasonCanceled, WHvRunVpExitReasonInvalidVpRegisterValue,
     WHvRunVpExitReasonMemoryAccess, WHvRunVpExitReasonUnrecoverableException,
-    WHvRunVpExitReasonX64Cpuid, WHvRunVpExitReasonX64Halt, WHvRunVpExitReasonX64InterruptWindow,
-    WHvRunVpExitReasonX64IoPortAccess, WHvRunVpExitReasonX64MsrAccess, WHvX64RegisterRax,
-    WHvX64RegisterRbx, WHvX64RegisterRcx, WHvX64RegisterRdx, WHvX64RegisterRip,
+    WHvRunVpExitReasonX64ApicEoi, WHvRunVpExitReasonX64Cpuid, WHvRunVpExitReasonX64Halt,
+    WHvRunVpExitReasonX64InterruptWindow, WHvRunVpExitReasonX64IoPortAccess,
+    WHvRunVpExitReasonX64MsrAccess,
+    WHvX64RegisterDeliverabilityNotifications, WHvX64RegisterRax, WHvX64RegisterRbx,
+    WHvX64RegisterRcx, WHvX64RegisterRdx, WHvX64RegisterRflags, WHvX64RegisterRip,
 };
 use windows::core::HRESULT;
 
 use super::Partition;
 use super::api::{Api, check, hr_code};
 use super::convert::{self, RegValues};
+use super::interrupt;
 use crate::{Error, IoHandler, Result, SpecialRegs, StandardRegs, Vcpu, VcpuExit};
 
 // Exit reasons, as upper-case names so they can be used as match patterns.
@@ -32,10 +37,36 @@ const EXIT_MEMORY: WHV_RUN_VP_EXIT_REASON = WHvRunVpExitReasonMemoryAccess;
 const EXIT_HALT: WHV_RUN_VP_EXIT_REASON = WHvRunVpExitReasonX64Halt;
 const EXIT_CANCELED: WHV_RUN_VP_EXIT_REASON = WHvRunVpExitReasonCanceled;
 const EXIT_INTERRUPT_WINDOW: WHV_RUN_VP_EXIT_REASON = WHvRunVpExitReasonX64InterruptWindow;
+const EXIT_APIC_EOI: WHV_RUN_VP_EXIT_REASON = WHvRunVpExitReasonX64ApicEoi;
 const EXIT_UNRECOVERABLE: WHV_RUN_VP_EXIT_REASON = WHvRunVpExitReasonUnrecoverableException;
 const EXIT_INVALID_VP_STATE: WHV_RUN_VP_EXIT_REASON = WHvRunVpExitReasonInvalidVpRegisterValue;
 const EXIT_CPUID: WHV_RUN_VP_EXIT_REASON = WHvRunVpExitReasonX64Cpuid;
 const EXIT_MSR: WHV_RUN_VP_EXIT_REASON = WHvRunVpExitReasonX64MsrAccess;
+
+/// Registers read by `ready_for_extint`: RFLAGS, interrupt shadow, pending interruption,
+/// pending event.
+const READY_NAMES: [WHV_REGISTER_NAME; 4] = [
+    WHvX64RegisterRflags,
+    WHvRegisterInterruptState,
+    WHvRegisterPendingInterruption,
+    WHvRegisterPendingEvent,
+];
+
+/// `WHvVirtualProcessorStateTypeInterruptControllerState2`: the emulated local APIC's
+/// state, as an array of 32-bit words.
+///
+/// The SDK does not document this layout for x64, so the word indices below were found
+/// by experiment: SVR (0x1FF after the guest writes it, 0xFF at reset) is word 4, and the
+/// LVT entries are words 32-37 in the order timer, thermal, PMC, LINT0, LINT1, error
+/// (LINT0 is word 35 and changes from 0x10000 to 0x700 when the guest writes it). The
+/// tests `extint_is_refused_until_lint0_is_unmasked_extint` and
+/// `extint_with_local_apic_waits_for_interrupt_window` check both values.
+const APIC_STATE_TYPE: i32 = 0x1000;
+const APIC_SVR_WORD: usize = 4;
+const APIC_LINT0_WORD: usize = 35;
+/// Buffer size for the whole state: WHPX returns WHV_E_INSUFFICIENT_BUFFER for less (4 KiB
+/// is what it reports).
+const APIC_STATE_WORDS: usize = 4096 / 4;
 
 /// `EmulationSuccessful` is bit 0 of `WHV_EMULATOR_STATUS`.
 const EMULATION_SUCCESSFUL: u32 = 1;
@@ -54,6 +85,8 @@ pub struct WhpxVcpu {
     emulator: *mut c_void,
     /// Exit context filled in by `WHvRunVirtualProcessor`.
     exit: WHV_RUN_VP_EXIT_CONTEXT,
+    /// Whether the interrupt-window notification is currently armed in the hypervisor.
+    window_armed: bool,
 }
 
 // SAFETY: `emulator` is an opaque WHPX handle that is not bound to a thread. It is only
@@ -113,6 +146,7 @@ impl WhpxVcpu {
             index,
             emulator: null_mut(),
             exit: zeroed_exit(),
+            window_armed: false,
         };
         let mut emulator: *mut c_void = null_mut();
         // SAFETY: EMULATOR_CALLBACKS is static and the out-pointer is valid.
@@ -156,6 +190,75 @@ impl WhpxVcpu {
             )
         };
         check("WHvSetVirtualProcessorRegisters", hr)
+    }
+
+    /// Clears the HLT suspension of a vCPU that HLT parked inside the hypervisor, so that it
+    /// runs and takes its pending event. Does nothing if the vCPU is not halted.
+    fn wake_from_halt(&mut self) -> Result<()> {
+        let [activity] = self
+            .get_raw(&[WHvRegisterInternalActivityState])?
+            .0
+            .map(|v| convert::value_u64(&v));
+        if activity & interrupt::HALT_SUSPEND != 0 {
+            self.set_raw(
+                &[WHvRegisterInternalActivityState],
+                &RegValues([convert::reg64(activity & !interrupt::HALT_SUSPEND)]),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Arms or clears the interrupt-window notification. Does nothing if it is already in
+    /// the requested state.
+    fn set_interrupt_window(&mut self, armed: bool) -> Result<()> {
+        if armed == self.window_armed {
+            return Ok(());
+        }
+        let bits = if armed { interrupt::NOTIFY_INTERRUPT_WINDOW } else { 0 };
+        self.set_raw(
+            &[WHvX64RegisterDeliverabilityNotifications],
+            &RegValues([convert::reg64(bits)]),
+        )?;
+        self.window_armed = armed;
+        Ok(())
+    }
+
+    /// The emulated local APIC's SVR and LINT0. The register API refuses these APIC
+    /// registers while the APIC is emulated (STATUS_HV_ACCESS_DENIED), so they are read
+    /// from the interrupt-controller state page instead.
+    fn apic_svr_and_lint0(&self) -> Result<(u64, u64)> {
+        let api = self.partition.api;
+        let Some(get_state) = api.get_virtual_processor_state else {
+            return Err(Error::Unavailable(
+                "WHvGetVirtualProcessorState is not available on this Windows version".to_owned(),
+            ));
+        };
+        let mut page = [0u32; APIC_STATE_WORDS];
+        let mut written = 0u32;
+        // SAFETY: `page` is a writable buffer of exactly the size passed, and `written` is a
+        // valid out-pointer. The partition is live (we hold an Arc to it).
+        check("WHvGetVirtualProcessorState", unsafe {
+            get_state(
+                self.partition.handle,
+                self.index,
+                APIC_STATE_TYPE,
+                page.as_mut_ptr().cast(),
+                std::mem::size_of_val(&page) as u32,
+                &raw mut written,
+            )
+        })?;
+        if (written as usize) < (APIC_LINT0_WORD + 1) * 4 {
+            return Err(Error::Other(format!("APIC state is {written} bytes, too short")));
+        }
+        Ok((u64::from(page[APIC_SVR_WORD]), u64::from(page[APIC_LINT0_WORD])))
+    }
+
+    /// The vector of an APIC EOI exit (an 8-bit field in the SDK's 32-bit slot).
+    fn apic_eoi_vector(&self) -> u8 {
+        // SAFETY: ApicEoi is the active member for an X64ApicEoi exit, and it is plain
+        // integer data, so any bit pattern is valid.
+        let vector = unsafe { self.exit.Anonymous.ApicEoi.InterruptVector };
+        (vector & 0xff) as u8
     }
 
     /// RIP after the instruction that caused the current exit.
@@ -298,7 +401,13 @@ impl Vcpu for WhpxVcpu {
             }
             EXIT_HALT => Ok(VcpuExit::Halt),
             EXIT_CANCELED => Ok(VcpuExit::Canceled),
-            EXIT_INTERRUPT_WINDOW => Ok(VcpuExit::InterruptWindow),
+            EXIT_INTERRUPT_WINDOW => {
+                // The notification fires once. Clear it so a new window is armed only by
+                // a later `ready_for_extint`.
+                self.set_interrupt_window(false)?;
+                Ok(VcpuExit::InterruptWindow)
+            }
+            EXIT_APIC_EOI => Ok(VcpuExit::ApicEoi(self.apic_eoi_vector())),
             EXIT_UNRECOVERABLE | EXIT_INVALID_VP_STATE => {
                 warn!("vCPU {} unrecoverable exit: {:?}", self.index, self.exit.ExitReason);
                 Ok(VcpuExit::Shutdown)
@@ -327,6 +436,49 @@ impl Vcpu for WhpxVcpu {
     fn set_sregs(&mut self, sregs: &SpecialRegs) -> Result<()> {
         let values = convert::special_to_values(sregs);
         self.set_raw(&convert::SPECIAL_REG_NAMES, &values)
+    }
+
+    fn ready_for_extint(&mut self) -> Result<bool> {
+        let [rflags, state, pending_interruption, pending_event] =
+            self.get_raw(&READY_NAMES)?.0.map(|v| convert::value_u64(&v));
+        let lapic_accepts = if self.partition.local_apic {
+            let (svr, lint0) = self.apic_svr_and_lint0()?;
+            interrupt::lint0_accepts_extint(svr, lint0)
+        } else {
+            true
+        };
+
+        if !lapic_accepts {
+            // The emulated APIC is disabled or LINT0 is not an unmasked ExtINT source.
+            // Arming a window here would exit as soon as the guest is interruptible and
+            // then be refused again, so no window is armed. The caller retries after the
+            // guest has reprogrammed the APIC (or on its next exit).
+            return Ok(false);
+        }
+        if interrupt::guest_can_take_interrupt(rflags, state, pending_interruption, pending_event) {
+            self.set_interrupt_window(false)?;
+            return Ok(true);
+        }
+        self.set_interrupt_window(true)?;
+        Ok(false)
+    }
+
+    fn inject_extint(&mut self, vector: u8) -> Result<()> {
+        if self.partition.local_apic {
+            // With the emulated APIC, the ExtINT is a pending event that the hypervisor
+            // delivers through LINT0.
+            self.set_raw(
+                &[WHvRegisterPendingEvent],
+                &RegValues([interrupt::pending_extint_event(vector)]),
+            )?;
+            self.wake_from_halt()
+        } else {
+            // Without the emulated APIC, the vector is injected as an external interrupt.
+            self.set_raw(
+                &[WHvRegisterPendingInterruption],
+                &RegValues([convert::reg64(interrupt::pending_interruption_bits(vector))]),
+            )
+        }
     }
 }
 
