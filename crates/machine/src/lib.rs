@@ -1,0 +1,31 @@
+//! The virtual machine: guest RAM, the device bus, the vCPU run loop and exit
+//! statistics. Only talks to the [`hv`] traits, never to a backend directly.
+
+mod machine;
+mod memory;
+mod stats;
+
+pub mod selftest;
+
+pub use machine::{Machine, MachineConfig, RunOutcome, VcpuOf};
+pub use memory::{GuestMemory, PAGE_SIZE};
+pub use stats::{ExitStats, StatsSnapshot};
+
+/// Errors from building or running a machine.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Hv(#[from] hv::Error),
+    #[error(transparent)]
+    Bus(#[from] devices::BusError),
+    #[error("allocating guest memory failed: {0}")]
+    Alloc(#[from] std::io::Error),
+    #[error("guest memory access out of range: {len:#x} bytes at GPA {gpa:#x} (RAM is {ram:#x} bytes)")]
+    OutOfRange { gpa: hv::Gpa, len: u64, ram: u64 },
+    #[error("invalid machine configuration: {0}")]
+    InvalidConfig(String),
+    #[error("the vCPU thread panicked")]
+    VcpuThreadPanicked,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;

@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/hv", "crates/devices", "crates/machine", "apps/myvm"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+hv = { path = "crates/hv" }
+devices = { path = "crates/devices" }
+machine = { path = "crates/machine" }
+thiserror = "2"
+log = "0.4"
+memmap2 = "0.9"
+iced-x86 = { version = "1", default-features = false, features = ["std", "decoder"] }

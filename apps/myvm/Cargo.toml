@@ -1,0 +1,9 @@
+[package]
+name = "myvm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hv.workspace = true
+machine.workspace = true
