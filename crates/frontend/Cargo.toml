@@ -1,0 +1,10 @@
+[package]
+name = "frontend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+devices.workspace = true
+log.workspace = true
+thiserror.workspace = true
