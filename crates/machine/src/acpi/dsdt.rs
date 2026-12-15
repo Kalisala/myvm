@@ -8,6 +8,8 @@
 //! - `\_SB_.PCI0`: PCI root bus (PNP0A08, compatible PNP0A03), bus range 0-255,
 //!   I/O windows excluding the config ports 0xCF8-0xCFF, and the 32-bit MMIO
 //!   window. `_PRT` maps each INTx pin to a GSI in APIC mode.
+//! - `\_SB_.PCI0.RES0`: motherboard resource reservation (PNP0C02) covering
+//!   the PCIe ECAM window so guests accept `MCFG`.
 //! - `\_SB_.PCI0.LPC_`: the ICH9 LPC bridge (`_ADR` 0x001F0000) with RTC, COM1
 //!   and HPET.
 //! - `\_S5_`: the soft-off sleep type, 0.
@@ -62,9 +64,20 @@ fn sb_scope(layout: &MemoryLayout) -> Encoded {
     let bbn = Name::new(Path::new("_BBN"), &0u8);
     let crs = root_resources(layout);
     let prt = pci_routing();
+    let res0 = ecam_reservation(layout);
     let lpc = lpc_bridge(layout);
-    let pci0 = Device::new(Path::new("PCI0"), vec![&hid, &cid, &uid, &seg, &bbn, &crs, &prt, &lpc]);
+    let pci0 = Device::new(Path::new("PCI0"), vec![&hid, &cid, &uid, &seg, &bbn, &crs, &prt, &res0, &lpc]);
     encode(&Scope::new(Path::new("\\_SB_"), vec![&pci0]))
+}
+
+/// `Device(RES0)`: motherboard-resource reservation (`PNP0C02`) for the PCIe ECAM
+/// aperture so Linux (`pci_mmcfg_check_reserved`) and Windows accept `MCFG`.
+fn ecam_reservation(layout: &MemoryLayout) -> Encoded {
+    let hid = pnp_name("_HID", "PNP0C02");
+    // Lossless: the ECAM window is below 4 GiB.
+    let mem = Memory32Fixed::new(true, layout.ecam.base as u32, layout.ecam.len as u32);
+    let crs = Name::new(Path::new("_CRS"), &ResourceTemplate::new(vec![&mem]));
+    encode(&Device::new(Path::new("RES0"), vec![&hid, &crs]))
 }
 
 /// `_CRS` of PCI0: the bus range and the I/O and MMIO windows the root bridge decodes.

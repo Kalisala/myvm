@@ -360,7 +360,7 @@ fn mcfg_and_hpet_describe_the_platform() {
 
     let mcfg = loaded.xsdt_table("MCFG");
     assert_eq!(mcfg.len(), 60);
-    assert_eq!(u64le(mcfg, 44), 0xB000_0000, "ECAM base");
+    assert_eq!(u64le(mcfg, 44), 0xE000_0000, "ECAM base");
     assert_eq!((u16le(mcfg, 52), mcfg[54], mcfg[55]), (0, 0, 255), "segment 0, buses 0 to 255");
 
     let hpet = loaded.xsdt_table("HPET");
@@ -383,11 +383,13 @@ fn dsdt_is_structurally_valid_aml_with_the_expected_devices() {
 
     // PNP IDs as DWord EISA IDs: 0x0C prefix, then manufacturer 41 D0 and the product bytes.
     // The product bytes are the last two of each ID: PNP0A08 -> 0A 08, and so on.
-    for product in [[0x0A, 0x08], [0x0A, 0x03], [0x0B, 0x00], [0x05, 0x01], [0x01, 0x03]] {
+    for product in [[0x0A, 0x08], [0x0A, 0x03], [0x0C, 0x02], [0x0B, 0x00], [0x05, 0x01], [0x01, 0x03]] {
         let needle = [0x0C, 0x41, 0xD0, product[0], product[1]];
         assert!(contains(body, &needle), "EISA ID {needle:02x?}");
     }
-    let names: [&[u8]; 10] = [b"_SB_", b"PCI0", b"LPC_", b"RTC_", b"COM1", b"HPET", b"_CRS", b"_PRT", b"_UID", b"_HID"];
+    let names: [&[u8]; 11] = [
+        b"_SB_", b"PCI0", b"RES0", b"LPC_", b"RTC_", b"COM1", b"HPET", b"_CRS", b"_PRT", b"_UID", b"_HID",
+    ];
     for name in names {
         assert!(contains(body, name), "name {}", String::from_utf8_lossy(name));
     }
@@ -395,6 +397,20 @@ fn dsdt_is_structurally_valid_aml_with_the_expected_devices() {
     assert!(contains(body, &[0x08, b'_', b'A', b'D', b'R', 0x0C, 0x00, 0x00, 0x1F, 0x00]));
     // \_S5_: Package { 0, 0 }.
     assert!(contains(body, &[0x08, b'_', b'S', b'5', b'_', 0x12, 0x04, 0x02, 0x00, 0x00]));
+
+    // RES0._CRS: Memory32Fixed(ReadWrite, 0xE000_0000, 0x1000_0000) (tag 0x86, len 9, RW=1).
+    let mut res0_mem = vec![0x86, 0x09, 0x00, 0x01];
+    res0_mem.extend_from_slice(&0xE000_0000u32.to_le_bytes());
+    res0_mem.extend_from_slice(&0x1000_0000u32.to_le_bytes());
+    assert!(contains(body, &res0_mem), "RES0._CRS ECAM Memory32Fixed");
+
+    // PCI0._CRS: DWordMemory(0x8000_0000..=0xDFFF_FFFF, len 0x6000_0000), disjoint from ECAM.
+    let mut pci_mmio = Vec::new();
+    pci_mmio.extend_from_slice(&0x8000_0000u32.to_le_bytes());
+    pci_mmio.extend_from_slice(&0xDFFF_FFFFu32.to_le_bytes());
+    pci_mmio.extend_from_slice(&0u32.to_le_bytes()); // translation offset
+    pci_mmio.extend_from_slice(&0x6000_0000u32.to_le_bytes());
+    assert!(contains(body, &pci_mmio), "PCI0._CRS 32-bit MMIO range");
 }
 
 #[test]

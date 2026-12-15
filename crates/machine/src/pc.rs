@@ -182,6 +182,7 @@ pub struct PcMachine<H: Hypervisor> {
     bus: Arc<Bus>,
     pic: Pic,
     ioapic: IoApic,
+    mch: Arc<Q35Mch>,
     uart: Arc<Serial16550>,
     /// Keeps the timer thread alive for as long as the devices use it.
     _timers: Arc<TimerThread>,
@@ -315,7 +316,7 @@ where
         // PCI: configuration mechanism #1, the Q35 host bridge and the ICH9 LPC bridge.
         let root = PciRoot::new();
         root.map_config_ports_with_reset(&bus, Arc::new(reset.rst_cnt_port()))?;
-        Q35Mch::new(Arc::clone(&bus), &root, layout.low_ram.len)?;
+        let mch = Q35Mch::new(Arc::clone(&bus), &root, layout.low_ram.len)?;
         Ich9Lpc::new(Arc::clone(&bus), &root, pm)?;
 
         // fw_cfg: memory map, ACPI tables and CPU counts.
@@ -335,6 +336,7 @@ where
             bus,
             pic,
             ioapic,
+            mch,
             uart,
             _timers: timers,
             stats: ExitStats::new(cfg.vcpus as usize),
@@ -368,6 +370,12 @@ where
     /// The COM1 UART, for pushing host input bytes into the guest's receive queue.
     pub fn serial(&self) -> &Arc<Serial16550> {
         &self.uart
+    }
+
+    /// The PCIe ECAM window currently mapped by the Q35 host bridge, if `PCIEXBAR`
+    /// is enabled.
+    pub fn ecam_span(&self) -> Option<devices::pci::Span> {
+        self.mch.ecam_span()
     }
 
     /// Run until a stop is requested or `timeout` elapses. Every vCPU starts at

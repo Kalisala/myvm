@@ -196,14 +196,17 @@ pub fn madt(vcpus: u32) -> Vec<u8> {
     with_header(b"APIC", 3, &body)
 }
 
-/// PCI Express memory-mapped configuration space: one segment, buses 0 to 255.
+/// PCI Express memory-mapped configuration space: one segment, buses 0 to `end_bus`.
 pub fn mcfg(layout: &MemoryLayout) -> Vec<u8> {
+    let buses = layout.ecam.len >> 20;
+    debug_assert!((1..=256).contains(&buses));
+    let end_bus = (buses - 1) as u8;
     let mut body = Vec::new();
     body.extend_from_slice(&[0u8; 8]); // reserved
     body.extend_from_slice(&layout.ecam.base.to_le_bytes());
     body.extend_from_slice(&0u16.to_le_bytes()); // PCI segment group
     body.push(0); // start bus
-    body.push(255); // end bus
+    body.push(end_bus); // end bus
     body.extend_from_slice(&[0u8; 4]); // reserved
     let t = with_header(b"MCFG", 1, &body);
     debug_assert_eq!(t.len(), MCFG_LEN);

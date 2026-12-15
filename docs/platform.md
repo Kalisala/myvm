@@ -12,8 +12,8 @@ OvmfPkg/Library/QemuFwCfgLib) are the references.
 | Range | What |
 |---|---|
 | 0 .. low_ram_end | RAM. `low_ram_end = min(ram, 0x8000_0000)` |
-| 0xB000_0000 .. 0xC000_0000 | PCIe ECAM (MMCONFIG), 256 buses; OVMF programs PCIEXBAR to this |
-| 0xC000_0000 .. 0xFEC0_0000 | 32-bit PCI MMIO window (BARs) |
+| 0x8000_0000 .. 0xE000_0000 | 32-bit PCI MMIO window (BARs) |
+| 0xE000_0000 .. 0xF000_0000 | PCIe ECAM (MMCONFIG), 256 buses; OVMF programs PCIEXBAR to this |
 | 0xFEC0_0000 | IOAPIC (4 KiB), 24 pins, APIC ID 0 → choose ID = vcpu_count |
 | 0xFED0_0000 | HPET (1 KiB) |
 | 0xFEE0_0000 | Local APIC — emulated by the hypervisor, never on our bus |

@@ -9,13 +9,13 @@ const PAGE: u64 = 4 * KIB;
 /// RAM below this address. Anything above it moves to the range starting at 4 GiB.
 pub const LOW_RAM_MAX: u64 = 0x8000_0000;
 /// PCIe enhanced configuration space (MMCONFIG) base, 256 buses.
-pub const ECAM_BASE: u64 = 0xB000_0000;
+pub const ECAM_BASE: u64 = 0xE000_0000;
 /// Size of the PCIe configuration space: 256 buses of 1 MiB.
 pub const ECAM_SIZE: u64 = 0x1000_0000;
 /// Start of the 32-bit PCI MMIO window.
-pub const PCI_MMIO_BASE: u64 = 0xC000_0000;
-/// End (exclusive) of the 32-bit PCI MMIO window.
-pub const PCI_MMIO_END: u64 = 0xFEC0_0000;
+pub const PCI_MMIO_BASE: u64 = 0x8000_0000;
+/// End (exclusive) of the 32-bit PCI MMIO window (strictly below ECAM).
+pub const PCI_MMIO_END: u64 = 0xE000_0000;
 /// IOAPIC MMIO base (4 KiB).
 pub const IOAPIC_BASE: u64 = 0xFEC0_0000;
 pub const IOAPIC_SIZE: u64 = 0x1000;
@@ -226,8 +226,39 @@ mod tests {
         let l = layout(1 << 30);
         assert_eq!(l.low_ram, Region { base: 0, len: 1 << 30 });
         assert_eq!(l.high_ram.len, 0);
-        assert_eq!(l.ecam, Region { base: 0xB000_0000, len: 0x1000_0000 });
-        assert_eq!(l.pci_mmio, Region { base: 0xC000_0000, len: 0x3EC0_0000 });
+        assert_eq!(l.ecam, Region { base: 0xE000_0000, len: 0x1000_0000 });
+        assert_eq!(l.pci_mmio, Region { base: 0x8000_0000, len: 0x6000_0000 });
+    }
+
+    #[test]
+    fn all_physical_regions_are_ordered_and_disjoint() {
+        for ram in [256 * MIB, 1 << 30, LOW_RAM_MAX, 6 << 30] {
+            let l = layout(ram);
+            let regions = [
+                l.low_ram,
+                l.pci_mmio,
+                l.ecam,
+                l.ioapic,
+                l.hpet,
+                l.lapic,
+                l.firmware_vars,
+                l.firmware_code,
+                l.high_ram,
+            ];
+            for (i, pair) in regions.windows(2).enumerate() {
+                assert!(
+                    pair[0].end() <= pair[1].base,
+                    "ram={ram:#x}: region {i} ({:?}, end {:#x}) overlaps or follows region {} ({:?})",
+                    pair[0],
+                    pair[0].end(),
+                    i + 1,
+                    pair[1]
+                );
+            }
+            for r in &regions[..regions.len() - 1] {
+                assert!(r.len > 0, "ram={ram:#x}: region {r:?} must be non-empty");
+            }
+        }
     }
 
     #[test]
