@@ -5,16 +5,29 @@
 //! interior mutability. The bus is built on the main thread before vCPUs start
 //! and is then shared read-only with them as an [`hv::IoHandler`].
 
+mod acpi_pm;
 mod bus;
 mod debugcon;
+mod hpet;
 pub mod irq;
 pub mod pci;
+mod reset;
 mod sink;
 pub mod time;
 mod uart;
 
+pub use acpi_pm::{
+    AcpiPm, GPE0_EVENTS, GPE0_LEN, GPE0_OFFSET, PM_LEN, PM_TMR_LEN, PM_TMR_OFFSET,
+    PM1A_CNT_LEN, PM1A_CNT_OFFSET, PM1A_EVT_LEN, PM1A_EVT_OFFSET, SLP_TYP_S3, SLP_TYP_S5,
+    SLP_TYP_TABLE, SMI_EN_OFFSET, SMI_STS_OFFSET, SleepState,
+};
 pub use bus::{Bus, BusError};
 pub use debugcon::{DEBUGCON_PORT, DebugCon};
+pub use hpet::{HPET_BASE, HPET_LEN, HPET_NUM_TIMERS, Hpet, HpetIrqs, INT_ROUTE_PINS};
+pub use reset::{
+    FADT_RESET_REG_ADDRESS, FADT_RESET_VALUE, RST_CNT_PORT, ResetControl, RstCntPort,
+    SYSTEM_CONTROL_A_PORT, SystemControlAPort,
+};
 pub use sink::SharedBuffer;
 pub use uart::{COM1_BASE, COM1_IRQ, COM1_LEN, Serial16550};
 
