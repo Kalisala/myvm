@@ -52,9 +52,41 @@ impl MemFlags {
 }
 
 /// Partition-wide settings.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct VmConfig {
     pub vcpu_count: u32,
+    /// Emulate each vCPU's local APIC (xAPIC, MMIO at 0xFEE0_0000) inside the
+    /// hypervisor. Required for [`Vm::request_interrupt`]. Keeps APIC timer,
+    /// EOI and IPI traffic off the VMM (PLAN.md §2).
+    pub local_apic: bool,
+}
+
+/// APIC interrupt delivery mode (Intel SDM vol. 3 §10.6 / IOAPIC redirection
+/// entry / MSI data register).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeliveryMode {
+    Fixed,
+    LowestPriority,
+    Smi,
+    Nmi,
+    Init,
+    StartupIpi,
+    /// Legacy 8259 interrupt; use [`Vcpu::inject_extint`] instead.
+    ExtInt,
+}
+
+/// An interrupt message for the in-hypervisor local APIC(s), as produced by an
+/// IOAPIC redirection entry or a PCI MSI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InterruptRequest {
+    pub vector: u8,
+    pub delivery: DeliveryMode,
+    /// Destination APIC ID (physical mode) or logical destination mask.
+    pub destination: u32,
+    pub logical_destination: bool,
+    /// Level-triggered interrupts produce a [`VcpuExit::ApicEoi`] when the
+    /// guest EOIs them, so the source (IOAPIC) can re-check the line.
+    pub level_triggered: bool,
 }
 
 /// A segment register in the form the hardware caches it.
@@ -150,6 +182,9 @@ pub enum VcpuExit {
     MsrAccess(u32),
     /// CPUID the backend did not handle; raw leaf.
     Cpuid(u32),
+    /// The guest EOI'd a level-triggered vector in its local APIC. The IOAPIC
+    /// must clear Remote-IRR for redirection entries with this vector.
+    ApicEoi(u8),
     /// Anything else; raw backend-specific exit reason.
     Other(u32),
 }
@@ -166,6 +201,7 @@ impl VcpuExit {
             VcpuExit::InterruptWindow => "interrupt_window",
             VcpuExit::MsrAccess(_) => "msr",
             VcpuExit::Cpuid(_) => "cpuid",
+            VcpuExit::ApicEoi(_) => "apic_eoi",
             VcpuExit::Other(_) => "other",
         }
     }
@@ -215,6 +251,14 @@ pub trait Vm: Send + Sync {
     /// For ranges mapped with `track_dirty`: fill `bitmap` (one bit per 4 KiB
     /// page, LSB first) with pages written since the last query and reset them.
     fn query_dirty(&self, gpa: Gpa, size: u64, bitmap: &mut [u64]) -> Result<()>;
+
+    /// Deliver an interrupt message to the in-hypervisor local APIC(s).
+    /// Callable from any thread (device threads, timers). Requires
+    /// [`VmConfig::local_apic`]. A halted target vCPU is woken by the
+    /// hypervisor; the VMM does not need to kick it.
+    fn request_interrupt(&self, _req: &InterruptRequest) -> Result<()> {
+        Err(Error::Other("request_interrupt not supported by this backend".into()))
+    }
 }
 
 /// One virtual processor.
@@ -229,6 +273,52 @@ pub trait Vcpu: Send {
     fn set_regs(&mut self, regs: &StandardRegs) -> Result<()>;
     fn get_sregs(&self) -> Result<SpecialRegs>;
     fn set_sregs(&mut self, sregs: &SpecialRegs) -> Result<()>;
+
+    /// Legacy 8259 path, step 1. Returns true if an external interrupt can be
+    /// injected right now (RFLAGS.IF=1, no interrupt shadow, no event already
+    /// pending, and the local APIC — if emulated — accepts ExtINT on LINT0).
+    /// If it returns false, the backend arms an interrupt-window notification
+    /// so a later `run` returns [`VcpuExit::InterruptWindow`] as soon as
+    /// injection becomes possible.
+    ///
+    /// Only acknowledge the PIC (INTA) after this returns true.
+    fn ready_for_extint(&mut self) -> Result<bool> {
+        Err(Error::Other("ExtINT not supported by this backend".into()))
+    }
+
+    /// Legacy 8259 path, step 2: inject `vector` (from the PIC's INTA) as an
+    /// external interrupt, delivered on the next `run`. Only valid right after
+    /// [`Vcpu::ready_for_extint`] returned true.
+    fn inject_extint(&mut self, _vector: u8) -> Result<()> {
+        Err(Error::Other("ExtINT not supported by this backend".into()))
+    }
+}
+
+/// Architectural x86 power-on/reset register state (Intel SDM vol. 3 §9.1.1)
+/// for the bootstrap processor: CS selector 0xF000 with base 0xFFFF_0000,
+/// RIP 0xFFF0, CR0 0x6000_0010, RFLAGS 0x2, RDX = CPU signature
+/// (`cpu_signature`, usually CPUID.1:EAX), other segments base 0 / limit
+/// 0xFFFF, GDTR/IDTR limit 0xFFFF.
+pub fn x86_reset_state(cpu_signature: u32) -> (StandardRegs, SpecialRegs) {
+    let data = Segment { base: 0, limit: 0xffff, selector: 0, attributes: 0x93 };
+    let cs = Segment { base: 0xffff_0000, limit: 0xffff, selector: 0xf000, attributes: 0x9b };
+    let regs = StandardRegs { rip: 0xfff0, rflags: 0x2, rdx: u64::from(cpu_signature), ..Default::default() };
+    let sregs = SpecialRegs {
+        cs,
+        ds: data,
+        es: data,
+        fs: data,
+        gs: data,
+        ss: data,
+        // 32-bit busy TSS / LDT, present (attributes per VMX layout).
+        tr: Segment { base: 0, limit: 0xffff, selector: 0, attributes: 0x8b },
+        ldt: Segment { base: 0, limit: 0xffff, selector: 0, attributes: 0x82 },
+        gdt: DescriptorTable { base: 0, limit: 0xffff },
+        idt: DescriptorTable { base: 0, limit: 0xffff },
+        cr0: 0x6000_0010,
+        ..Default::default()
+    };
+    (regs, sregs)
 }
 
 /// Real-mode segment helper: `selector << 4` base, 64 KiB limit, present

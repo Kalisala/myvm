@@ -61,7 +61,7 @@ fn real_mode_port_io_then_halt() {
     assert!(!mem.is_null(), "guest memory allocation failed");
 
     let hv = Whpx::new().expect("Whpx::new");
-    let vm = hv.create_vm(&VmConfig { vcpu_count: 1 }).expect("create_vm");
+    let vm = hv.create_vm(&VmConfig { vcpu_count: 1, ..Default::default() }).expect("create_vm");
     // SAFETY: `mem` is page-aligned and MEM_SIZE bytes long. It is freed only after `vm`
     // is dropped, below.
     unsafe { vm.map_memory(0, mem, MEM_SIZE as u64, MemFlags::RWX) }.expect("map_memory");

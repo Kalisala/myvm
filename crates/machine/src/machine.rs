@@ -53,7 +53,7 @@ impl<H: Hypervisor> Machine<H> {
         if cfg.vcpus == 0 {
             return Err(Error::InvalidConfig("at least one vCPU is required".into()));
         }
-        let vm = hv.create_vm(&VmConfig { vcpu_count: cfg.vcpus })?;
+        let vm = hv.create_vm(&VmConfig { vcpu_count: cfg.vcpus, ..Default::default() })?;
         let mut memory = GuestMemory::new(cfg.mem_bytes)?;
         // SAFETY: `memory` is owned by the returned Machine, which drops `vm`
         // before `memory` (field order), so the host mapping outlives every
@@ -185,6 +185,7 @@ fn run_vcpu<V: Vcpu>(
             | VcpuExit::Mmio
             | VcpuExit::MsrAccess(_)
             | VcpuExit::Cpuid(_)
+            | VcpuExit::ApicEoi(_)
             | VcpuExit::InterruptWindow
             | VcpuExit::Canceled => {}
         }

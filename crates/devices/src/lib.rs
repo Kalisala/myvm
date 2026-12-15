@@ -7,7 +7,10 @@
 
 mod bus;
 mod debugcon;
+pub mod irq;
+pub mod pci;
 mod sink;
+pub mod time;
 mod uart;
 
 pub use bus::{Bus, BusError};

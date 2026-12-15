@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use hv::VcpuExit;
 
 /// Number of exit reasons, one per [`VcpuExit`] variant.
-pub const REASON_COUNT: usize = 9;
+pub const REASON_COUNT: usize = 10;
 
 /// Stable names of the exit reasons, indexed like [`reason_index`]. Each entry
 /// equals `VcpuExit::name()` for the matching variant; a unit test checks this.
@@ -24,6 +24,7 @@ const REASON_NAMES: [&str; REASON_COUNT] = [
     "interrupt_window",
     "msr",
     "cpuid",
+    "apic_eoi",
     "other",
 ];
 
@@ -37,7 +38,8 @@ fn reason_index(exit: &VcpuExit) -> usize {
         VcpuExit::InterruptWindow => 5,
         VcpuExit::MsrAccess(_) => 6,
         VcpuExit::Cpuid(_) => 7,
-        VcpuExit::Other(_) => 8,
+        VcpuExit::ApicEoi(_) => 8,
+        VcpuExit::Other(_) => 9,
     }
 }
 
@@ -208,6 +210,7 @@ mod tests {
             VcpuExit::InterruptWindow,
             VcpuExit::MsrAccess(0x10),
             VcpuExit::Cpuid(1),
+            VcpuExit::ApicEoi(0x30),
             VcpuExit::Other(7),
         ]
     }
