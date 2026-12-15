@@ -7,23 +7,59 @@
 //! Ownership: a [`WhpxVm`] and its [`WhpxVcpu`]s share one [`Partition`] through an
 //! `Arc`. The WHPX partition is deleted when the last of them is dropped, so vCPUs
 //! may outlive the VM handle.
+//!
+//! # Interrupts with the emulated local APIC
+//!
+//! Measured with the `whpx_interrupts` integration tests on Windows build 26300 with the
+//! 10.0.26100 SDK. Behavior the SDK does not document is marked as observed.
+//!
+//! **(a) HLT.** With `VmConfig::local_apic = true`, HLT does not exit to the VMM. A vCPU
+//! that executes HLT stays inside `WHvRunVirtualProcessor` until a `request_interrupt`
+//! arrives or [`Vm::cancel_vcpu`] kicks it out (observed: a cancel after 300 ms
+//! returned `Canceled`). The VMM should not expect a `Halt` exit here. It should treat a
+//! cancel as "re-check state" and re-enter. Without the emulated APIC, HLT exits as
+//! `Halt`. Re-entering then returns `Halt` at once rather than blocking, so the VMM must
+//! wait on its own event before it re-enters. Pending ExtINT is taken on the next entry.
+//! With the APIC on, `inject_extint` clears the vCPU's HLT suspension
+//! (`WHvRegisterInternalActivityState.HaltSuspend`) so the event is taken. A vCPU already
+//! blocked in `run` still needs a cancel to leave it first (observed).
+//!
+//! **(b) Application processors.** They do not need special handling. With the emulated
+//! APIC, an AP's vCPU stays inside `WHvRunVirtualProcessor` in its wait-for-SIPI state, so
+//! the VMM can start every vCPU thread at once. The BSP's INIT and SIPI are ICR writes that
+//! WHPX handles. The AP's first exit is its first port write after the SIPI (observed:
+//! one `PortIo` exit). `ApicInitSipiTrap` exits are opt-in and are not enabled here.
+//!
+//! **(c) CPUID and MSRs.** CPUID and MSR accesses do not exit by default, since their
+//! exits are opt-in partition properties. The guest sees the hardware values. In xAPIC
+//! mode (the only mode this backend sets) CPUID.1:EDX[9] (APIC on chip) is 1 and
+//! CPUID.1:ECX[21] (x2APIC) is 0 (observed). The APIC base MSR 0x1B is therefore not
+//! emulated by the VMM unless MSR exits are enabled. If they are enabled, the VMM must
+//! return the real base (`0xFEE00000` plus enable bits) itself. The value the guest reads
+//! for 0x1B was not captured. x2APIC MSR accesses are not supported in this mode, so the
+//! guest must use MMIO at the APIC base.
+//!
+//! Level-triggered EOI exits (`ApicEoi`) need no partition property: a level-triggered
+//! `request_interrupt` followed by a guest EOI write produces the exit (observed).
 
 mod api;
 mod convert;
+mod interrupt;
 mod vcpu;
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use log::{debug, warn};
 use windows::Win32::System::Hypervisor::{
-    WHV_MAP_GPA_RANGE_FLAGS, WHV_PARTITION_HANDLE, WHvMapGpaRangeFlagExecute,
-    WHvMapGpaRangeFlagRead, WHvMapGpaRangeFlagTrackDirtyPages, WHvMapGpaRangeFlagWrite,
-    WHvPartitionPropertyCodeProcessorCount,
+    WHV_INTERRUPT_CONTROL, WHV_MAP_GPA_RANGE_FLAGS, WHV_PARTITION_HANDLE,
+    WHvMapGpaRangeFlagExecute, WHvMapGpaRangeFlagRead, WHvMapGpaRangeFlagTrackDirtyPages,
+    WHvMapGpaRangeFlagWrite, WHvPartitionPropertyCodeLocalApicEmulationMode,
+    WHvPartitionPropertyCodeProcessorCount, WHvX64LocalApicEmulationModeXApic,
 };
 
 pub use vcpu::WhpxVcpu;
 
-use crate::{Error, Gpa, Hypervisor, MemFlags, Result, Vm, VmConfig};
+use crate::{Error, Gpa, Hypervisor, InterruptRequest, MemFlags, Result, Vm, VmConfig};
 use api::{Api, check};
 
 /// The WHPX backend. Create one with [`Whpx::new`].
@@ -67,6 +103,7 @@ impl Hypervisor for Whpx {
             api,
             handle,
             vcpu_count: config.vcpu_count,
+            local_apic: config.local_apic,
         });
 
         let count = config.vcpu_count;
@@ -79,10 +116,26 @@ impl Hypervisor for Whpx {
                 std::mem::size_of::<u32>() as u32,
             )
         })?;
+        if config.local_apic {
+            // Must be set before WHvSetupPartition. The mode is an i32 enum.
+            let mode = WHvX64LocalApicEmulationModeXApic.0;
+            // SAFETY: the buffer is an i32 and its size is passed.
+            check("WHvSetPartitionProperty", unsafe {
+                (api.set_partition_property)(
+                    handle,
+                    WHvPartitionPropertyCodeLocalApicEmulationMode,
+                    (&raw const mode).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                )
+            })?;
+        }
         // SAFETY: `handle` is the partition created above.
         check("WHvSetupPartition", unsafe { (api.setup_partition)(handle) })?;
 
-        debug!("WHPX partition created with {count} vCPU(s)");
+        debug!(
+            "WHPX partition created with {count} vCPU(s), local APIC {}",
+            if config.local_apic { "emulated (xAPIC)" } else { "off" }
+        );
         Ok(WhpxVm {
             partition,
             mappings: Mutex::new(Vec::new()),
@@ -95,6 +148,8 @@ struct Partition {
     api: &'static Api,
     handle: WHV_PARTITION_HANDLE,
     vcpu_count: u32,
+    /// The local APIC is emulated by WHPX (`VmConfig::local_apic`).
+    local_apic: bool,
 }
 
 impl Drop for Partition {
@@ -228,6 +283,29 @@ impl Vm for WhpxVm {
                 size,
                 bitmap.as_mut_ptr(),
                 bytes,
+            )
+        })
+    }
+
+    fn request_interrupt(&self, req: &InterruptRequest) -> Result<()> {
+        if !self.partition.local_apic {
+            return Err(Error::Other(
+                "request_interrupt needs VmConfig::local_apic = true".to_owned(),
+            ));
+        }
+        let Some(request) = self.partition.api.request_interrupt else {
+            return Err(Error::Unavailable(
+                "WHvRequestInterrupt is not available on this Windows version".to_owned(),
+            ));
+        };
+        let control: WHV_INTERRUPT_CONTROL = interrupt::request_control(req)?;
+        // SAFETY: the partition is live (we hold an Arc to it). `control` is a valid
+        // WHV_INTERRUPT_CONTROL for the duration of the call, and its exact size is passed.
+        check("WHvRequestInterrupt", unsafe {
+            request(
+                self.partition.handle,
+                &raw const control,
+                std::mem::size_of::<WHV_INTERRUPT_CONTROL>() as u32,
             )
         })
     }
