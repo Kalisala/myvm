@@ -9,6 +9,8 @@
 
 mod boot;
 mod console;
+#[cfg(windows)]
+mod gui;
 
 use std::process::ExitCode;
 

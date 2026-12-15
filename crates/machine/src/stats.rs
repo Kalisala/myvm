@@ -15,7 +15,7 @@ pub const REASON_COUNT: usize = 10;
 
 /// Stable names of the exit reasons, indexed like [`reason_index`]. Each entry
 /// equals `VcpuExit::name()` for the matching variant; a unit test checks this.
-const REASON_NAMES: [&str; REASON_COUNT] = [
+pub const REASON_NAMES: [&str; REASON_COUNT] = [
     "port_io",
     "mmio",
     "halt",

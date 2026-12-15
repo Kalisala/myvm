@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use crate::console::{ConsoleRawGuard, INTERACTIVE_HINT, StdinForwarder};
 #[cfg(windows)]
+use crate::gui::GuiBridge;
+#[cfg(windows)]
 use machine::StatsSnapshot;
 #[cfg(windows)]
 use machine::pc::{Firmware, PcConfig, PcIo, PcMachine, PcOutcome, stop_channel};
@@ -26,9 +28,11 @@ options:
   --firmware <dir>      directory with code.fd and vars.fd (required)
   --ram <size>          guest RAM, e.g. 512M or 2G (default 2G)
   --vcpus <n>           virtual CPUs, 1 to 255 (default 1)
-  -i, --interactive     forward stdin to COM1 (default when stdin is a terminal and --until is unset)
+  --gui                 open a host window showing the VM display with keyboard and mouse input
+  --hud                 show the live performance/stats overlay at startup (toggle with F12 in --gui)
+  -i, --interactive     forward stdin to COM1 (default when stdin is a terminal, --until and --gui are unset)
   --no-interactive      disable stdin forwarding even in a terminal
-  --timeout <secs>      stop with failure after this many seconds (default 60, or none when interactive)
+  --timeout <secs>      stop with failure after this many seconds (default 60, or none when interactive/--gui)
   --until <text>        stop with success when this text appears on the serial console
   --stats               print exit statistics at the end
   --debugcon <file|->   write port 0x402 output to a file, or to stderr with '-'
@@ -51,6 +55,8 @@ pub struct Options {
     pub vcpus: u32,
     pub timeout: Option<Duration>,
     pub interactive: Option<bool>,
+    pub gui: bool,
+    pub hud: bool,
     pub stats: bool,
     pub debugcon: Option<String>,
     pub until: Option<String>,
@@ -64,16 +70,16 @@ impl Options {
     pub fn resolve_interactive(&self, stdin_is_terminal: bool) -> bool {
         match self.interactive {
             Some(v) => v,
-            None => self.until.is_none() && stdin_is_terminal,
+            None => !self.gui && self.until.is_none() && stdin_is_terminal,
         }
     }
 
     /// Resolve the effective run timeout: explicit `--timeout` wins, otherwise
-    /// `None` in interactive mode and 60s in non-interactive mode.
+    /// `None` in interactive or GUI mode and 60s in non-interactive headless mode.
     pub fn resolve_timeout(&self, interactive: bool) -> Option<Duration> {
         match self.timeout {
             Some(t) => Some(t),
-            None if interactive => None,
+            None if interactive || self.gui => None,
             None => Some(Duration::from_secs_f64(DEFAULT_TIMEOUT_SECS)),
         }
     }
@@ -103,6 +109,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut timeout_secs: Option<f64> = None;
     let mut interactive_flag = false;
     let mut no_interactive_flag = false;
+    let mut gui = false;
+    let mut hud = false;
     let mut stats = false;
     let mut debugcon = None;
     let mut until = None;
@@ -124,6 +132,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             }
             "-i" | "--interactive" => interactive_flag = true,
             "--no-interactive" => no_interactive_flag = true,
+            "--gui" => gui = true,
+            "--hud" => hud = true,
             "--timeout" => {
                 let secs = value()?
                     .parse::<f64>()
@@ -171,6 +181,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         vcpus,
         timeout,
         interactive,
+        gui,
+        hud,
         stats,
         debugcon,
         until,
@@ -271,6 +283,11 @@ fn boot(opts: &Options) -> ExitCode {
 
     let interactive = opts.resolve_interactive(io::stdin().is_terminal());
     let timeout = opts.resolve_timeout(interactive);
+
+    if opts.gui {
+        return boot_gui(hv, opts, firmware, interactive, timeout);
+    }
+
     let stdin_forwarder = if interactive {
         eprintln!("{INTERACTIVE_HINT}");
         Some(StdinForwarder::spawn(ConsoleRawGuard::new()))
@@ -278,9 +295,99 @@ fn boot(opts: &Options) -> ExitCode {
         None
     };
 
+    run_boot_loop(&hv, opts, &firmware, interactive, timeout, stdin_forwarder.as_ref(), None)
+}
+
+#[cfg(windows)]
+fn boot_gui(
+    hv: hv::whpx::Whpx,
+    opts: &Options,
+    firmware: Firmware,
+    interactive: bool,
+    timeout: Option<Duration>,
+) -> ExitCode {
+    let bridge = GuiBridge::new(1280, 800);
+    let vm_bridge = Arc::clone(&bridge);
+    let opts_owned = Options {
+        firmware: opts.firmware.clone(),
+        ram_bytes: opts.ram_bytes,
+        vcpus: opts.vcpus,
+        timeout: opts.timeout,
+        interactive: opts.interactive,
+        gui: opts.gui,
+        hud: opts.hud,
+        stats: opts.stats,
+        debugcon: opts.debugcon.clone(),
+        until: opts.until.clone(),
+        max_restarts: opts.max_restarts,
+        large_pages: opts.large_pages,
+    };
+
+    let vm_thread = std::thread::Builder::new()
+        .name("myvm-vm".into())
+        .spawn(move || {
+            let stdin_forwarder = if interactive {
+                eprintln!("{INTERACTIVE_HINT}");
+                Some(StdinForwarder::spawn(ConsoleRawGuard::new()))
+            } else {
+                None
+            };
+            run_boot_loop(
+                &hv,
+                &opts_owned,
+                &firmware,
+                interactive,
+                timeout,
+                stdin_forwarder.as_ref(),
+                Some(&vm_bridge),
+            )
+        })
+        .expect("spawn VM thread");
+
+    let window_cfg = frontend::WindowConfig {
+        title: "MyVM".to_string(),
+        initial_width: 1280,
+        initial_height: 800,
+        start_grabbed: true,
+        show_hud: opts.hud,
+    };
+    let close_bridge = Arc::clone(&bridge);
+    let display: Arc<dyn frontend::DisplaySource> = Arc::clone(&bridge) as Arc<dyn frontend::DisplaySource>;
+    let input: Arc<dyn frontend::InputSink> = Arc::clone(&bridge) as Arc<dyn frontend::InputSink>;
+    let stats_provider: Arc<dyn frontend::StatsProvider> = Arc::clone(&bridge) as Arc<dyn frontend::StatsProvider>;
+
+    let gui_res = frontend::run_window(
+        window_cfg,
+        display,
+        input,
+        stats_provider,
+        Box::new(move || close_bridge.request_close()),
+    );
+    bridge.request_close();
+    let vm_code = vm_thread.join().unwrap_or(ExitCode::FAILURE);
+    if let Err(e) = gui_res {
+        eprintln!("gui error: {e}");
+        return ExitCode::FAILURE;
+    }
+    vm_code
+}
+
+#[cfg(windows)]
+fn run_boot_loop(
+    hv: &hv::whpx::Whpx,
+    opts: &Options,
+    firmware: &Firmware,
+    interactive: bool,
+    timeout: Option<Duration>,
+    stdin_forwarder: Option<&StdinForwarder>,
+    gui: Option<&GuiBridge>,
+) -> ExitCode {
     let mut restarts = 0u32;
     loop {
-        let attempt = match boot_once(&hv, opts, &firmware, interactive, timeout, stdin_forwarder.as_ref()) {
+        if gui.is_some_and(GuiBridge::is_closed) {
+            return ExitCode::SUCCESS;
+        }
+        let attempt = match boot_once(hv, opts, firmware, interactive, timeout, stdin_forwarder, gui) {
             Ok(a) => a,
             Err(msg) => {
                 eprintln!("boot failed: {msg}");
@@ -288,12 +395,15 @@ fn boot(opts: &Options) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        if attempt.outcome.reason == StopReason::Reset && restarts < opts.max_restarts {
+        if attempt.outcome.reason == StopReason::Reset
+            && restarts < opts.max_restarts
+            && !gui.is_some_and(GuiBridge::is_closed)
+        {
             restarts += 1;
             eprintln!("guest reset; booting again ({restarts} of {})", opts.max_restarts);
             continue;
         }
-        return finish(opts, interactive, &attempt);
+        return finish(opts, interactive || gui.is_some(), &attempt);
     }
 }
 
@@ -323,6 +433,7 @@ fn boot_once(
     interactive: bool,
     timeout: Option<Duration>,
     stdin: Option<&StdinForwarder>,
+    gui: Option<&GuiBridge>,
 ) -> Result<Attempt, String> {
     let (stop, events) = stop_channel();
     let matched = Arc::new(OnceLock::new());
@@ -351,12 +462,26 @@ fn boot_once(
         debugcon,
     };
     let stop_for_stdin = stop.clone();
+    let stop_for_gui = stop.clone();
     let mut pc = PcMachine::new(hv, config, firmware, io, stop, events).map_err(|e| e.to_string())?;
     if let Some(stdin) = stdin {
         stdin.set_target(Arc::downgrade(pc.serial()), stop_for_stdin);
     }
+    if let Some(gui) = gui {
+        gui.attach(
+            Arc::clone(pc.display()),
+            Arc::clone(pc.ps2()),
+            Arc::clone(pc.tablet()),
+            Arc::clone(pc.stats()),
+            opts.vcpus,
+            stop_for_gui,
+        );
+    }
     let run_started = Instant::now();
     let run_result = pc.run(timeout);
+    if let Some(gui) = gui {
+        gui.detach();
+    }
     if let Some(stdin) = stdin {
         stdin.clear_target();
     }
@@ -492,6 +617,12 @@ mod tests {
         let no_i = parse(&args(&["--firmware", "fw", "--no-interactive"])).unwrap();
         assert!(!no_i.resolve_interactive(true));
         assert_eq!(no_i.resolve_timeout(false), Some(Duration::from_secs(60)));
+
+        let gui = parse(&args(&["--firmware", "fw", "--gui", "--hud"])).unwrap();
+        assert!(gui.gui);
+        assert!(gui.hud);
+        assert!(!gui.resolve_interactive(true));
+        assert_eq!(gui.resolve_timeout(false), None);
     }
 
     #[test]

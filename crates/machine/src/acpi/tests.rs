@@ -383,12 +383,22 @@ fn dsdt_is_structurally_valid_aml_with_the_expected_devices() {
 
     // PNP IDs as DWord EISA IDs: 0x0C prefix, then manufacturer 41 D0 and the product bytes.
     // The product bytes are the last two of each ID: PNP0A08 -> 0A 08, and so on.
-    for product in [[0x0A, 0x08], [0x0A, 0x03], [0x0C, 0x02], [0x0B, 0x00], [0x05, 0x01], [0x01, 0x03]] {
+    for product in [
+        [0x0A, 0x08],
+        [0x0A, 0x03],
+        [0x0C, 0x02],
+        [0x0B, 0x00],
+        [0x05, 0x01],
+        [0x01, 0x03],
+        [0x03, 0x03],
+        [0x0F, 0x03],
+    ] {
         let needle = [0x0C, 0x41, 0xD0, product[0], product[1]];
         assert!(contains(body, &needle), "EISA ID {needle:02x?}");
     }
-    let names: [&[u8]; 11] = [
-        b"_SB_", b"PCI0", b"RES0", b"LPC_", b"RTC_", b"COM1", b"HPET", b"_CRS", b"_PRT", b"_UID", b"_HID",
+    let names: [&[u8]; 13] = [
+        b"_SB_", b"PCI0", b"RES0", b"LPC_", b"RTC_", b"COM1", b"HPET", b"KBD_", b"MOU_", b"_CRS", b"_PRT", b"_UID",
+        b"_HID",
     ];
     for name in names {
         assert!(contains(body, name), "name {}", String::from_utf8_lossy(name));

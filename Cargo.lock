@@ -924,6 +924,7 @@ dependencies = [
  "log",
  "memmap2",
  "thiserror 2.0.21",
+ "usb",
  "windows 0.62.2",
 ]
 
@@ -972,8 +973,10 @@ version = "0.1.0"
 dependencies = [
  "devices",
  "env_logger",
+ "frontend",
  "hv",
  "machine",
+ "usb",
  "windows 0.62.2",
 ]
 

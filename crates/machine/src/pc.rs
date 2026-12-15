@@ -26,13 +26,16 @@ use devices::pit::{PIT_BASE, PIT_LEN, Pit};
 use devices::rtc::{RTC_BASE, RTC_LEN, Rtc, RtcZone};
 use devices::time::{Clock, TimerQueue};
 use devices::{
-    AcpiPm, Bus, COM1_BASE, COM1_LEN, DEBUGCON_PORT, DebugCon, FW_CFG_BASE, FW_CFG_LEN, FwCfgBuilder, GuestRam,
-    HostClock, HPET_BASE, HPET_LEN, Hpet, HpetIrqs, INT_ROUTE_PINS, IOAPIC_BASE, IOAPIC_MMIO_LEN, IoApic, Pic,
-    PicPort, PioDevice, ResetControl, SYSTEM_CONTROL_A_PORT, Serial16550, SleepState, TimerThread,
+    AcpiPm, BOCHS_DEFAULT_VRAM_SIZE, BOCHS_PCI_ADDRESS, BochsDisplay, Bus, COM1_BASE, COM1_LEN, DEBUGCON_PORT,
+    DebugCon, FW_CFG_BASE, FW_CFG_LEN, FwCfgBuilder, GuestMemoryMapper, GuestRam, HostClock, HPET_BASE, HPET_LEN,
+    Hpet, HpetIrqs, I8042, I8042_CMD_PORT, I8042_DATA_PORT, INT_ROUTE_PINS, IOAPIC_BASE, IOAPIC_MMIO_LEN, IoApic,
+    Pic, PicPort, PioDevice, ResetControl, SYSTEM_CONTROL_A_PORT, Serial16550, SleepState, TimerThread,
+    XHCI_PCI_ADDRESS, Xhci,
 };
 use hv::{
     Hypervisor, InterruptRequest, MemFlags, SpecialRegs, StandardRegs, Vcpu, VcpuExit, Vm, VmConfig,
 };
+use usb::UsbTablet;
 
 use crate::acpi::{AcpiConfig, AcpiTables};
 use crate::layout::MemoryLayout;
@@ -172,10 +175,45 @@ pub fn stop_channel() -> (StopHandle, StopEvents) {
     (StopHandle(tx), StopEvents(rx))
 }
 
+/// Bridges a weak handle to [`hv::Vm`] into [`GuestMemoryMapper`] so PCI
+/// devices (like [`BochsDisplay`]) can map RAM-backed BARs directly into the
+/// hypervisor without creating an ownership cycle.
+struct VmMapper<V: Vm>(Weak<V>);
+
+impl<V: Vm + 'static> GuestMemoryMapper for VmMapper<V> {
+    unsafe fn map_ram(&self, gpa: u64, host: *mut u8, len: u64, track_dirty: bool) -> std::result::Result<(), String> {
+        let Some(vm) = self.0.upgrade() else {
+            return Err("VM already dropped".into());
+        };
+        let flags = MemFlags { read: true, write: true, exec: false, track_dirty };
+        // SAFETY: Caller upholds the `GuestMemoryMapper::map_ram` contract,
+        // and `PcMachine` drops `vm` before `display` (and any `Arc<BochsDisplay>`
+        // clones outlive the partition), so mappings never outlive host VRAM.
+        unsafe { vm.map_memory(gpa, host, len, flags) }.map_err(|e| e.to_string())
+    }
+
+    fn unmap_ram(&self, gpa: u64, len: u64) -> std::result::Result<(), String> {
+        match self.0.upgrade() {
+            Some(vm) => vm.unmap_memory(gpa, len).map_err(|e| e.to_string()),
+            None => Ok(()),
+        }
+    }
+
+    fn query_dirty(&self, gpa: u64, len: u64, bitmap: &mut [u64]) -> std::result::Result<(), String> {
+        match self.0.upgrade() {
+            Some(vm) => vm.query_dirty(gpa, len, bitmap).map_err(|e| e.to_string()),
+            None => {
+                bitmap.fill(0);
+                Ok(())
+            }
+        }
+    }
+}
+
 /// The PC: VM, guest RAM, device bus, interrupt controllers and timers.
 ///
-/// Field order matters: `vm` is dropped first, so the hypervisor's mappings of the
-/// RAM are gone before the RAM itself is released.
+/// Field order matters: `vm` is dropped first, so the hypervisor's mappings of
+/// guest RAM and device VRAM are gone before either host buffer is released.
 pub struct PcMachine<H: Hypervisor> {
     vm: Arc<H::Vm>,
     memory: Arc<GuestMemory>,
@@ -184,9 +222,13 @@ pub struct PcMachine<H: Hypervisor> {
     ioapic: IoApic,
     mch: Arc<Q35Mch>,
     uart: Arc<Serial16550>,
+    display: Arc<BochsDisplay>,
+    ps2: Arc<I8042>,
+    _xhci: Arc<Xhci>,
+    tablet: Arc<UsbTablet>,
     /// Keeps the timer thread alive for as long as the devices use it.
     _timers: Arc<TimerThread>,
-    stats: ExitStats,
+    stats: Arc<ExitStats>,
     layout: MemoryLayout,
     stop: StopHandle,
     events: StopEvents,
@@ -313,10 +355,37 @@ where
         bus.add_pio(COM1_BASE, COM1_LEN, Arc::clone(&uart) as Arc<dyn PioDevice>)?;
         bus.add_pio(DEBUGCON_PORT, 1, Arc::new(DebugCon::new(io.debugcon)))?;
 
-        // PCI: configuration mechanism #1, the Q35 host bridge and the ICH9 LPC bridge.
+        // Intel 8042 PS/2 keyboard (IRQ 1) and aux mouse (IRQ 12) controller.
+        let stop_ps2_reset = stop.clone();
+        let ps2 = I8042::new(
+            isa(1),
+            isa(12),
+            Box::new(move || stop_ps2_reset.request(StopReason::Reset)),
+        );
+        bus.add_pio(I8042_DATA_PORT, 1, ps2.data_port())?;
+        bus.add_pio(I8042_CMD_PORT, 1, ps2.command_port())?;
+
+        // PCI: configuration mechanism #1, the Q35 host bridge, Bochs display,
+        // xHCI controller (with USB HID tablet), and the ICH9 LPC bridge.
         let root = PciRoot::new();
         root.map_config_ports_with_reset(&bus, Arc::new(reset.rst_cnt_port()))?;
         let mch = Q35Mch::new(Arc::clone(&bus), &root, layout.low_ram.len)?;
+        let mapper: Arc<dyn GuestMemoryMapper> = Arc::new(VmMapper(Arc::downgrade(&vm)));
+        let display = BochsDisplay::new(
+            Arc::clone(&bus),
+            &root,
+            BOCHS_PCI_ADDRESS,
+            mapper,
+            BOCHS_DEFAULT_VRAM_SIZE,
+            1280,
+            800,
+        )?;
+        let ram: Arc<dyn GuestRam> = memory.clone();
+        // PCI slot 2 INTA -> GSI 16 + ((2 + 0) % 8) = 18 (matches DSDT _PRT).
+        let xhci_irq: Arc<dyn IrqLine> = Arc::new(ChipLine::new(Arc::clone(&ioapic_chip), 18));
+        let xhci = Xhci::new(Arc::clone(&bus), &root, XHCI_PCI_ADDRESS, Arc::clone(&ram), xhci_irq)?;
+        let tablet = UsbTablet::new();
+        xhci.attach_device(1, Arc::clone(&tablet) as Arc<dyn usb::UsbDevice>);
         Ich9Lpc::new(Arc::clone(&bus), &root, pm)?;
 
         // fw_cfg: memory map, ACPI tables and CPU counts.
@@ -327,7 +396,6 @@ where
         fw.add_bytes(FW_KEY_MAX_CPUS, (cfg.vcpus as u16).to_le_bytes().to_vec())?;
         fw.add_file("bootorder", Vec::new())?;
         fw.add_file("etc/boot-fail-wait", 0u32.to_le_bytes().to_vec())?;
-        let ram: Arc<dyn GuestRam> = memory.clone();
         bus.add_pio(FW_CFG_BASE, FW_CFG_LEN, Arc::new(fw.build(ram)))?;
 
         Ok(Self {
@@ -338,8 +406,12 @@ where
             ioapic,
             mch,
             uart,
+            display,
+            ps2,
+            _xhci: xhci,
+            tablet,
             _timers: timers,
-            stats: ExitStats::new(cfg.vcpus as usize),
+            stats: Arc::new(ExitStats::new(cfg.vcpus as usize)),
             layout,
             stop,
             events,
@@ -362,9 +434,25 @@ where
         &self.bus
     }
 
-    /// Exit statistics, per vCPU and in total. Valid after `run` as well.
-    pub fn stats(&self) -> &ExitStats {
+    /// Exit statistics, per vCPU and in total. Shareable with UI threads while
+    /// the machine runs and valid after `run` as well.
+    pub fn stats(&self) -> &Arc<ExitStats> {
         &self.stats
+    }
+
+    /// The Bochs linear framebuffer display adapter (`00:01.0`).
+    pub fn display(&self) -> &Arc<BochsDisplay> {
+        &self.display
+    }
+
+    /// The Intel 8042 PS/2 keyboard and mouse controller (`0x60`/`0x64`).
+    pub fn ps2(&self) -> &Arc<I8042> {
+        &self.ps2
+    }
+
+    /// The USB HID absolute pointer tablet attached to xHCI port 1.
+    pub fn tablet(&self) -> &Arc<UsbTablet> {
+        &self.tablet
     }
 
     /// The COM1 UART, for pushing host input bytes into the guest's receive queue.

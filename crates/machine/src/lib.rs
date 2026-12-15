@@ -15,7 +15,7 @@ pub use acpi::{AcpiConfig, AcpiError, AcpiTables};
 pub use layout::{LayoutError, MemoryLayout};
 pub use machine::{Machine, MachineConfig, RunOutcome, VcpuOf};
 pub use memory::{AllocOptions, GuestMemory, PAGE_SIZE, RegionInfo};
-pub use stats::{ExitStats, StatsSnapshot};
+pub use stats::{ExitStats, REASON_COUNT, REASON_NAMES, StatsSnapshot};
 
 /// Errors from building or running a machine.
 #[derive(Debug, thiserror::Error)]

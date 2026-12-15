@@ -10,8 +10,8 @@
 //!   window. `_PRT` maps each INTx pin to a GSI in APIC mode.
 //! - `\_SB_.PCI0.RES0`: motherboard resource reservation (PNP0C02) covering
 //!   the PCIe ECAM window so guests accept `MCFG`.
-//! - `\_SB_.PCI0.LPC_`: the ICH9 LPC bridge (`_ADR` 0x001F0000) with RTC, COM1
-//!   and HPET.
+//! - `\_SB_.PCI0.LPC_`: the ICH9 LPC bridge (`_ADR` 0x001F0000) with RTC, COM1,
+//!   HPET, PS/2 keyboard (PNP0303), and PS/2 mouse (PNP0F03).
 //! - `\_S5_`: the soft-off sleep type, 0.
 
 use acpi_tables::aml::{
@@ -146,7 +146,21 @@ fn lpc_bridge(layout: &MemoryLayout) -> Encoded {
     let hpet_crs = Name::new(Path::new("_CRS"), &ResourceTemplate::new(vec![&hpet_mem]));
     let hpet = Device::new(Path::new("HPET"), vec![&hpet_hid, &hpet_uid, &hpet_crs]);
 
-    encode(&Device::new(Path::new("LPC_"), vec![&adr, &rtc, &com1, &hpet]))
+    // PS/2 keyboard (i8042): ports 0x60 and 0x64, IRQ 1.
+    let kbd_hid = pnp_name("_HID", "PNP0303");
+    let kbd_io0 = IO::new(0x0060, 0x0060, 0x01, 0x01);
+    let kbd_io1 = IO::new(0x0064, 0x0064, 0x01, 0x01);
+    let kbd_irq = Interrupt::new(true, true, false, false, 1);
+    let kbd_crs = Name::new(Path::new("_CRS"), &ResourceTemplate::new(vec![&kbd_io0, &kbd_io1, &kbd_irq]));
+    let kbd = Device::new(Path::new("KBD_"), vec![&kbd_hid, &kbd_crs]);
+
+    // PS/2 auxiliary mouse (i8042): IRQ 12.
+    let mou_hid = pnp_name("_HID", "PNP0F03");
+    let mou_irq = Interrupt::new(true, true, false, false, 12);
+    let mou_crs = Name::new(Path::new("_CRS"), &ResourceTemplate::new(vec![&mou_irq]));
+    let mou = Device::new(Path::new("MOU_"), vec![&mou_hid, &mou_crs]);
+
+    encode(&Device::new(Path::new("LPC_"), vec![&adr, &rtc, &com1, &hpet, &kbd, &mou]))
 }
 
 /// `Name(\_S5_, Package { 0, 0 })`: SLP_TYPa and SLP_TYPb for soft-off.
