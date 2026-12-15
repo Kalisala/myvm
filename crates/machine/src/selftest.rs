@@ -42,7 +42,7 @@ pub fn hello<H: Hypervisor>(hv: &H) -> Result<SelftestReport> {
 
     let serial_out = SharedBuffer::new();
     let uart = Arc::new(Serial16550::new(Box::new(serial_out.clone())));
-    machine.bus_mut().add_pio(COM1_BASE, COM1_LEN, uart)?;
+    machine.bus().add_pio(COM1_BASE, COM1_LEN, uart)?;
 
     let run = machine.run_until_halt(real_mode_start, HELLO_TIMEOUT)?;
     Ok(SelftestReport {

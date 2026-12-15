@@ -211,7 +211,7 @@ fn machine(hv: &MockHv) -> Machine<MockHv> {
 fn serial_on_com1(m: &mut Machine<MockHv>) -> SharedBuffer {
     let out = SharedBuffer::new();
     let uart = Arc::new(Serial16550::new(Box::new(out.clone())));
-    m.bus_mut().add_pio(COM1_BASE, COM1_LEN, uart).unwrap();
+    m.bus().add_pio(COM1_BASE, COM1_LEN, uart).unwrap();
     out
 }
 
@@ -273,8 +273,8 @@ fn mmio_accesses_are_dispatched_to_registered_devices() {
         Step::MmioRead { gpa: 0xE000_0000, len: 2 },
         Step::Exit(VcpuExit::Halt),
     ]);
-    let mut m = machine(&hv);
-    m.bus_mut().add_mmio(0xE000_0000, 64, Arc::new(Ram(Mutex::new([0; 64])))).unwrap();
+    let m = machine(&hv);
+    m.bus().add_mmio(0xE000_0000, 64, Arc::new(Ram(Mutex::new([0; 64])))).unwrap();
 
     let run = m.run_until_halt(|_| Ok(()), LONG).unwrap();
 

@@ -80,7 +80,7 @@ mod tests {
         use std::sync::Arc;
 
         let out = SharedBuffer::new();
-        let mut bus = Bus::new();
+        let bus = Bus::new();
         bus.add_pio(DEBUGCON_PORT, 1, Arc::new(DebugCon::new(Box::new(out.clone())))).unwrap();
         bus.pio_write(DEBUGCON_PORT, b"X");
         let mut buf = [0u8; 1];

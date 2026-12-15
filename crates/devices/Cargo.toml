@@ -8,3 +8,4 @@ license.workspace = true
 hv.workspace = true
 log.workspace = true
 thiserror.workspace = true
+arc-swap = "1"
