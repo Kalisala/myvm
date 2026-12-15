@@ -7,7 +7,9 @@
 
 mod bus;
 mod debugcon;
+mod ioapic;
 pub mod irq;
+mod pic;
 pub mod pci;
 mod sink;
 pub mod time;
@@ -15,6 +17,8 @@ mod uart;
 
 pub use bus::{Bus, BusError};
 pub use debugcon::{DEBUGCON_PORT, DebugCon};
+pub use ioapic::{IOAPIC_BASE, IOAPIC_MMIO_LEN, IOAPIC_PINS, IoApic};
+pub use pic::{Pic, PicPio, PicPort};
 pub use sink::SharedBuffer;
 pub use uart::{COM1_BASE, COM1_IRQ, COM1_LEN, Serial16550};
 
