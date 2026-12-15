@@ -110,6 +110,22 @@ impl Bus {
         update(&self.mmio, &self.writers, |t| remove(t, "MMIO", base))
     }
 
+    /// Unregister every port and MMIO range. Accesses already in flight keep
+    /// their snapshot. Used when a machine is torn down: the devices hold an
+    /// `Arc<Bus>` of their own, so the table would otherwise keep them alive.
+    pub fn clear(&self) {
+        update(&self.pio, &self.writers, |t| {
+            t.clear();
+            Ok(())
+        })
+        .ok();
+        update(&self.mmio, &self.writers, |t| {
+            t.clear();
+            Ok(())
+        })
+        .ok();
+    }
+
     /// Atomically move the port range at `from` to `to`, with length `len`
     /// (normally the length it already had). The device stays the same.
     ///
@@ -354,6 +370,29 @@ mod tests {
         fn write(&self, offset: u64, data: &[u8]) {
             self.write_impl(offset, data);
         }
+    }
+
+    #[test]
+    fn clear_unmaps_everything_and_releases_the_devices() {
+        let bus = Bus::new();
+        let pio = Recorder::new(0x11);
+        let mmio = Recorder::new(0x22);
+        bus.add_pio(0x100, 4, pio.clone()).unwrap();
+        bus.add_mmio(0x1000, 8, mmio.clone()).unwrap();
+        assert_eq!(Arc::strong_count(&pio), 2);
+
+        bus.clear();
+
+        assert_eq!(Arc::strong_count(&pio), 1, "the bus no longer holds the device");
+        assert_eq!(Arc::strong_count(&mmio), 1);
+        let mut buf = [0u8; 2];
+        bus.pio_read(0x100, &mut buf);
+        assert_eq!(buf, [0xFF, 0xFF], "unmapped after clear");
+        bus.mmio_read(0x1000, &mut buf);
+        assert_eq!(buf, [0xFF, 0xFF]);
+        assert!(pio.events().is_empty());
+        // The ranges can be registered again afterwards.
+        bus.add_pio(0x100, 4, pio.clone()).unwrap();
     }
 
     /// Answers every read with `fill` and keeps no log, so it can be hammered

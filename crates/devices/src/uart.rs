@@ -3,8 +3,10 @@
 //! Models the register file the way guests program it (DLAB, scratch,
 //! interrupt-enable, line/modem control). Transmit is instantaneous: THR
 //! writes go straight to the output sink and the line status always reports
-//! the transmitter empty. There is no receive path yet, so RBR reads 0.
+//! the transmitter empty. Incoming bytes queued via [`Serial16550::push_rx`]
+//! set LSR DR and are read from RBR in FIFO order; when empty, RBR reads 0.
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -30,6 +32,7 @@ const SCR: u64 = 7;
 const LCR_DLAB: u8 = 0x80;
 const IER_MASK: u8 = 0x0F;
 const MCR_MASK: u8 = 0x1F;
+const LSR_DR: u8 = 0x01; // data ready in RBR
 const LSR_THRE: u8 = 0x20; // transmit holding register empty
 const LSR_TEMT: u8 = 0x40; // transmitter empty
 const IIR_NO_INTERRUPT: u8 = 0x01;
@@ -49,6 +52,7 @@ struct Inner {
     lcr: u8,
     mcr: u8,
     scr: u8,
+    rx: VecDeque<u8>,
     sink: Box<dyn Write + Send>,
     sink_error_reported: bool,
 }
@@ -65,10 +69,16 @@ impl Serial16550 {
                 lcr: 0,
                 mcr: 0,
                 scr: 0,
+                rx: VecDeque::new(),
                 sink,
                 sink_error_reported: false,
             }),
         }
+    }
+
+    /// Queue incoming bytes for the guest to read from RBR.
+    pub fn push_rx(&self, bytes: &[u8]) {
+        self.lock().rx.extend(bytes);
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -81,11 +91,10 @@ impl Inner {
         self.lcr & LCR_DLAB != 0
     }
 
-    fn read_reg(&self, reg: u64) -> u8 {
+    fn read_reg(&mut self, reg: u64) -> u8 {
         match reg {
-            // TODO(P1): receive path. Until then RBR is always 0.
             RBR_THR_DLL if self.dlab() => self.dll,
-            RBR_THR_DLL => 0,
+            RBR_THR_DLL => self.rx.pop_front().unwrap_or(0),
             IER_DLM if self.dlab() => self.dlm,
             IER_DLM => self.ier,
             // TODO(P1): IIR reports no pending interrupt until IRQ 4 is wired
@@ -93,8 +102,8 @@ impl Inner {
             IIR_FCR => IIR_NO_INTERRUPT,
             LCR => self.lcr,
             MCR => self.mcr,
-            // Transmitter is always instantly empty.
-            LSR => LSR_THRE | LSR_TEMT,
+            // Transmitter is always instantly empty; DR reflects queued RX bytes.
+            LSR => LSR_THRE | LSR_TEMT | if self.rx.is_empty() { 0 } else { LSR_DR },
             // No modem lines are modelled, so no CTS/DSR/DCD/RI.
             MSR => 0,
             SCR => self.scr,
@@ -147,7 +156,7 @@ impl PioDevice for Serial16550 {
     // on a 16-bit bus does (e.g. OUT with AX writes AL to the base port and
     // AH to base+1).
     fn read(&self, offset: u64, data: &mut [u8]) {
-        let inner = self.lock();
+        let mut inner = self.lock();
         for (i, byte) in data.iter_mut().enumerate() {
             *byte = inner.read_reg(offset + i as u64);
         }
@@ -202,6 +211,23 @@ mod tests {
     #[test]
     fn rbr_reads_zero_without_receive_data() {
         let (u, _out) = uart();
+        assert_eq!(rd(&u, RBR_THR_DLL), 0);
+    }
+
+    #[test]
+    fn push_rx_sets_lsr_dr_and_drains_in_fifo_order() {
+        let (u, _out) = uart();
+        u.push_rx(b"ab");
+        assert_eq!(rd(&u, LSR), LSR_THRE | LSR_TEMT | LSR_DR);
+        // DLAB=1 reads DLL without consuming queued RX data.
+        wr(&u, LCR, LCR_DLAB);
+        assert_eq!(rd(&u, RBR_THR_DLL), DEFAULT_DLL);
+        wr(&u, LCR, 0x00);
+
+        assert_eq!(rd(&u, RBR_THR_DLL), b'a');
+        assert_eq!(rd(&u, LSR), LSR_THRE | LSR_TEMT | LSR_DR);
+        assert_eq!(rd(&u, RBR_THR_DLL), b'b');
+        assert_eq!(rd(&u, LSR), LSR_THRE | LSR_TEMT);
         assert_eq!(rd(&u, RBR_THR_DLL), 0);
     }
 

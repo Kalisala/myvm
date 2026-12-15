@@ -69,6 +69,23 @@ impl PciRoot {
         bus.add_pio(CONFIG_ADDRESS_PORT, CONFIG_PORTS_LEN, self.clone())
     }
 
+    /// Like [`PciRoot::map_config_ports`], with the reset control port RST_CNT
+    /// (0xCF9) shared in. On the chipset 0xCF9 is both byte 1 of CONFIG_ADDRESS
+    /// and the reset register: a one-byte access there is the reset port, while a
+    /// 32-bit access at 0xCF8 writes the whole address register. `reset` receives
+    /// the one-byte accesses at 0xCF9 (its offset 0).
+    pub fn map_config_ports_with_reset(
+        self: &std::sync::Arc<Self>,
+        bus: &Bus,
+        reset: std::sync::Arc<dyn PioDevice>,
+    ) -> Result<(), BusError> {
+        bus.add_pio(
+            CONFIG_ADDRESS_PORT,
+            CONFIG_PORTS_LEN,
+            std::sync::Arc::new(ConfigPorts { root: self.clone(), reset }),
+        )
+    }
+
     fn function(&self, addr: PciAddress) -> Option<&std::sync::Arc<dyn PciDevice>> {
         if addr.bus != 0 || addr.device >= DEVICES || addr.function >= FUNCTIONS {
             return None;
@@ -109,6 +126,40 @@ impl PciRoot {
         if addr & ENABLE != 0 {
             let (func, reg) = decode(addr);
             self.config_write(func, reg + k, data);
+        }
+    }
+}
+
+/// Offset of 0xCF9 within the config ports.
+const RESET_BYTE_OFFSET: u64 = 1;
+
+/// The config ports with the reset byte (0xCF9) routed to `reset`. See
+/// [`PciRoot::map_config_ports_with_reset`].
+struct ConfigPorts {
+    root: std::sync::Arc<PciRoot>,
+    reset: std::sync::Arc<dyn PioDevice>,
+}
+
+impl ConfigPorts {
+    fn is_reset_byte(offset: u64, data: &[u8]) -> bool {
+        offset == RESET_BYTE_OFFSET && data.len() == 1
+    }
+}
+
+impl PioDevice for ConfigPorts {
+    fn read(&self, offset: u64, data: &mut [u8]) {
+        if Self::is_reset_byte(offset, data) {
+            self.reset.read(0, data);
+        } else {
+            PioDevice::read(&*self.root, offset, data);
+        }
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) {
+        if Self::is_reset_byte(offset, data) {
+            self.reset.write(0, data);
+        } else {
+            PioDevice::write(&*self.root, offset, data);
         }
     }
 }
@@ -237,6 +288,48 @@ mod tests {
         let root = PciRoot::new();
         root.map_config_ports(&bus).unwrap();
         (bus, root)
+    }
+
+    /// Stands in for RST_CNT: keeps the bytes written to it.
+    struct ResetLog(Mutex<Vec<u8>>);
+
+    impl PioDevice for ResetLog {
+        fn read(&self, _offset: u64, data: &mut [u8]) {
+            data.fill(0x5A);
+        }
+        fn write(&self, offset: u64, data: &[u8]) {
+            assert_eq!(offset, 0, "the reset port has one register");
+            self.0.lock().unwrap().extend_from_slice(data);
+        }
+    }
+
+    /// Regression: 0xCF9 is both byte 1 of CONFIG_ADDRESS and the reset port. The
+    /// platform's reset (OVMF and guests write 0x06 there) must reach the reset
+    /// port without touching the address register, and a dword write to 0xCF8 must
+    /// keep the device bits in byte 1.
+    #[test]
+    fn cf9_byte_is_reset_and_does_not_touch_the_address_register() {
+        let bus = Bus::new();
+        let root = PciRoot::new();
+        let reset = Arc::new(ResetLog(Mutex::new(Vec::new())));
+        root.map_config_ports_with_reset(&bus, reset.clone()).unwrap();
+
+        let addr = cf8(0, 0x1F, 0, 0x40);
+        set_addr(&bus, addr);
+        bus.pio_write(CONFIG_ADDRESS_PORT + 1, &[0x06]);
+        assert_eq!(*reset.0.lock().unwrap(), [0x06]);
+
+        let mut read_back = [0u8; 4];
+        bus.pio_read(CONFIG_ADDRESS_PORT, &mut read_back);
+        assert_eq!(u32::from_le_bytes(read_back), addr, "address register unchanged");
+
+        // Config data still works through the data port.
+        let mut buf = [0u8; 2];
+        bus.pio_read(CONFIG_DATA_PORT, &mut buf);
+        assert_eq!(buf, [0xFF, 0xFF], "no function at 00:1F.0 in this test: absent reads all ones");
+        // The reset byte and the register are separate: a dword write at 0xCF8 reaches the register.
+        set_addr(&bus, cf8(0, 0, 0, 0));
+        assert_eq!(reset.0.lock().unwrap().len(), 1, "a dword write at 0xCF8 does not reset");
     }
 
     fn cf8(bus_no: u8, dev: u8, func: u8, reg: u16) -> u32 {

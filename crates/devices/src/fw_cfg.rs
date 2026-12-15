@@ -19,8 +19,9 @@
 //! `0x0020` upwards in insertion order. Other keys are added with
 //! [`FwCfgBuilder::add_bytes`].
 //!
-//! The device is read-only. A DMA write request fails, as does a request
-//! selecting an unknown key.
+//! The device is read-only. A DMA write request fails, whereas reading or
+//! skipping an unknown key (or past the end of an item) yields zeros and
+//! clears the DMA control word to 0, matching QEMU's `hw/nvram/fw_cfg.c`.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -217,6 +218,7 @@ impl FwCfg {
     /// Run the DMA transfer whose control block the DMA register points at.
     fn run_dma(&self, st: &mut State) {
         let block_gpa = u64::from_be_bytes(st.dma);
+        st.dma = [0; 8];
         let mut block = [0u8; DMA_BLOCK_LEN];
         if !self.ram.read(block_gpa, &mut block) {
             log::warn!("fw_cfg DMA: control block at {block_gpa:#x} is outside guest RAM");
@@ -239,9 +241,6 @@ impl FwCfg {
     fn transfer(&self, st: &mut State, control: u32, length: u32, target: u64) -> bool {
         if control & DMA_CTL_SELECT != 0 {
             let key = (control >> 16) as u16;
-            if !self.items.contains_key(&key) {
-                return false;
-            }
             Self::select(st, key);
         }
         if control & DMA_CTL_WRITE != 0 {
@@ -249,9 +248,6 @@ impl FwCfg {
             return false;
         }
         if control & DMA_CTL_READ != 0 {
-            if !self.items.contains_key(&st.key) {
-                return false;
-            }
             let mut remaining = length as usize;
             let mut dst = target;
             let mut chunk = [0u8; COPY_CHUNK];
@@ -542,12 +538,20 @@ mod tests {
     }
 
     #[test]
-    fn dma_unknown_key_fails_and_reports_error() {
+    fn dma_unknown_key_reads_zeros_and_succeeds() {
         let ram = VecRam::new(1 << 16);
+        ram.write(0x2000, &[0xAA; 4]);
         let dev = device(FwCfgBuilder::new(), ram.clone());
         run(&dev, 0x100, DMA_CTL_SELECT | DMA_CTL_READ | (0x4242 << 16), 4, 0x2000);
-        assert_eq!(control_at(&ram, 0x100), DMA_CTL_ERROR);
-        assert_eq!(ram.bytes(0x2000, 4), [0; 4], "nothing is copied");
+        assert_eq!(control_at(&ram, 0x100), 0);
+        assert_eq!(ram.bytes(0x2000, 4), [0; 4], "unknown key reads as zeros");
+
+        // Also when the unknown key is selected via the I/O port before DMA read.
+        ram.write(0x2000, &[0xBB; 4]);
+        select(&dev, 0x000e);
+        run(&dev, 0x100, DMA_CTL_READ, 4, 0x2000);
+        assert_eq!(control_at(&ram, 0x100), 0);
+        assert_eq!(ram.bytes(0x2000, 4), [0; 4]);
     }
 
     #[test]
@@ -592,6 +596,30 @@ mod tests {
         write_dma_address(&dev, 0x100);
         assert_eq!(ram.bytes(0x2000, 1), [0xAA]);
         assert_eq!(control_at(&ram, 0x100), 0);
+    }
+
+    #[test]
+    fn dma_address_register_is_cleared_after_transfer() {
+        let ram = VecRam::new(1 << 16);
+        let mut b = FwCfgBuilder::new();
+        b.add_bytes(0x0010, vec![0x5A]).unwrap();
+        let dev = device(b, ram.clone());
+
+        // First write a 64-bit address with non-zero high dword; this transfer
+        // targets outside RAM and is ignored, but must still clear `st.dma`.
+        write_dma_address(&dev, 0x0001_0000_0000_0100);
+
+        // Now write only the low dword (32-bit guest path at offset 8).
+        // If the high dword were stale, the block at 0x100 would not be found.
+        let control = DMA_CTL_SELECT | DMA_CTL_READ | (0x0010 << 16);
+        let mut block = Vec::new();
+        block.extend_from_slice(&control.to_be_bytes());
+        block.extend_from_slice(&1u32.to_be_bytes());
+        block.extend_from_slice(&0x2000u64.to_be_bytes());
+        ram.write(0x100, &block);
+        dev.write(DMA_LOW, &0x100u32.to_be_bytes());
+        assert_eq!(control_at(&ram, 0x100), 0);
+        assert_eq!(ram.bytes(0x2000, 1), [0x5A]);
     }
 
     #[test]
