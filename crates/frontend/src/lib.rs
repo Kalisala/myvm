@@ -1,9 +1,32 @@
 //! Windowed VM display, input routing, keyboard grab, and live stats overlay.
 
+pub mod grab;
+pub mod hud;
+pub mod keymap;
+pub mod renderer;
+pub mod viewport;
+pub mod window;
+
 use std::ops::Range;
 use std::time::Instant;
 
 use devices::input::{KeyCode, MouseButtons};
+use thiserror::Error;
+
+pub use window::{WindowConfig, run_window};
+
+/// Errors produced by the windowed frontend.
+#[derive(Debug, Error)]
+pub enum FrontendError {
+    #[error("event loop error: {0}")]
+    EventLoop(String),
+    #[error("failed to create host window: {0}")]
+    WindowCreate(String),
+    #[error("failed to initialize wgpu renderer: {0}")]
+    GpuInit(String),
+    #[error("failed to spawn render thread: {0}")]
+    RenderThread(String),
+}
 
 /// Pixel format of a guest linear framebuffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
