@@ -275,6 +275,9 @@ impl Vm for WhpxVm {
     fn query_dirty(&self, gpa: Gpa, size: u64, bitmap: &mut [u64]) -> Result<()> {
         convert::check_page_range(gpa, size)?;
         let bytes = convert::dirty_bitmap_bytes(size, bitmap.len())?;
+        // WHvQueryGpaRangeDirtyBitmap only overwrites the bits covering `size / 4096`
+        // pages, leaving trailing bits in the final word (and any extra words) untouched.
+        bitmap.fill(0);
         // SAFETY: `bitmap` holds at least `bytes` bytes, as checked just above.
         check("WHvQueryGpaRangeDirtyBitmap", unsafe {
             (self.partition.api.query_gpa_range_dirty_bitmap)(
