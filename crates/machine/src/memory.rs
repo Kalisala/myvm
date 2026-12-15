@@ -16,6 +16,9 @@ pub const PAGE_SIZE: u64 = 4096;
 /// called while a run is in progress.
 pub struct GuestMemory {
     map: MmapMut,
+    /// Start of `map`, kept so that DMA can copy through a shared reference
+    /// (see `guest_ram_impl.rs`). Valid while `map` is alive: the mapping never moves.
+    base: *mut u8,
 }
 
 impl GuestMemory {
@@ -29,8 +32,14 @@ impl GuestMemory {
             .ok_or_else(|| Error::InvalidConfig(format!("guest memory size {size:#x} is too large")))?;
         let len = usize::try_from(size)
             .map_err(|_| Error::InvalidConfig(format!("guest memory size {size:#x} is too large")))?;
-        let map = MmapMut::map_anon(len)?;
-        Ok(Self { map })
+        let mut map = MmapMut::map_anon(len)?;
+        let base = map.as_mut_ptr();
+        Ok(Self { map, base })
+    }
+
+    /// Start of the RAM mapping, for the `&self` DMA path. Valid while `self` lives.
+    pub(crate) fn base_ptr(&self) -> *mut u8 {
+        self.base
     }
 
     /// RAM size in bytes (a multiple of [`PAGE_SIZE`]).
@@ -49,7 +58,7 @@ impl GuestMemory {
     }
 
     /// Byte range for `len` bytes at `gpa`, or an error if it is not entirely in RAM.
-    fn span(&self, gpa: Gpa, len: usize) -> Result<std::ops::Range<usize>> {
+    pub(crate) fn span(&self, gpa: Gpa, len: usize) -> Result<std::ops::Range<usize>> {
         let len64 = len as u64;
         let end = gpa
             .checked_add(len64)

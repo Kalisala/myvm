@@ -7,6 +7,8 @@
 
 mod bus;
 mod debugcon;
+mod fw_cfg;
+mod guest_ram;
 pub mod irq;
 pub mod pci;
 mod sink;
@@ -15,6 +17,8 @@ mod uart;
 
 pub use bus::{Bus, BusError};
 pub use debugcon::{DEBUGCON_PORT, DebugCon};
+pub use fw_cfg::{FILE_FIRST_KEY, FW_CFG_BASE, FW_CFG_LEN, FwCfg, FwCfgBuilder, FwCfgError, KEY_FILE_DIR};
+pub use guest_ram::GuestRam;
 pub use sink::SharedBuffer;
 pub use uart::{COM1_BASE, COM1_IRQ, COM1_LEN, Serial16550};
 
