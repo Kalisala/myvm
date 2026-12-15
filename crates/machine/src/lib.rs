@@ -1,12 +1,17 @@
 //! The virtual machine: guest RAM, the device bus, the vCPU run loop and exit
 //! statistics. Only talks to the [`hv`] traits, never to a backend directly.
 
+mod guest_ram_impl;
 mod machine;
 mod memory;
 mod stats;
 
+pub mod acpi;
+pub mod layout;
 pub mod selftest;
 
+pub use acpi::{AcpiConfig, AcpiError, AcpiTables};
+pub use layout::{LayoutError, MemoryLayout};
 pub use machine::{Machine, MachineConfig, RunOutcome, VcpuOf};
 pub use memory::{GuestMemory, PAGE_SIZE};
 pub use stats::{ExitStats, StatsSnapshot};

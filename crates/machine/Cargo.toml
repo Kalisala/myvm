@@ -8,6 +8,7 @@ license.workspace = true
 devices.workspace = true
 hv.workspace = true
 log.workspace = true
+acpi_tables.workspace = true
 memmap2.workspace = true
 thiserror.workspace = true
 

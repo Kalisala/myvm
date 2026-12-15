@@ -10,6 +10,8 @@ mod bus;
 mod debugcon;
 mod ioapic;
 mod hpet;
+mod fw_cfg;
+mod guest_ram;
 pub mod irq;
 mod manual_time;
 mod pic;
@@ -38,6 +40,8 @@ pub use reset::{
     SYSTEM_CONTROL_A_PORT, SystemControlAPort,
 };
 pub use manual_time::{ManualClock, ManualTimers};
+pub use fw_cfg::{FILE_FIRST_KEY, FW_CFG_BASE, FW_CFG_LEN, FwCfg, FwCfgBuilder, FwCfgError, KEY_FILE_DIR};
+pub use guest_ram::GuestRam;
 pub use sink::SharedBuffer;
 pub use timer_thread::{HostClock, TimerThread};
 pub use uart::{COM1_BASE, COM1_IRQ, COM1_LEN, Serial16550};
