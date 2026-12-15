@@ -170,7 +170,11 @@ pub trait IoHandler: Sync {
 pub enum VcpuExit {
     PortIo,
     Mmio,
-    /// The guest executed HLT with interrupts disabled or nothing pending.
+    /// The guest executed HLT. Only reported when the local APIC is *not*
+    /// emulated by the hypervisor; re-entering `run` then returns `Halt`
+    /// again immediately, so the VMM must wait for an interrupt source itself.
+    /// With [`VmConfig::local_apic`], HLT never exits: the vCPU blocks inside
+    /// `run` until an interrupt arrives or it is cancelled.
     Halt,
     /// Triple fault / shutdown / unrecoverable guest state.
     Shutdown,
@@ -277,9 +281,12 @@ pub trait Vcpu: Send {
     /// Legacy 8259 path, step 1. Returns true if an external interrupt can be
     /// injected right now (RFLAGS.IF=1, no interrupt shadow, no event already
     /// pending, and the local APIC — if emulated — accepts ExtINT on LINT0).
-    /// If it returns false, the backend arms an interrupt-window notification
-    /// so a later `run` returns [`VcpuExit::InterruptWindow`] as soon as
-    /// injection becomes possible.
+    /// If it returns false because of RFLAGS.IF / interrupt shadow / a pending
+    /// event, the backend arms an interrupt-window notification so a later
+    /// `run` returns [`VcpuExit::InterruptWindow`] as soon as injection becomes
+    /// possible. If it returns false because the emulated LAPIC's LINT0 is
+    /// masked or not in ExtINT mode, no window is armed (the guest is not
+    /// accepting 8259 interrupts at all).
     ///
     /// Only acknowledge the PIC (INTA) after this returns true.
     fn ready_for_extint(&mut self) -> Result<bool> {
@@ -288,7 +295,9 @@ pub trait Vcpu: Send {
 
     /// Legacy 8259 path, step 2: inject `vector` (from the PIC's INTA) as an
     /// external interrupt, delivered on the next `run`. Only valid right after
-    /// [`Vcpu::ready_for_extint`] returned true.
+    /// [`Vcpu::ready_for_extint`] returned true. Must be called on the vCPU's
+    /// own thread between runs: a vCPU blocked in `run` (e.g. halted with an
+    /// emulated APIC) must first be kicked out with [`Vm::cancel_vcpu`].
     fn inject_extint(&mut self, _vector: u8) -> Result<()> {
         Err(Error::Other("ExtINT not supported by this backend".into()))
     }
