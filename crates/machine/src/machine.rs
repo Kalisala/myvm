@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -114,11 +115,12 @@ impl<H: Hypervisor> Machine<H> {
         let stop = AtomicBool::new(false);
         let stop_ref = &stop;
         let bus: &Bus = &self.bus;
+        let memory: &GuestMemory = &self.memory;
 
         let (result, timed_out) = std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel();
             scope.spawn(move || {
-                let result = run_vcpu(&mut vcpu, bus, counters, stop_ref).map_err(Error::from);
+                let result = run_vcpu(&mut vcpu, bus, memory, counters, stop_ref).map_err(Error::from);
                 // The receiver only goes away if the caller panicked; nothing to do then.
                 let _ = tx.send(result);
             });
@@ -156,10 +158,11 @@ impl<H: Hypervisor> Machine<H> {
 fn run_vcpu<V: Vcpu>(
     vcpu: &mut V,
     bus: &Bus,
+    memory: &GuestMemory,
     counters: &VcpuCounters,
     stop: &AtomicBool,
 ) -> hv::Result<VcpuExit> {
-    let io = Timed { bus, counters };
+    let io = Timed { bus, memory, rom: 0..0, counters };
     let mut prev_end = Instant::now();
     loop {
         let start = Instant::now();
@@ -192,9 +195,18 @@ fn run_vcpu<V: Vcpu>(
 }
 
 /// The bus as seen by a vCPU, timing each device access.
-struct Timed<'a> {
-    bus: &'a Bus,
-    counters: &'a VcpuCounters,
+///
+/// MMIO exits are not always device accesses. WHPX's instruction emulator also
+/// calls back for guest RAM: it fetches instruction bytes through the memory
+/// callback whenever the exit context does not carry them. Those GPAs must read
+/// and write RAM, not the bus (which has no entry there and would return 0xFF).
+pub(crate) struct Timed<'a> {
+    pub(crate) bus: &'a Bus,
+    pub(crate) memory: &'a GuestMemory,
+    /// Read-only part of guest memory (the firmware image). Writes are dropped,
+    /// as on flash.
+    pub(crate) rom: Range<hv::Gpa>,
+    pub(crate) counters: &'a VcpuCounters,
 }
 
 impl IoHandler for Timed<'_> {
@@ -212,13 +224,61 @@ impl IoHandler for Timed<'_> {
 
     fn mmio_read(&self, gpa: hv::Gpa, data: &mut [u8]) {
         let t = Instant::now();
-        self.bus.mmio_read(gpa, data);
+        match self.memory.raw_span(gpa, data.len()) {
+            // SAFETY: `raw_span` returns a pointer to `data.len()` bytes of live guest
+            // RAM; `data` is a distinct host buffer, so the ranges do not overlap.
+            Some(src) => unsafe { std::ptr::copy_nonoverlapping(src, data.as_mut_ptr(), data.len()) },
+            None => self.bus.mmio_read(gpa, data),
+        }
         self.counters.add_handler(t.elapsed());
     }
 
     fn mmio_write(&self, gpa: hv::Gpa, data: &[u8]) {
         let t = Instant::now();
-        self.bus.mmio_write(gpa, data);
+        let in_rom = gpa < self.rom.end && gpa.saturating_add(data.len() as u64) > self.rom.start;
+        if !in_rom {
+            match self.memory.raw_span(gpa, data.len()) {
+                // SAFETY: as in `mmio_read`, with the copy going the other way.
+                Some(dst) => unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) },
+                None => self.bus.mmio_write(gpa, data),
+            }
+        }
         self.counters.add_handler(t.elapsed());
+    }
+}
+
+#[cfg(test)]
+mod timed_tests {
+    use super::*;
+
+    /// Regression: WHPX's emulator fetches instruction bytes through the MMIO
+    /// callback. Reads inside RAM must return RAM contents (not 0xFF from the bus),
+    /// writes to RAM must land, writes into the read-only range must be dropped,
+    /// and addresses outside RAM must still reach the bus.
+    #[test]
+    fn ram_is_served_from_memory_and_only_other_addresses_reach_the_bus() {
+        let mut memory = GuestMemory::new(0x2000).unwrap();
+        memory.load(0x1000, &[1, 2, 3, 4]).unwrap();
+        let bus = Bus::new();
+        let stats = ExitStats::new(1);
+        let io = Timed { bus: &bus, memory: &memory, rom: 0x1000..0x2000, counters: stats.vcpu(0) };
+
+        let mut buf = [0u8; 4];
+        io.mmio_read(0x1000, &mut buf);
+        assert_eq!(buf, [1, 2, 3, 4], "instruction-style read of RAM must return RAM bytes");
+
+        io.mmio_write(0x1000, &[9]);
+        let mut first = [0u8; 1];
+        io.mmio_read(0x1000, &mut first);
+        assert_eq!(first, [1], "writes into the read-only range are dropped");
+
+        io.mmio_write(0x0, &[7, 8]);
+        let mut low = [0u8; 2];
+        io.mmio_read(0x0, &mut low);
+        assert_eq!(low, [7, 8], "writes to RAM land in RAM");
+
+        let mut outside = [0u8; 1];
+        io.mmio_read(0x10_0000, &mut outside);
+        assert_eq!(outside, [0xff], "outside RAM the bus answers, unmapped reads give 0xFF");
     }
 }

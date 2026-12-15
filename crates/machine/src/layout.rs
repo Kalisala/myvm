@@ -30,7 +30,6 @@ pub const MAX_VCPUS: u32 = 255;
 
 /// e820 entry types.
 const E820_RAM: u32 = 1;
-const E820_RESERVED: u32 = 2;
 
 /// CMOS NVRAM indices.
 const CMOS_BASE_MEM: u8 = 0x15;
@@ -139,12 +138,13 @@ impl MemoryLayout {
     }
 
     /// The `etc/e820` fw_cfg file: 20-byte entries of `{address u64, length u64,
-    /// type u32}`, all little endian, in address order. RAM is type 1. The
-    /// MMCONFIG window is reserved (type 2), as QEMU's `pc_q35` does.
+    /// type u32}`, all little endian, in address order. RAM is type 1.
+    /// MMCONFIG is not listed here: QEMU's `pc_q35` only publishes RAM ranges
+    /// in `etc/e820`, and OVMF places `PCIEXBAR` at `0xE000_0000` and uses
+    /// `low_ram_end..0xE000_0000` as its 32-bit PCI MMIO aperture.
     pub fn e820(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(3 * 20);
+        let mut out = Vec::with_capacity(2 * 20);
         push_e820(&mut out, self.low_ram, E820_RAM);
-        push_e820(&mut out, self.ecam, E820_RESERVED);
         if self.high_ram.len > 0 {
             push_e820(&mut out, self.high_ram, E820_RAM);
         }
@@ -254,9 +254,9 @@ mod tests {
     }
 
     #[test]
-    fn e820_small_ram_has_ram_then_reserved_ecam() {
+    fn e820_small_ram_has_low_ram_only() {
         let entries = e820_entries(&layout(1 << 30).e820());
-        assert_eq!(entries, vec![(0, 1 << 30, E820_RAM), (ECAM_BASE, ECAM_SIZE, E820_RESERVED)]);
+        assert_eq!(entries, vec![(0, 1 << 30, E820_RAM)]);
     }
 
     #[test]
@@ -266,7 +266,6 @@ mod tests {
             entries,
             vec![
                 (0, LOW_RAM_MAX, E820_RAM),
-                (ECAM_BASE, ECAM_SIZE, E820_RESERVED),
                 (1 << 32, (6 << 30) - LOW_RAM_MAX, E820_RAM),
             ]
         );
@@ -275,7 +274,7 @@ mod tests {
     #[test]
     fn e820_is_little_endian_packed_20_byte_entries() {
         let bytes = layout(1 << 30).e820();
-        assert_eq!(bytes.len(), 2 * 20);
+        assert_eq!(bytes.len(), 20);
         assert_eq!(&bytes[0..8], &0u64.to_le_bytes());
         assert_eq!(&bytes[8..16], &(1u64 << 30).to_le_bytes());
         assert_eq!(&bytes[16..20], &1u32.to_le_bytes());

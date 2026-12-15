@@ -111,30 +111,39 @@ impl ExitStats {
 
     /// Sum all vCPUs' counters. Does not block the vCPUs.
     pub fn snapshot(&self) -> StatsSnapshot {
-        let mut snap = StatsSnapshot {
-            elapsed: self.started.elapsed(),
-            total_exits: 0,
-            exits: [0; REASON_COUNT],
-            run_time: Duration::ZERO,
-            handler_time: Duration::ZERO,
-            outside_run_time: Duration::ZERO,
-        };
-        let (mut run, mut handler, mut outside) = (0u64, 0u64, 0u64);
-        for v in self.vcpus.iter() {
-            for (total, counter) in snap.exits.iter_mut().zip(&v.exits) {
-                let n = counter.load(Relaxed);
-                *total += n;
-                snap.total_exits += n;
-            }
-            run = run.saturating_add(v.run_ns.load(Relaxed));
-            handler = handler.saturating_add(v.handler_ns.load(Relaxed));
-            outside = outside.saturating_add(v.outside_ns.load(Relaxed));
-        }
-        snap.run_time = Duration::from_nanos(run);
-        snap.handler_time = Duration::from_nanos(handler);
-        snap.outside_run_time = Duration::from_nanos(outside);
-        snap
+        snapshot_of(self.started, &self.vcpus)
     }
+
+    /// Counters of vCPU `index` alone, over the same rate window as [`ExitStats::snapshot`].
+    pub fn snapshot_vcpu(&self, index: usize) -> StatsSnapshot {
+        snapshot_of(self.started, std::slice::from_ref(&self.vcpus[index]))
+    }
+}
+
+fn snapshot_of(started: Instant, vcpus: &[VcpuCounters]) -> StatsSnapshot {
+    let mut snap = StatsSnapshot {
+        elapsed: started.elapsed(),
+        total_exits: 0,
+        exits: [0; REASON_COUNT],
+        run_time: Duration::ZERO,
+        handler_time: Duration::ZERO,
+        outside_run_time: Duration::ZERO,
+    };
+    let (mut run, mut handler, mut outside) = (0u64, 0u64, 0u64);
+    for v in vcpus {
+        for (total, counter) in snap.exits.iter_mut().zip(&v.exits) {
+            let n = counter.load(Relaxed);
+            *total += n;
+            snap.total_exits += n;
+        }
+        run = run.saturating_add(v.run_ns.load(Relaxed));
+        handler = handler.saturating_add(v.handler_ns.load(Relaxed));
+        outside = outside.saturating_add(v.outside_ns.load(Relaxed));
+    }
+    snap.run_time = Duration::from_nanos(run);
+    snap.handler_time = Duration::from_nanos(handler);
+    snap.outside_run_time = Duration::from_nanos(outside);
+    snap
 }
 
 /// A point-in-time copy of the exit statistics.
@@ -255,6 +264,18 @@ mod tests {
         assert_eq!(snap.run_time, Duration::from_micros(30));
         assert_eq!(snap.handler_time, Duration::from_micros(12));
         assert_eq!(snap.outside_run_time, Duration::from_micros(3));
+    }
+
+    #[test]
+    fn per_vcpu_snapshot_counts_only_that_vcpu() {
+        let stats = ExitStats::new(2);
+        stats.vcpu(0).record_exit(&VcpuExit::Halt);
+        stats.vcpu(1).record_exit(&VcpuExit::PortIo);
+        stats.vcpu(1).record_exit(&VcpuExit::PortIo);
+        assert_eq!(stats.snapshot_vcpu(0).total_exits, 1);
+        assert_eq!(stats.snapshot_vcpu(1).count("port_io"), 2);
+        assert_eq!(stats.snapshot_vcpu(0).count("port_io"), 0);
+        assert_eq!(stats.snapshot().total_exits, 3);
     }
 
     #[test]

@@ -63,7 +63,7 @@ pin 0 and IOAPIC pin 2. PCI INTx: device `d`, pin `p` (0=A) → IOAPIC GSI
 
 Keys: 0x0000 signature "QEMU", 0x0001 ID (bit0 traditional, bit1 DMA),
 0x0005 NB_CPUS (u16), 0x000F MAX_CPUS (u16), 0x0019 FILE_DIR. Files:
-`etc/e820` (RAM above and below 4 GiB, reserved for ECAM), `etc/acpi/tables`,
+`etc/e820` (RAM below and above 4 GiB), `etc/acpi/tables`,
 `etc/acpi/rsdp`, `etc/table-loader` (QEMU BIOS linker/loader commands),
 `bootorder` (empty), `etc/boot-fail-wait` (u32).
 

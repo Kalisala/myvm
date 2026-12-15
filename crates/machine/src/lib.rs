@@ -8,6 +8,7 @@ mod stats;
 
 pub mod acpi;
 pub mod layout;
+pub mod pc;
 pub mod selftest;
 
 pub use acpi::{AcpiConfig, AcpiError, AcpiTables};
@@ -31,6 +32,16 @@ pub enum Error {
     InvalidConfig(String),
     #[error("the vCPU thread panicked")]
     VcpuThreadPanicked,
+    #[error(transparent)]
+    Layout(#[from] LayoutError),
+    #[error(transparent)]
+    Acpi(#[from] AcpiError),
+    #[error(transparent)]
+    FwCfg(#[from] devices::FwCfgError),
+    #[error(transparent)]
+    Pci(#[from] devices::pci::PciError),
+    #[error("I/O error: {0}")]
+    Io(std::io::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
