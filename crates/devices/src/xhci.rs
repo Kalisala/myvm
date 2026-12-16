@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use usb::{ControlResult, SetupPacket, UsbDevice};
+use usb::{ControlResult, EndpointType, SetupPacket, TransferInResult, TransferOutResult, UsbDevice, UsbSpeed};
 
 use crate::irq::IrqLine;
 use crate::pci::{
@@ -28,7 +28,9 @@ pub const DEFAULT_ADDRESS: PciAddress = PciAddress { bus: 0, device: 2, function
 
 pub const BAR0_SIZE: u64 = 0x4000;
 pub const MAX_SLOTS: usize = 16;
-pub const MAX_PORTS: usize = 4;
+/// 8 root hub ports: ports 1..=4 are USB 2.0 (LS/FS/HS), ports 5..=8 are USB 3.0 (SS).
+pub const MAX_PORTS: usize = 8;
+const USB2_PORTS: usize = 4;
 
 const CAP_LENGTH: u64 = 0x40;
 const OP_BASE: u64 = CAP_LENGTH;
@@ -61,6 +63,7 @@ const PORTSC_OCC: u32 = 1 << 20;
 const PORTSC_PRC: u32 = 1 << 21;
 const PORTSC_PLC: u32 = 1 << 22;
 const PORTSC_CEC: u32 = 1 << 23;
+const PORTSC_WPR: u32 = 1 << 31;
 const PORTSC_W1C_MASK: u32 =
     PORTSC_CSC | PORTSC_PEC | PORTSC_WRC | PORTSC_OCC | PORTSC_PRC | PORTSC_PLC | PORTSC_CEC;
 
@@ -97,7 +100,11 @@ const CC_SLOT_NOT_ENABLED: u32 = 11;
 const CC_SHORT_PACKET: u32 = 13;
 const CC_TRB_ERROR: u32 = 5;
 
+const TRB_ISP: u32 = 1 << 2;
+const TRB_CHAIN: u32 = 1 << 4;
 const TRB_IOC: u32 = 1 << 5;
+const TRB_IDT: u32 = 1 << 6;
+const TRB_EVT_ED: u32 = 1 << 2;
 const TRB_LINK_TC: u32 = 1 << 1;
 const MAX_RING_STEPS: usize = 512;
 
@@ -147,11 +154,22 @@ struct ControlState {
     pending_result: Option<bool>,
 }
 
-#[derive(Default)]
 struct EndpointState {
     enabled: bool,
+    ep_type: EndpointType,
     ring: RingCursor,
     ctrl: ControlState,
+}
+
+impl Default for EndpointState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ep_type: EndpointType::Control,
+            ring: RingCursor::default(),
+            ctrl: ControlState::default(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -251,12 +269,10 @@ impl State {
         for slot in &mut self.slots {
             *slot = SlotState::default();
         }
-        for port in &mut self.ports {
+        for (port_idx, port) in self.ports.iter_mut().enumerate() {
             if let Some(dev) = &port.device {
                 dev.reset();
-                let spd = u32::from(dev.speed().xhci_port_speed_id());
-                port.portsc =
-                    PORTSC_PP | PORTSC_CCS | PORTSC_CSC | (7 << PORTSC_PLS_SHIFT) | (spd << PORTSC_SPEED_SHIFT);
+                port.portsc = portsc_connected(port_idx, dev.speed());
             } else {
                 port.portsc = PORTSC_PP | (5 << PORTSC_PLS_SHIFT);
             }
@@ -315,6 +331,30 @@ impl State {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn push_transfer_event_raw(
+        &mut self,
+        ram: &dyn GuestRam,
+        param: u64,
+        cc: u32,
+        len_or_residual: u32,
+        slot_id: u8,
+        dci: u8,
+        event_data: bool,
+    ) {
+        self.push_event(
+            ram,
+            Trb {
+                param,
+                status: (cc << 24) | (len_or_residual & 0x00FF_FFFF),
+                control: (TRB_EVT_TRANSFER << 10)
+                    | if event_data { TRB_EVT_ED } else { 0 }
+                    | (u32::from(dci) << 16)
+                    | (u32::from(slot_id) << 24),
+            },
+        );
+    }
+
     fn push_transfer_event(
         &mut self,
         ram: &dyn GuestRam,
@@ -324,16 +364,7 @@ impl State {
         slot_id: u8,
         dci: u8,
     ) {
-        self.push_event(
-            ram,
-            Trb {
-                param: trb_gpa,
-                status: (cc << 24) | (residual & 0x00FF_FFFF),
-                control: (TRB_EVT_TRANSFER << 10)
-                    | (u32::from(dci) << 16)
-                    | (u32::from(slot_id) << 24),
-            },
-        );
+        self.push_transfer_event_raw(ram, trb_gpa, cc, residual, slot_id, dci, false);
     }
 
     fn push_port_change(&mut self, ram: &dyn GuestRam, port_1based: u8) {
@@ -486,7 +517,12 @@ impl State {
         let slot = &mut self.slots[slot_id];
         slot.port_idx = Some(root_port_1based - 1);
         slot.output_ctx = output_ctx;
-        slot.endpoints[1] = EndpointState { enabled: true, ring, ctrl: ControlState::default() };
+        slot.endpoints[1] = EndpointState {
+            enabled: true,
+            ep_type: EndpointType::Control,
+            ring,
+            ctrl: ControlState::default(),
+        };
 
         self.push_cmd_completion(ram, trb_gpa, CC_SUCCESS, slot_id as u8);
     }
@@ -541,8 +577,15 @@ impl State {
                 let mut ep_ctx = [0u32; 8];
                 if read_ctx(ram, input_ctx + ((1 + dci) as u64) * 32, &mut ep_ctx) {
                     let tr_raw = u64::from(ep_ctx[2]) | (u64::from(ep_ctx[3]) << 32);
+                    let ep_type = match (ep_ctx[1] >> 3) & 0x7 {
+                        1 | 5 => EndpointType::Isoch,
+                        2 | 6 => EndpointType::Bulk,
+                        3 | 7 => EndpointType::Interrupt,
+                        _ => EndpointType::Control,
+                    };
                     self.slots[slot_id].endpoints[dci] = EndpointState {
                         enabled: true,
+                        ep_type,
                         ring: RingCursor { dequeue: tr_raw & !0xF, cycle: tr_raw & 1 != 0 },
                         ctrl: ControlState::default(),
                     };
@@ -642,14 +685,16 @@ impl State {
                     let len = (trb.status & 0x1_FFFF) as usize;
                     let dir_in = (trb.control >> 16) & 1 != 0;
                     let setup = self.slots[slot_id].endpoints[dci].ctrl.setup;
-                    self.slots[slot_id].endpoints[dci].ring.dequeue = trb_gpa.wrapping_add(16);
                     let Some(setup) = setup else {
+                        self.slots[slot_id].endpoints[dci].ring.dequeue = trb_gpa.wrapping_add(16);
                         self.push_transfer_event(ram, trb_gpa, CC_TRB_ERROR, len as u32, slot_id as u8, dci as u8);
                         continue;
                     };
                     if dir_in {
                         match dev.control_transfer(setup, &[]) {
+                            ControlResult::Pending => break,
                             ControlResult::Data(bytes) => {
+                                self.slots[slot_id].endpoints[dci].ring.dequeue = trb_gpa.wrapping_add(16);
                                 let n = bytes.len().min(len);
                                 if n > 0 {
                                     let _ = ram.write(trb.param, &bytes[..n]);
@@ -662,22 +707,31 @@ impl State {
                                 }
                             }
                             ControlResult::Ack => {
+                                self.slots[slot_id].endpoints[dci].ring.dequeue = trb_gpa.wrapping_add(16);
                                 self.slots[slot_id].endpoints[dci].ctrl.pending_result = Some(true);
                                 if trb.control & TRB_IOC != 0 {
                                     self.push_transfer_event(ram, trb_gpa, CC_SUCCESS, len as u32, slot_id as u8, dci as u8);
                                 }
                             }
                             ControlResult::Stall => {
+                                self.slots[slot_id].endpoints[dci].ring.dequeue = trb_gpa.wrapping_add(16);
                                 self.slots[slot_id].endpoints[dci].ctrl.pending_result = Some(false);
                                 self.push_transfer_event(ram, trb_gpa, CC_STALL_ERROR, len as u32, slot_id as u8, dci as u8);
                             }
                         }
                     } else {
+                        self.slots[slot_id].endpoints[dci].ring.dequeue = trb_gpa.wrapping_add(16);
                         let ep = &mut self.slots[slot_id].endpoints[dci];
                         let n = len.min(4096);
                         ep.ctrl.data_out.resize(n, 0);
                         if n > 0 {
-                            let _ = ram.read(trb.param, &mut ep.ctrl.data_out[..n]);
+                            if trb.control & TRB_IDT != 0 {
+                                let imm = trb.param.to_le_bytes();
+                                let cpy = n.min(8);
+                                ep.ctrl.data_out[..cpy].copy_from_slice(&imm[..cpy]);
+                            } else {
+                                let _ = ram.read(trb.param, &mut ep.ctrl.data_out[..n]);
+                            }
                         }
                         if trb.control & TRB_IOC != 0 {
                             self.push_transfer_event(ram, trb_gpa, CC_SUCCESS, 0, slot_id as u8, dci as u8);
@@ -685,39 +739,146 @@ impl State {
                     }
                 }
                 TRB_STATUS if dci == 1 => {
-                    let ctrl = std::mem::take(&mut self.slots[slot_id].endpoints[dci].ctrl);
-                    self.slots[slot_id].endpoints[dci].ring.dequeue = trb_gpa.wrapping_add(16);
-                    let ok = match (ctrl.pending_result, ctrl.setup) {
-                        (Some(ok), _) => ok,
-                        (None, Some(setup)) => {
-                            !matches!(
-                                dev.control_transfer(setup, &ctrl.data_out),
-                                ControlResult::Stall
-                            )
+                    let pending_res = self.slots[slot_id].endpoints[dci].ctrl.pending_result;
+                    let ok = match pending_res {
+                        Some(ok) => ok,
+                        None => {
+                            let Some(setup) = self.slots[slot_id].endpoints[dci].ctrl.setup else {
+                                self.slots[slot_id].endpoints[dci].ring.dequeue = trb_gpa.wrapping_add(16);
+                                self.slots[slot_id].endpoints[dci].ctrl = ControlState::default();
+                                self.push_transfer_event(ram, trb_gpa, CC_STALL_ERROR, 0, slot_id as u8, dci as u8);
+                                continue;
+                            };
+                            match dev.control_transfer(setup, &self.slots[slot_id].endpoints[dci].ctrl.data_out) {
+                                ControlResult::Pending => break,
+                                ControlResult::Stall => false,
+                                ControlResult::Data(_) | ControlResult::Ack => true,
+                            }
                         }
-                        (None, None) => false,
                     };
+                    self.slots[slot_id].endpoints[dci].ctrl = ControlState::default();
+                    self.slots[slot_id].endpoints[dci].ring.dequeue = trb_gpa.wrapping_add(16);
                     let cc = if ok { CC_SUCCESS } else { CC_STALL_ERROR };
                     if trb.control & TRB_IOC != 0 || !ok {
                         self.push_transfer_event(ram, trb_gpa, cc, 0, slot_id as u8, dci as u8);
                     }
                 }
-                TRB_NORMAL if dci >= 2 && dci % 2 == 1 => {
-                    let len = (trb.status & 0x1_FFFF) as usize;
-                    let ep_num = (dci >> 1) as u8;
-                    let Some(bytes) = dev.interrupt_in(ep_num, len) else {
-                        // No report ready yet; leave TRB parked until `kick_port` fires.
+                TRB_NORMAL if dci >= 2 => {
+                    let Some(td) = collect_td(ram, ring) else {
+                        // Chained TD is still being populated by guest; wait for next doorbell.
                         break;
                     };
-                    self.slots[slot_id].endpoints[dci].ring.dequeue = trb_gpa.wrapping_add(16);
-                    let n = bytes.len().min(len);
-                    if n > 0 {
-                        let _ = ram.write(trb.param, &bytes[..n]);
-                    }
-                    let residual = (len - n) as u32;
-                    let cc = if residual > 0 { CC_SHORT_PACKET } else { CC_SUCCESS };
-                    if trb.control & TRB_IOC != 0 || residual > 0 {
-                        self.push_transfer_event(ram, trb_gpa, cc, residual, slot_id as u8, dci as u8);
+                    let ep_num = (dci >> 1) as u8;
+                    let ep_type = self.slots[slot_id].endpoints[dci].ep_type;
+                    let is_in = dci % 2 == 1;
+                    if is_in {
+                        let total_len: usize = td.segments.iter().map(|s| s.len).sum();
+                        match dev.transfer_in(ep_num, ep_type, total_len) {
+                            TransferInResult::Pending => break,
+                            TransferInResult::Stall => {
+                                self.slots[slot_id].endpoints[dci].ring = td.next_ring;
+                                self.push_transfer_event(
+                                    ram,
+                                    td.last_normal_gpa,
+                                    CC_STALL_ERROR,
+                                    total_len as u32,
+                                    slot_id as u8,
+                                    dci as u8,
+                                );
+                            }
+                            TransferInResult::Data(bytes) => {
+                                self.slots[slot_id].endpoints[dci].ring = td.next_ring;
+                                let mut offset = 0usize;
+                                for seg in &td.segments {
+                                    let avail = bytes.len().saturating_sub(offset);
+                                    let n = avail.min(seg.len);
+                                    if n > 0 {
+                                        let _ = ram.write(seg.param, &bytes[offset..offset + n]);
+                                        offset += n;
+                                    }
+                                }
+                                let residual = total_len.saturating_sub(offset) as u32;
+                                let cc = if residual > 0 { CC_SHORT_PACKET } else { CC_SUCCESS };
+                                if td.any_ioc || (residual > 0 && td.any_isp) || residual > 0 {
+                                    if let Some(ed_param) = td.event_data_param {
+                                        self.push_transfer_event_raw(
+                                            ram,
+                                            ed_param,
+                                            cc,
+                                            offset as u32,
+                                            slot_id as u8,
+                                            dci as u8,
+                                            true,
+                                        );
+                                    } else {
+                                        self.push_transfer_event(
+                                            ram,
+                                            td.last_normal_gpa,
+                                            cc,
+                                            residual,
+                                            slot_id as u8,
+                                            dci as u8,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let total_len: usize = td.segments.iter().map(|s| s.len).sum();
+                        let mut data = Vec::with_capacity(total_len);
+                        for seg in &td.segments {
+                            if seg.len == 0 {
+                                continue;
+                            }
+                            if seg.idt {
+                                let imm = seg.param.to_le_bytes();
+                                data.extend_from_slice(&imm[..seg.len.min(8)]);
+                            } else {
+                                let start = data.len();
+                                data.resize(start + seg.len, 0);
+                                let _ = ram.read(seg.param, &mut data[start..]);
+                            }
+                        }
+                        match dev.transfer_out(ep_num, ep_type, &data) {
+                            TransferOutResult::Pending => break,
+                            TransferOutResult::Stall => {
+                                self.slots[slot_id].endpoints[dci].ring = td.next_ring;
+                                self.push_transfer_event(
+                                    ram,
+                                    td.last_normal_gpa,
+                                    CC_STALL_ERROR,
+                                    total_len as u32,
+                                    slot_id as u8,
+                                    dci as u8,
+                                );
+                            }
+                            TransferOutResult::Ack(consumed) => {
+                                self.slots[slot_id].endpoints[dci].ring = td.next_ring;
+                                let residual = total_len.saturating_sub(consumed) as u32;
+                                if td.any_ioc {
+                                    if let Some(ed_param) = td.event_data_param {
+                                        self.push_transfer_event_raw(
+                                            ram,
+                                            ed_param,
+                                            CC_SUCCESS,
+                                            consumed as u32,
+                                            slot_id as u8,
+                                            dci as u8,
+                                            true,
+                                        );
+                                    } else {
+                                        self.push_transfer_event(
+                                            ram,
+                                            td.last_normal_gpa,
+                                            CC_SUCCESS,
+                                            residual,
+                                            slot_id as u8,
+                                            dci as u8,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 other => {
@@ -740,15 +901,15 @@ impl State {
             0x0014 => DB_BASE as u32,
             0x0018 => RT_BASE as u32,
             0x001C => 0,
-            // Extended Cap 1: USB 2.0 Supported Protocol (ports 1..=2).
+            // Extended Cap 1: USB 2.0 Supported Protocol (ports 1..=4).
             0x0020 => 0x0200_0402,
             0x0024 => 0x2042_5355, // "USB "
-            0x0028 => (2 << 8) | 1,
+            0x0028 => ((USB2_PORTS as u32) << 8) | 1,
             0x002C => 0,
-            // Extended Cap 2: USB 3.0 Supported Protocol (ports 3..=4).
+            // Extended Cap 2: USB 3.0 Supported Protocol (ports 5..=8).
             0x0030 => 0x0300_0002,
             0x0034 => 0x2042_5355, // "USB "
-            0x0038 => (2 << 8) | 3,
+            0x0038 => (((MAX_PORTS - USB2_PORTS) as u32) << 8) | ((USB2_PORTS + 1) as u32),
             0x003C => 0,
             // Operational registers (0x0040..).
             0x0040 => self.usbcmd,
@@ -825,17 +986,18 @@ impl State {
                     if val & PORTSC_PED != 0 {
                         port.portsc &= !PORTSC_PED;
                     }
-                    // Writing 1 to PR resets an attached device and transitions port to Enabled / U0.
-                    if val & PORTSC_PR != 0
+                    // Writing 1 to PR (or WPR on USB 3.0) resets an attached device to Enabled / U0.
+                    if (val & (PORTSC_PR | PORTSC_WPR)) != 0
                         && let Some(dev) = &port.device
                     {
                         dev.reset();
                         let spd = u32::from(dev.speed().xhci_port_speed_id());
+                        let rc_bit = if val & PORTSC_WPR != 0 { PORTSC_WRC | PORTSC_PRC } else { PORTSC_PRC };
                         port.portsc = (port.portsc & !PORTSC_PLS_MASK)
                             | PORTSC_PP
                             | PORTSC_CCS
                             | PORTSC_PED
-                            | PORTSC_PRC
+                            | rc_bit
                             | (spd << PORTSC_SPEED_SHIFT);
                         self.push_port_change(ram, (port_idx + 1) as u8);
                     }
@@ -943,7 +1105,7 @@ impl XhciMmio {
             let ram: &dyn GuestRam = &*self.ram;
             for slot_id in 1..=MAX_SLOTS {
                 if st.slots[slot_id].enabled && st.slots[slot_id].port_idx == Some(port_idx) {
-                    for dci in (3..32).step_by(2) {
+                    for dci in 1..32 {
                         if st.slots[slot_id].endpoints[dci].enabled {
                             st.process_endpoint_ring(ram, slot_id, dci);
                         }
@@ -1046,7 +1208,7 @@ impl Xhci {
         Ok(Arc::new(Self { mmio }))
     }
 
-    /// Attach a [`UsbDevice`] to 1-based root hub port `port_1based` (`1..=4`).
+    /// Attach a [`UsbDevice`] to 1-based root hub port `port_1based` (`1..=8`).
     pub fn attach_device(&self, port_1based: u8, dev: Arc<dyn UsbDevice>) {
         assert!((1..=MAX_PORTS as u8).contains(&port_1based), "port {port_1based} out of range");
         let port_idx = (port_1based - 1) as usize;
@@ -1059,10 +1221,9 @@ impl Xhci {
 
         let (level, pushed) = {
             let mut st = self.mmio.lock();
-            let spd = u32::from(dev.speed().xhci_port_speed_id());
+            let speed = dev.speed();
             st.ports[port_idx].device = Some(dev);
-            st.ports[port_idx].portsc =
-                PORTSC_PP | PORTSC_CCS | PORTSC_CSC | (7 << PORTSC_PLS_SHIFT) | (spd << PORTSC_SPEED_SHIFT);
+            st.ports[port_idx].portsc = portsc_connected(port_idx, speed);
             if st.usbcmd & USBCMD_RS != 0 {
                 st.push_port_change(&*self.mmio.ram, port_1based);
             }
@@ -1070,6 +1231,163 @@ impl Xhci {
         };
         self.mmio.deliver_irq(level, pushed);
     }
+
+    /// Attach `dev` to the first free root hub port matching its speed
+    /// (ports `1..=4` for USB 2.0 Low/Full/High-Speed; ports `5..=8` for USB 3.0 SuperSpeed).
+    /// Returns the 1-based port number if a free port was found.
+    pub fn attach_auto(&self, dev: Arc<dyn UsbDevice>) -> Option<u8> {
+        let range = if dev.speed() == UsbSpeed::Super {
+            USB2_PORTS..MAX_PORTS
+        } else {
+            0..USB2_PORTS
+        };
+        let port_idx = {
+            let st = self.mmio.lock();
+            range.into_iter().find(|&i| st.ports[i].device.is_none())
+        }?;
+        let port_1based = (port_idx + 1) as u8;
+        self.attach_device(port_1based, dev);
+        Some(port_1based)
+    }
+
+    /// Hot-unplug the device on 1-based root hub port `port_1based` (`1..=8`).
+    /// Returns `true` if a device was attached and has been detached.
+    pub fn detach_device(&self, port_1based: u8) -> bool {
+        if !(1..=MAX_PORTS as u8).contains(&port_1based) {
+            return false;
+        }
+        let port_idx = (port_1based - 1) as usize;
+        let (detached, level, pushed) = {
+            let mut st = self.mmio.lock();
+            if st.ports[port_idx].device.take().is_none() {
+                return false;
+            }
+            st.ports[port_idx].portsc = PORTSC_PP | PORTSC_CSC | (5 << PORTSC_PLS_SHIFT);
+            if st.usbcmd & USBCMD_RS != 0 {
+                st.push_port_change(&*self.mmio.ram, port_1based);
+            }
+            let (l, p) = self.mmio.update_irq(&mut st);
+            (true, l, p)
+        };
+        if detached {
+            self.mmio.deliver_irq(level, pushed);
+        }
+        detached
+    }
+}
+
+fn portsc_connected(port_idx: usize, speed: UsbSpeed) -> u32 {
+    let spd = u32::from(speed.xhci_port_speed_id());
+    if port_idx >= USB2_PORTS && speed == UsbSpeed::Super {
+        // USB 3.0 SuperSpeed ports transition straight to Enabled / U0 on connect.
+        PORTSC_PP | PORTSC_CCS | PORTSC_PED | PORTSC_CSC | (spd << PORTSC_SPEED_SHIFT)
+    } else {
+        PORTSC_PP | PORTSC_CCS | PORTSC_CSC | (7 << PORTSC_PLS_SHIFT) | (spd << PORTSC_SPEED_SHIFT)
+    }
+}
+
+struct TdSegment {
+    param: u64,
+    len: usize,
+    idt: bool,
+}
+
+struct CollectedTd {
+    segments: Vec<TdSegment>,
+    last_normal_gpa: u64,
+    event_data_param: Option<u64>,
+    any_ioc: bool,
+    any_isp: bool,
+    next_ring: RingCursor,
+}
+
+/// Gather a (possibly chained) Normal TRB Transfer Descriptor starting at `start`,
+/// following Link TRBs and consuming an optional trailing Event Data TRB.
+/// Returns `None` if a chained TD's cycle bits have not finished being written yet.
+fn collect_td(ram: &dyn GuestRam, start: RingCursor) -> Option<CollectedTd> {
+    let mut cur = start;
+    let mut segments = Vec::new();
+    let mut last_normal_gpa = start.dequeue;
+    let mut event_data_param = None;
+    let mut any_ioc = false;
+    let mut any_isp = false;
+
+    for _ in 0..MAX_RING_STEPS {
+        if cur.dequeue == 0 {
+            return None;
+        }
+        let mut raw = [0u8; 16];
+        if !ram.read(cur.dequeue, &mut raw) {
+            return None;
+        }
+        let trb = Trb::from_bytes(raw);
+        if trb.cycle() != cur.cycle {
+            return None;
+        }
+        let trb_gpa = cur.dequeue;
+        match trb.trb_type() {
+            TRB_LINK => {
+                cur.dequeue = trb.param & !0xF;
+                if trb.control & TRB_LINK_TC != 0 {
+                    cur.cycle = !cur.cycle;
+                }
+            }
+            TRB_NORMAL => {
+                cur.dequeue = trb_gpa.wrapping_add(16);
+                last_normal_gpa = trb_gpa;
+                if trb.control & TRB_IOC != 0 {
+                    any_ioc = true;
+                }
+                if trb.control & TRB_ISP != 0 {
+                    any_isp = true;
+                }
+                segments.push(TdSegment {
+                    param: trb.param,
+                    len: (trb.status & 0x1_FFFF) as usize,
+                    idt: (trb.control & TRB_IDT) != 0,
+                });
+                if trb.control & TRB_CHAIN == 0 {
+                    return Some(CollectedTd {
+                        segments,
+                        last_normal_gpa,
+                        event_data_param,
+                        any_ioc,
+                        any_isp,
+                        next_ring: cur,
+                    });
+                }
+            }
+            TRB_EVENT_DATA => {
+                cur.dequeue = trb_gpa.wrapping_add(16);
+                if trb.control & TRB_IOC != 0 {
+                    any_ioc = true;
+                }
+                event_data_param = Some(trb.param);
+                if trb.control & TRB_CHAIN == 0 {
+                    return Some(CollectedTd {
+                        segments,
+                        last_normal_gpa,
+                        event_data_param,
+                        any_ioc,
+                        any_isp,
+                        next_ring: cur,
+                    });
+                }
+            }
+            _ => {
+                // Unexpected TRB inside a chain; end TD here so we don't drop it.
+                return (!segments.is_empty()).then_some(CollectedTd {
+                    segments,
+                    last_normal_gpa,
+                    event_data_param,
+                    any_ioc,
+                    any_isp,
+                    next_ring: cur,
+                });
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1379,6 +1697,171 @@ mod tests {
         ram.write_trb(cmd_ring + 16, Trb { param: 0, status: 0, control: (TRB_CMD_NOOP << 10) | 1 });
         wr32(&bus, base + DB_BASE, 0);
         assert_eq!(msis.lock().unwrap().len(), 2, "second command must also fire MSI");
+    }
+
+    #[test]
+    fn xhci_bulk_chained_out_in_and_usb3_hotplug_detach() {
+        struct LoopbackBulk {
+            buf: Mutex<Vec<u8>>,
+        }
+        impl UsbDevice for LoopbackBulk {
+            fn speed(&self) -> UsbSpeed {
+                UsbSpeed::Super
+            }
+            fn reset(&self) {
+                self.buf.lock().unwrap().clear();
+            }
+            fn control_transfer(&self, _setup: SetupPacket, _data_out: &[u8]) -> ControlResult {
+                ControlResult::Ack
+            }
+            fn transfer_out(&self, ep: u8, ep_type: EndpointType, data: &[u8]) -> TransferOutResult {
+                assert_eq!((ep, ep_type), (1, EndpointType::Bulk));
+                self.buf.lock().unwrap().extend_from_slice(data);
+                TransferOutResult::Ack(data.len())
+            }
+            fn transfer_in(&self, ep: u8, ep_type: EndpointType, max_len: usize) -> TransferInResult {
+                assert_eq!((ep, ep_type), (1, EndpointType::Bulk));
+                let mut b = self.buf.lock().unwrap();
+                let n = b.len().min(max_len);
+                let out = b.drain(..n).collect();
+                TransferInResult::Data(out)
+            }
+            fn set_notify(&self, _notify: Arc<dyn Fn() + Send + Sync>) {}
+        }
+
+        let bus = Arc::new(Bus::new());
+        let root = PciRoot::new();
+        root.map_config_ports(&bus).unwrap();
+        let ram = VecRam::new(0x4_0000);
+        let irq = LevelIrq::new();
+
+        let xhci = Xhci::new(
+            Arc::clone(&bus),
+            &root,
+            DEFAULT_ADDRESS,
+            Arc::clone(&ram) as Arc<dyn GuestRam>,
+            Arc::clone(&irq) as Arc<dyn IrqLine>,
+            None,
+        )
+        .unwrap();
+
+        let base = 0x8200_0000u64;
+        let cfg = |reg: u16| 0x8000_0000u32 | (2 << 11) | u32::from(reg & 0xFC);
+        bus.pio_write(0xCF8, &cfg(0x10).to_le_bytes());
+        bus.pio_write(0xCFC, &(base as u32).to_le_bytes());
+        bus.pio_write(0xCF8, &cfg(0x14).to_le_bytes());
+        bus.pio_write(0xCFC, &0u32.to_le_bytes());
+        bus.pio_write(0xCF8, &cfg(0x04).to_le_bytes());
+        bus.pio_write(0xCFC, &u32::from(COMMAND_MEMORY).to_le_bytes());
+
+        // Set up rings and start controller.
+        let dcbaa = 0x1000u64;
+        let erst = 0x2000u64;
+        let evt_ring = 0x3000u64;
+        let cmd_ring = 0x4000u64;
+        let ep0_ring = 0x5000u64;
+        let ep1_out_ring = 0x6000u64;
+        let ep1_in_ring = 0x7000u64;
+        let input_ctx = 0x8000u64;
+        let output_ctx = 0x9000u64;
+        ram.write_bytes(erst, &evt_ring.to_le_bytes());
+        ram.write_bytes(erst + 8, &32u32.to_le_bytes());
+        wr64(&bus, base + OP_BASE + 0x30, dcbaa);
+        wr32(&bus, base + OP_BASE + 0x38, 4);
+        wr32(&bus, base + IR0_BASE + 8, 1);
+        wr64(&bus, base + IR0_BASE + 16, erst);
+        wr64(&bus, base + OP_BASE + 0x18, cmd_ring | 1);
+        wr32(&bus, base + IR0_BASE, IMAN_IE);
+        wr32(&bus, base + OP_BASE, USBCMD_RS | USBCMD_INTE);
+
+        // Hot-plug SuperSpeed device -> lands on USB 3.0 port 5 with CCS|PED|CSC and fires PSC event!
+        let dev = Arc::new(LoopbackBulk { buf: Mutex::new(Vec::new()) });
+        let port = xhci.attach_auto(dev).expect("free USB 3.0 port");
+        assert_eq!(port, 5);
+        let p5 = rd32(&bus, base + PORT_BASE + 4 * 0x10);
+        assert_ne!(p5 & PORTSC_CCS, 0);
+        assert_ne!(p5 & PORTSC_PED, 0, "USB 3.0 port enters U0/PED immediately");
+        assert_eq!(ram.read_trb(evt_ring).trb_type(), TRB_EVT_PORT_STATUS_CHANGE);
+
+        // Enable Slot 1, Address Device on port 5, Configure EP1 OUT (dci=2, BulkOut=2) & EP1 IN (dci=3, BulkIn=6).
+        ram.write_bytes(dcbaa + 8, &output_ctx.to_le_bytes());
+        ram.write_trb(cmd_ring, Trb { param: 0, status: 0, control: (TRB_CMD_ENABLE_SLOT << 10) | 1 });
+        wr32(&bus, base + DB_BASE, 0);
+
+        let mut slot_ctx = [0u32; 8];
+        slot_ctx[1] = 5 << 16; // root hub port 5
+        let mut ep0_ctx = [0u32; 8];
+        ep0_ctx[2] = (ep0_ring | 1) as u32;
+        write_ctx(&*ram, input_ctx + 32, &slot_ctx);
+        write_ctx(&*ram, input_ctx + 64, &ep0_ctx);
+        ram.write_trb(
+            cmd_ring + 16,
+            Trb { param: input_ctx, status: 0, control: (TRB_CMD_ADDRESS_DEVICE << 10) | (1 << 24) | 1 },
+        );
+        wr32(&bus, base + DB_BASE, 0);
+
+        // Configure EP1 OUT (dci=2) and EP1 IN (dci=3).
+        let mut icc = [0u32; 8];
+        icc[1] = (1 << 0) | (1 << 2) | (1 << 3);
+        write_ctx(&*ram, input_ctx, &icc);
+        let mut ep1_out_ctx = [0u32; 8];
+        ep1_out_ctx[1] = (2 << 3) | (1024 << 16); // Bulk OUT
+        ep1_out_ctx[2] = (ep1_out_ring | 1) as u32;
+        write_ctx(&*ram, input_ctx + 3 * 32, &ep1_out_ctx);
+        let mut ep1_in_ctx = [0u32; 8];
+        ep1_in_ctx[1] = (6 << 3) | (1024 << 16); // Bulk IN
+        ep1_in_ctx[2] = (ep1_in_ring | 1) as u32;
+        write_ctx(&*ram, input_ctx + 4 * 32, &ep1_in_ctx);
+        ram.write_trb(
+            cmd_ring + 32,
+            Trb { param: input_ctx, status: 0, control: (TRB_CMD_CONFIGURE_EP << 10) | (1 << 24) | 1 },
+        );
+        wr32(&bus, base + DB_BASE, 0);
+
+        // Chained Bulk OUT TD: segment 1 (IDT "ABCD") + segment 2 (RAM "EFGH1234") + EVENT_DATA!
+        let src_buf = 0x1_0000u64;
+        ram.write_bytes(src_buf, b"EFGH1234");
+        ram.write_trb(
+            ep1_out_ring,
+            Trb {
+                param: u64::from(u32::from_le_bytes(*b"ABCD")),
+                status: 4,
+                control: (TRB_NORMAL << 10) | TRB_IDT | TRB_CHAIN | 1,
+            },
+        );
+        ram.write_trb(
+            ep1_out_ring + 16,
+            Trb { param: src_buf, status: 8, control: (TRB_NORMAL << 10) | TRB_CHAIN | 1 },
+        );
+        ram.write_trb(
+            ep1_out_ring + 32,
+            Trb { param: 0xBEEF_0001, status: 0, control: (TRB_EVENT_DATA << 10) | TRB_IOC | 1 },
+        );
+        wr32(&bus, base + DB_BASE + 4, 2); // Slot 1, DCI 2 (Bulk OUT)
+        let out_evt = ram.read_trb(evt_ring + 4 * 16);
+        assert_eq!(out_evt.trb_type(), TRB_EVT_TRANSFER);
+        assert_ne!(out_evt.control & TRB_EVT_ED, 0, "EVENT_DATA flag set");
+        assert_eq!(out_evt.param, 0xBEEF_0001);
+        assert_eq!(out_evt.status & 0x00FF_FFFF, 12);
+
+        // Chained Bulk IN TD: scatter into two 6-byte buffers.
+        let dst1 = 0x1_1000u64;
+        let dst2 = 0x1_2000u64;
+        ram.write_trb(ep1_in_ring, Trb { param: dst1, status: 6, control: (TRB_NORMAL << 10) | TRB_CHAIN | 1 });
+        ram.write_trb(
+            ep1_in_ring + 16,
+            Trb { param: dst2, status: 6, control: (TRB_NORMAL << 10) | TRB_IOC | 1 },
+        );
+        wr32(&bus, base + DB_BASE + 4, 3); // Slot 1, DCI 3 (Bulk IN)
+        assert_eq!(&ram.read_bytes(dst1, 6), b"ABCDEF");
+        assert_eq!(&ram.read_bytes(dst2, 6), b"GH1234");
+
+        // Hot-unplug port 5 -> CCS/PED cleared, CSC set, PSC event posted!
+        assert!(xhci.detach_device(5));
+        let p5_after = rd32(&bus, base + PORT_BASE + 4 * 0x10);
+        assert_eq!(p5_after & (PORTSC_CCS | PORTSC_PED), 0);
+        assert_ne!(p5_after & PORTSC_CSC, 0);
+        assert_eq!(ram.read_trb(evt_ring + 6 * 16).trb_type(), TRB_EVT_PORT_STATUS_CHANGE);
     }
 
     #[test]

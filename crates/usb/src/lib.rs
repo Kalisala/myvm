@@ -67,11 +67,40 @@ impl SetupPacket {
     }
 }
 
+/// USB endpoint transfer type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndpointType {
+    Control,
+    Isoch,
+    Bulk,
+    Interrupt,
+}
+
 /// Result of handling a control transfer on endpoint 0.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlResult {
     Data(Vec<u8>),
     Ack,
+    /// Asynchronous control transfer is in flight; xHCI leaves the TD parked
+    /// and re-polls when the device calls its notify callback.
+    Pending,
+    Stall,
+}
+
+/// Result of an IN transfer (Bulk, Interrupt, or Isoch) on endpoint `1..=15`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransferInResult {
+    Data(Vec<u8>),
+    Pending,
+    Stall,
+}
+
+/// Result of an OUT transfer (Bulk, Interrupt, or Isoch) on endpoint `1..=15`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransferOutResult {
+    /// Bytes consumed from the host buffer.
+    Ack(usize),
+    Pending,
     Stall,
 }
 
@@ -80,7 +109,28 @@ pub trait UsbDevice: Send + Sync {
     fn speed(&self) -> UsbSpeed;
     fn reset(&self);
     fn control_transfer(&self, setup: SetupPacket, data_out: &[u8]) -> ControlResult;
-    fn interrupt_in(&self, endpoint: u8, max_len: usize) -> Option<Vec<u8>>;
+
+    /// Legacy convenience method for polling an Interrupt IN endpoint.
+    fn interrupt_in(&self, _endpoint: u8, _max_len: usize) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Perform a non-blocking IN transfer on `endpoint` (`1..=15`).
+    fn transfer_in(&self, endpoint: u8, ep_type: EndpointType, max_len: usize) -> TransferInResult {
+        match ep_type {
+            EndpointType::Interrupt => match self.interrupt_in(endpoint, max_len) {
+                Some(bytes) => TransferInResult::Data(bytes),
+                None => TransferInResult::Pending,
+            },
+            _ => TransferInResult::Stall,
+        }
+    }
+
+    /// Perform a non-blocking OUT transfer on `endpoint` (`1..=15`).
+    fn transfer_out(&self, _endpoint: u8, _ep_type: EndpointType, _data: &[u8]) -> TransferOutResult {
+        TransferOutResult::Stall
+    }
+
     fn set_notify(&self, notify: Arc<dyn Fn() + Send + Sync>);
 }
 
