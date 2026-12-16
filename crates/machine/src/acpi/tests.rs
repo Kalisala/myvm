@@ -20,7 +20,7 @@ fn build(vcpus: u32, ram: u64) -> (AcpiConfig, AcpiTables) {
 
 fn build_with_tpm(vcpus: u32, ram: u64, tpm: bool) -> (AcpiConfig, AcpiTables) {
     let layout = MemoryLayout::new(ram, vcpus, CODE_LEN, VARS_LEN).unwrap();
-    let config = AcpiConfig { vcpus, layout, tpm };
+    let config = AcpiConfig { vcpus, layout, tpm, com2: false };
     let tables = AcpiTables::build(&config).unwrap();
     (config, tables)
 }
@@ -492,11 +492,11 @@ fn rsdp_is_acpi_2_and_points_at_the_tables() {
 fn bad_configurations_are_rejected() {
     let layout = MemoryLayout::new(1 << 30, 2, CODE_LEN, VARS_LEN).unwrap();
     assert_eq!(
-        AcpiTables::build(&AcpiConfig { vcpus: 3, layout, tpm: true }),
+        AcpiTables::build(&AcpiConfig { vcpus: 3, layout, tpm: true, com2: false }),
         Err(AcpiError::VcpuMismatch { config: 3, layout: 2 })
     );
     assert_eq!(
-        AcpiTables::build(&AcpiConfig { vcpus: 0, layout, tpm: true }),
+        AcpiTables::build(&AcpiConfig { vcpus: 0, layout, tpm: true, com2: false }),
         Err(AcpiError::BadVcpuCount(0))
     );
 }

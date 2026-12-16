@@ -31,6 +31,9 @@ options:
   --iso <file>          ISO image attached as an AHCI ATAPI CD-ROM (00:1F.2)
   --usb <VID:PID>       pass through a host USB device on xHCI (repeatable; see `myvm usb list`)
   --usb-disk <file>     attach a disk image as a virtual USB Mass Storage drive on xHCI (repeatable)
+  --com2 <target>       attach COM2 (0x2F8, IRQ 3): COMn[:baud], loopback, or tcp:host:port
+  --no-net              disable the Intel 82574L (e1000e) user-mode NAT network adapter
+  --no-audio            disable the Intel ICH9 HDA audio controller
   --ram <size>          guest RAM, e.g. 512M or 2G (default 2G)
   --vcpus <n>           virtual CPUs, 1 to 255 (default 1)
   --gui                 open a host window showing the VM display with keyboard and mouse input
@@ -63,6 +66,9 @@ pub struct Options {
     pub iso: Option<PathBuf>,
     pub usb: Vec<usb::UsbFilter>,
     pub usb_disks: Vec<PathBuf>,
+    pub com2: Option<devices::SerialSpec>,
+    pub net: bool,
+    pub audio: bool,
     pub ram_bytes: u64,
     pub vcpus: u32,
     pub timeout: Option<Duration>,
@@ -123,6 +129,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut iso = None;
     let mut usb = Vec::new();
     let mut usb_disks = Vec::new();
+    let mut com2 = None;
+    let mut net = true;
+    let mut audio = true;
     let mut ram_bytes = DEFAULT_RAM;
     let mut vcpus = 1u32;
     let mut timeout_secs: Option<f64> = None;
@@ -156,6 +165,15 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 usb.push(filter);
             }
             "--usb-disk" => usb_disks.push(PathBuf::from(value()?)),
+            "--com2" => {
+                let raw = value()?;
+                let spec = devices::SerialSpec::parse(&raw).map_err(|e| format!("--com2: {e}"))?;
+                com2 = Some(spec);
+            }
+            "--net" => net = true,
+            "--no-net" => net = false,
+            "--audio" => audio = true,
+            "--no-audio" => audio = false,
             "--ram" => ram_bytes = parse_size(&value()?).map_err(|e| format!("--ram: {e}"))?,
             "--vcpus" => {
                 vcpus = value()?.parse().map_err(|_| "--vcpus needs a number".to_owned())?;
@@ -214,6 +232,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         iso,
         usb,
         usb_disks,
+        com2,
+        net,
+        audio,
         ram_bytes,
         vcpus,
         timeout,
@@ -334,7 +355,12 @@ fn boot(opts: &Options) -> ExitCode {
         }
     }
 
-    let mut storage = PcStorage::default();
+    let mut storage = PcStorage {
+        com2: opts.com2.clone(),
+        net: opts.net,
+        audio: opts.audio,
+        ..PcStorage::default()
+    };
     if let Some(disk_path) = &opts.disk {
         match storage::open_disk(disk_path, false) {
             Ok(d) => storage.disk = Some(d),
@@ -697,6 +723,9 @@ mod tests {
         assert!(o.large_pages);
         assert!(o.hyperv);
         assert!(o.tpm);
+        assert!(o.net);
+        assert!(o.audio);
+        assert_eq!(o.com2, None);
         assert_eq!(o.max_restarts, DEFAULT_RESTARTS);
     }
 
@@ -705,6 +734,7 @@ mod tests {
         let o = parse(&args(&[
             "--firmware", "fw", "--vars", "vm.vars", "--disk", "vm.raw", "--iso", "linux.iso",
             "--usb", "0781:5567", "--usb", "0x1d6b:0x0002", "--usb-disk", "stick.qcow2",
+            "--com2", "COM3:115200", "--no-net", "--no-audio",
             "--ram", "512M", "--vcpus", "4", "--timeout", "2.5", "--stats",
             "--debugcon", "-", "--max-restarts", "0", "--no-large-pages", "--no-hyperv", "--no-tpm", "-i",
         ]))
@@ -720,6 +750,12 @@ mod tests {
             ]
         );
         assert_eq!(o.usb_disks, vec![PathBuf::from("stick.qcow2")]);
+        assert_eq!(
+            o.com2,
+            Some(devices::SerialSpec::HostPort { name: "COM3".into(), baud_rate: 115_200 })
+        );
+        assert!(!o.net);
+        assert!(!o.audio);
         assert_eq!(o.ram_bytes, 512 << 20);
         assert_eq!(o.vcpus, 4);
         assert_eq!(o.timeout, Some(Duration::from_millis(2500)));

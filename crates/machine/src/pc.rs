@@ -27,11 +27,12 @@ use devices::rtc::{RTC_BASE, RTC_LEN, Rtc, RtcZone};
 use devices::time::{Clock, TimerQueue};
 use devices::{
     AHCI_PCI_ADDRESS, AcpiPm, Ahci, BOCHS_DEFAULT_VRAM_SIZE, BOCHS_PCI_ADDRESS, BochsDisplay, Bus, COM1_BASE,
-    COM1_LEN, DEBUGCON_PORT, DebugCon, FW_CFG_BASE, FW_CFG_LEN, FwCfgBuilder, GuestMemoryMapper, GuestRam,
-    HostClock, HPET_BASE, HPET_LEN, Hpet, HpetIrqs, HyperV, I8042, I8042_CMD_PORT, I8042_DATA_PORT,
-    INT_ROUTE_PINS, IOAPIC_BASE, IOAPIC_MMIO_LEN, IoApic, NVME_PCI_ADDRESS, Nvme, Pic, PicPort, PioDevice,
-    ResetControl, SYSTEM_CONTROL_A_PORT, Serial16550, SleepState, TPM_CRB_BASE, TPM_CRB_LEN, TimerThread,
-    TpmCrb, XHCI_PCI_ADDRESS, Xhci,
+    COM1_LEN, COM2_BASE, COM2_IRQ, DEBUGCON_PORT, DebugCon, E1000E_PCI_ADDRESS, E1000e, FW_CFG_BASE,
+    FW_CFG_LEN, FwCfgBuilder, GuestMemoryMapper, GuestRam, HDA_PCI_ADDRESS, HPET_BASE, HPET_LEN, HostClock,
+    Hpet, HpetIrqs, HyperV, I8042, I8042_CMD_PORT, I8042_DATA_PORT, INT_ROUTE_PINS, IOAPIC_BASE,
+    IOAPIC_MMIO_LEN, IntelHda, IoApic, NVME_PCI_ADDRESS, Nvme, Pic, PicPort, PioDevice, ResetControl,
+    SYSTEM_CONTROL_A_PORT, Serial16550, SerialBridge, SerialSpec, SleepState, TPM_CRB_BASE, TPM_CRB_LEN,
+    TimerThread, TpmCrb, XHCI_PCI_ADDRESS, Xhci,
 };
 use hv::{
     Hypervisor, InterruptRequest, MemFlags, SpecialRegs, StandardRegs, Vcpu, VcpuExit, Vm, VmConfig,
@@ -100,7 +101,8 @@ pub struct PcIo {
     pub debugcon: Box<dyn Write + Send>,
 }
 
-/// Optional virtual storage and USB devices attached to the PC.
+/// Optional virtual storage, USB, serial, network, and audio devices attached
+/// to the PC.
 #[derive(Clone, Default)]
 pub struct PcStorage {
     /// Virtual hard disk attached to the PCIe NVMe controller (`00:03.0`, NSID 1).
@@ -110,6 +112,12 @@ pub struct PcStorage {
     /// Extra USB devices (host passthrough or virtual USB mass storage) attached to
     /// free xHCI root hub ports according to their speed.
     pub usb_devices: Vec<Arc<dyn usb::UsbDevice>>,
+    /// Optional COM2 (`0x2F8`, IRQ 3) host serial passthrough, loopback, or TCP bridge.
+    pub com2: Option<SerialSpec>,
+    /// Attach the Intel 82574L (`e1000e`, `00:04.0`) NIC backed by user-mode NAT.
+    pub net: bool,
+    /// Attach the Intel ICH9 HDA (`00:05.0`) audio controller backed by `cpal`.
+    pub audio: bool,
 }
 
 /// Why a [`PcMachine::run`] ended.
@@ -242,6 +250,9 @@ pub struct PcMachine<H: Hypervisor> {
     _nvme: Option<Arc<Nvme>>,
     ahci: Option<Arc<Ahci>>,
     xhci: Arc<Xhci>,
+    _e1000e: Option<Arc<E1000e>>,
+    _hda: Option<Arc<IntelHda>>,
+    _com2_bridge: Option<SerialBridge>,
     vm: Arc<H::Vm>,
     memory: Arc<GuestMemory>,
     bus: Arc<Bus>,
@@ -400,6 +411,14 @@ where
 
         let uart = Arc::new(Serial16550::new_with_irq(io.serial, isa(4)));
         bus.add_pio(COM1_BASE, COM1_LEN, Arc::clone(&uart) as Arc<dyn PioDevice>)?;
+        let com2_bridge = match &storage.com2 {
+            Some(spec) => {
+                let (com2_uart, bridge) = SerialBridge::open(spec, isa(COM2_IRQ)).map_err(Error::Io)?;
+                bus.add_pio(COM2_BASE, COM1_LEN, com2_uart as Arc<dyn PioDevice>)?;
+                Some(bridge)
+            }
+            None => None,
+        };
         bus.add_pio(DEBUGCON_PORT, 1, Arc::new(DebugCon::new(io.debugcon)))?;
 
         // Intel 8042 PS/2 keyboard (IRQ 1) and aux mouse (IRQ 12) controller.
@@ -496,6 +515,40 @@ where
             None => None,
         };
 
+        // Optional Intel 82574L e1000e NIC at 00:04.0 (INTA -> GSI 16 + ((4 + 0) % 8) = 20, plus 64-bit MSI).
+        let e1000e = if storage.net {
+            let nic_irq: Arc<dyn IrqLine> = Arc::new(ChipLine::new(Arc::clone(&ioapic_chip), 20));
+            Some(
+                E1000e::new_nat(
+                    Arc::clone(&bus),
+                    &root,
+                    E1000E_PCI_ADDRESS,
+                    Arc::clone(&ram),
+                    nic_irq,
+                    Some(Arc::clone(&msi_sink)),
+                )
+                .map_err(Error::Io)?,
+            )
+        } else {
+            None
+        };
+
+        // Optional Intel ICH9 HDA audio controller at 00:05.0 (INTA -> GSI 16 + ((5 + 0) % 8) = 21, plus 64-bit MSI).
+        let hda = if storage.audio {
+            let hda_irq: Arc<dyn IrqLine> = Arc::new(ChipLine::new(Arc::clone(&ioapic_chip), 21));
+            Some(IntelHda::new(
+                Arc::clone(&bus),
+                &root,
+                HDA_PCI_ADDRESS,
+                Arc::clone(&ram),
+                Arc::clone(&clock),
+                hda_irq,
+                Some(Arc::clone(&msi_sink)),
+            )?)
+        } else {
+            None
+        };
+
         // Optional ICH9 AHCI SATA controller at 00:1F.2 (INTA -> GSI 16 + ((31 + 0) % 8) = 23, plus 64-bit MSI).
         let ahci = match storage.cdrom {
             Some(cdrom) => {
@@ -518,7 +571,13 @@ where
         // fw_cfg: memory map, ACPI tables and CPU counts.
         let mut fw = FwCfgBuilder::new();
         fw.add_file("etc/e820", layout.e820())?;
-        AcpiTables::build(&AcpiConfig { vcpus: cfg.vcpus, layout, tpm: cfg.tpm })?.add_to_fw_cfg(&mut fw)?;
+        AcpiTables::build(&AcpiConfig {
+            vcpus: cfg.vcpus,
+            layout,
+            tpm: cfg.tpm,
+            com2: storage.com2.is_some(),
+        })?
+        .add_to_fw_cfg(&mut fw)?;
         fw.add_bytes(FW_KEY_NB_CPUS, (cfg.vcpus as u16).to_le_bytes().to_vec())?;
         fw.add_bytes(FW_KEY_MAX_CPUS, (cfg.vcpus as u16).to_le_bytes().to_vec())?;
         fw.add_file("bootorder", Vec::new())?;
@@ -529,6 +588,9 @@ where
             _nvme: nvme,
             ahci,
             xhci,
+            _e1000e: e1000e,
+            _hda: hda,
+            _com2_bridge: com2_bridge,
             vm,
             memory,
             bus,

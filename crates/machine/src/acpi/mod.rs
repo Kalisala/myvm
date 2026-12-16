@@ -34,6 +34,8 @@ pub struct AcpiConfig {
     pub layout: MemoryLayout,
     /// Emit the `TPM2` ACPI table and `\_SB_.TPM_` (`MSFT0101`) DSDT node.
     pub tpm: bool,
+    /// Emit `\_SB_.PCI0.LPC_.COM2` (`PNP0501`, IO `0x2F8`, IRQ 3) in the DSDT.
+    pub com2: bool,
 }
 
 /// Why the tables cannot be built.
@@ -71,7 +73,7 @@ impl AcpiTables {
         }
 
         let facs_bytes = tables::facs();
-        let dsdt_bytes = tables::with_header(b"DSDT", 2, &dsdt::body(&config.layout, config.tpm));
+        let dsdt_bytes = tables::with_header(b"DSDT", 2, &dsdt::body(&config.layout, config.tpm, config.com2));
         let madt_bytes = tables::madt(vcpus);
         let mcfg_bytes = tables::mcfg(&config.layout);
         let hpet_bytes = tables::hpet();

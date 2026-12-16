@@ -19,6 +19,7 @@ const USAGE: &str = "usage:
   myvm hello [--stats]
   myvm disk create <path> <size>         create a virtual disk (.raw/.qcow2/.vhdx, e.g. 4G)
   myvm usb list                          list USB devices connected to the host
+  myvm serial list                       list COM / serial ports on the host
   myvm boot --firmware <dir> [options]   (myvm boot --help)";
 
 fn main() -> ExitCode {
@@ -28,6 +29,7 @@ fn main() -> ExitCode {
         Some("boot") => boot::run(&args[1..]),
         Some("disk") => disk_cmd(&args[1..]),
         Some("usb") => usb_cmd(&args[1..]),
+        Some("serial") => serial_cmd(&args[1..]),
         _ => match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
             ["caps"] => caps(),
             ["hello"] => hello(false),
@@ -84,6 +86,41 @@ fn usb_cmd(args: &[String]) -> ExitCode {
         },
         _ => {
             eprintln!("usage: myvm usb list");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn serial_cmd(args: &[String]) -> ExitCode {
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["list"] => match devices::list_host_serial_ports() {
+            Ok(ports) => {
+                if ports.is_empty() {
+                    println!("no host serial ports found");
+                    return ExitCode::SUCCESS;
+                }
+                println!("{:<12} {:<10} DETAIL", "PORT", "TYPE");
+                for p in &ports {
+                    println!(
+                        "{:<12} {:<10} {}",
+                        p.name,
+                        p.port_type,
+                        p.detail.as_deref().unwrap_or("-")
+                    );
+                }
+                println!(
+                    "\n{} host serial port(s). Pass --com2 <PORT[:baud]> (or --com2 loopback) to `myvm boot`.",
+                    ports.len()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("serial list: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        _ => {
+            eprintln!("usage: myvm serial list");
             ExitCode::from(2)
         }
     }

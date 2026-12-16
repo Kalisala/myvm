@@ -32,9 +32,9 @@ const PCI_GSI_SPAN: u32 = 8;
 const LPC_ADR: u32 = 0x001F_0000;
 
 /// The AML bytecode of the DSDT body (everything after the table header).
-pub fn body(layout: &MemoryLayout, tpm: bool) -> Vec<u8> {
+pub fn body(layout: &MemoryLayout, tpm: bool, com2: bool) -> Vec<u8> {
     let mut out = Vec::new();
-    sb_scope(layout, tpm).to_aml_bytes(&mut out);
+    sb_scope(layout, tpm, com2).to_aml_bytes(&mut out);
     soft_off_state().to_aml_bytes(&mut out);
     out
 }
@@ -67,7 +67,7 @@ fn encode(object: &dyn Aml) -> Encoded {
 }
 
 /// `Scope(\_SB_) { Device(PCI0) { ... } [Device(TPM_) { ... }] }`.
-fn sb_scope(layout: &MemoryLayout, tpm: bool) -> Encoded {
+fn sb_scope(layout: &MemoryLayout, tpm: bool, com2: bool) -> Encoded {
     let hid = pnp_name("_HID", "PNP0A08");
     let cid = pnp_name("_CID", "PNP0A03");
     let uid = Name::new(Path::new("_UID"), &0u8);
@@ -76,7 +76,7 @@ fn sb_scope(layout: &MemoryLayout, tpm: bool) -> Encoded {
     let crs = root_resources(layout);
     let prt = pci_routing();
     let res0 = ecam_reservation(layout);
-    let lpc = lpc_bridge(layout);
+    let lpc = lpc_bridge(layout, com2);
     let pci0 = Device::new(Path::new("PCI0"), vec![&hid, &cid, &uid, &seg, &bbn, &crs, &prt, &res0, &lpc]);
     if tpm {
         let tpm_dev = tpm_device(layout);
@@ -146,8 +146,8 @@ fn pnp_name(path: &str, id: &str) -> Name {
     Name::new(Path::new(path), &EISAName::new(id))
 }
 
-/// `Device(LPC_)` with the ISA devices: RTC, COM1 and HPET.
-fn lpc_bridge(layout: &MemoryLayout) -> Encoded {
+/// `Device(LPC_)` with the ISA devices: RTC, COM1, optional COM2, HPET, PS/2.
+fn lpc_bridge(layout: &MemoryLayout, with_com2: bool) -> Encoded {
     let adr = Name::new(Path::new("_ADR"), &LPC_ADR);
 
     // RTC: ports 0x70-0x71, IRQ 8.
@@ -164,6 +164,14 @@ fn lpc_bridge(layout: &MemoryLayout) -> Encoded {
     let com_irq = Interrupt::new(true, true, false, false, 4);
     let com_crs = Name::new(Path::new("_CRS"), &ResourceTemplate::new(vec![&com_io, &com_irq]));
     let com1 = Device::new(Path::new("COM1"), vec![&com_hid, &com_uid, &com_crs]);
+
+    // Optional COM2: ports 0x2F8-0x2FF, IRQ 3.
+    let com2_hid = pnp_name("_HID", "PNP0501");
+    let com2_uid = Name::new(Path::new("_UID"), &2u8);
+    let com2_io = IO::new(0x02F8, 0x02F8, 0x01, 0x08);
+    let com2_irq = Interrupt::new(true, true, false, false, 3);
+    let com2_crs = Name::new(Path::new("_CRS"), &ResourceTemplate::new(vec![&com2_io, &com2_irq]));
+    let com2 = Device::new(Path::new("COM2"), vec![&com2_hid, &com2_uid, &com2_crs]);
 
     // HPET: one 1 KiB read-only region at the HPET base.
     let hpet_hid = pnp_name("_HID", "PNP0103");
@@ -187,7 +195,12 @@ fn lpc_bridge(layout: &MemoryLayout) -> Encoded {
     let mou_crs = Name::new(Path::new("_CRS"), &ResourceTemplate::new(vec![&mou_irq]));
     let mou = Device::new(Path::new("MOU_"), vec![&mou_hid, &mou_crs]);
 
-    encode(&Device::new(Path::new("LPC_"), vec![&adr, &rtc, &com1, &hpet, &kbd, &mou]))
+    let mut children: Vec<&dyn Aml> = vec![&adr, &rtc, &com1];
+    if with_com2 {
+        children.push(&com2);
+    }
+    children.extend([&hpet as &dyn Aml, &kbd, &mou]);
+    encode(&Device::new(Path::new("LPC_"), children))
 }
 
 /// `Name(\_S5_, Package { 0, 0 })`: SLP_TYPa and SLP_TYPb for soft-off.
