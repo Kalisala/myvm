@@ -12,7 +12,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use super::config::{BAR_COUNT, COMMAND_IO, COMMAND_MEMORY, ConfigError, ConfigSpace};
+use super::config::{BAR_COUNT, COMMAND_IO, COMMAND_MEMORY, ConfigError, ConfigSpace, MsiConfig};
 use super::region::{Region, Span, retarget};
 use super::{BarKind, PciDevice};
 use crate::Bus;
@@ -62,6 +62,12 @@ impl Type0Function {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Read the current 64-bit MSI configuration from a previously added MSI
+    /// capability at `cap_offset`.
+    pub fn msi_config(&self, cap_offset: usize) -> MsiConfig {
+        self.lock().config.msi_config(cap_offset)
     }
 }
 

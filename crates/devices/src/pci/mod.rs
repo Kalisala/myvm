@@ -13,7 +13,9 @@ mod region;
 mod root;
 mod type0;
 
-pub use config::{BAR_COUNT, BarKind, BarSpec, COMMAND_IO, COMMAND_MEMORY, ConfigError, ConfigSpace, Header};
+pub use config::{
+    BAR_COUNT, BarKind, BarSpec, COMMAND_IO, COMMAND_MEMORY, ConfigError, ConfigSpace, Header, MsiConfig,
+};
 pub use ecam::PciEcam;
 pub use ich9::Ich9Lpc;
 pub use q35::Q35Mch;
@@ -35,6 +37,78 @@ pub use type0::Type0Function;
 pub trait PciDevice: Send + Sync {
     fn config_read(&self, offset: u16, data: &mut [u8]);
     fn config_write(&self, offset: u16, data: &[u8]);
+}
+
+/// Callback that delivers a PCI MSI interrupt directly to the hypervisor's
+/// local APICs.
+pub type MsiSink = std::sync::Arc<dyn Fn(&hv::InterruptRequest) + Send + Sync>;
+
+/// Combined PCI interrupt router: uses 64-bit MSI when enabled by the guest,
+/// falling back to the legacy INTx [`crate::irq::IrqLine`] otherwise.
+pub struct PciInterrupt {
+    intx: std::sync::Arc<dyn crate::irq::IrqLine>,
+    msi_sink: Option<MsiSink>,
+    msi_source: std::sync::OnceLock<(std::sync::Weak<Type0Function>, usize)>,
+    last_asserted: std::sync::atomic::AtomicBool,
+}
+
+impl PciInterrupt {
+    pub fn new(intx: std::sync::Arc<dyn crate::irq::IrqLine>, msi_sink: Option<MsiSink>) -> Self {
+        Self {
+            intx,
+            msi_sink,
+            msi_source: std::sync::OnceLock::new(),
+            last_asserted: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Bind the [`Type0Function`] and MSI capability offset after construction.
+    pub fn bind_msi(&self, func: &std::sync::Arc<Type0Function>, cap_offset: usize) {
+        let _ = self
+            .msi_source
+            .set((std::sync::Arc::downgrade(func), cap_offset));
+    }
+
+    fn current_msi(&self) -> Option<hv::InterruptRequest> {
+        let (weak, off) = self.msi_source.get()?;
+        let func = weak.upgrade()?;
+        func.msi_config(*off).to_interrupt_request()
+    }
+
+    /// Update the interrupt level. When MSI is enabled, fires an MSI edge on a
+    /// `false -> true` transition (or when `pulse` is requested) and keeps INTx
+    /// deasserted.
+    pub fn set_level(&self, asserted: bool) {
+        let prev = self
+            .last_asserted
+            .swap(asserted, std::sync::atomic::Ordering::AcqRel);
+        if let Some(req) = self.current_msi() {
+            self.intx.set_level(false);
+            if asserted
+                && !prev
+                && let Some(sink) = &self.msi_sink
+            {
+                sink(&req);
+            }
+            return;
+        }
+        self.intx.set_level(asserted);
+    }
+
+    /// Always fire an MSI message when MSI is enabled (used for new completion
+    /// events like NVMe CQEs), or assert legacy INTx otherwise.
+    pub fn trigger(&self) {
+        self.last_asserted
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(req) = self.current_msi() {
+            self.intx.set_level(false);
+            if let Some(sink) = &self.msi_sink {
+                sink(&req);
+            }
+            return;
+        }
+        self.intx.set_level(true);
+    }
 }
 
 /// Bus/device/function address. Segment 0 only.

@@ -91,6 +91,49 @@ enum Bar {
     Single(BarSpec),
 }
 
+/// Decoded 64-bit PCI MSI capability configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MsiConfig {
+    pub enabled: bool,
+    pub address: u64,
+    pub data: u16,
+}
+
+impl MsiConfig {
+    /// Decode x86 MSI address/data (Intel SDM Vol. 3 §10.11.1) into a hypervisor
+    /// [`hv::InterruptRequest`], if enabled and targeting the LAPIC MSI range
+    /// (`0xFEE0_0000..0xFEF0_0000`).
+    pub fn to_interrupt_request(self) -> Option<hv::InterruptRequest> {
+        if !self.enabled {
+            return None;
+        }
+        // Standard x86 MSI address prefix: bits 31:20 == 0xFEE.
+        if (self.address >> 20) != 0xFEE {
+            return None;
+        }
+        let destination = ((self.address >> 12) & 0xFF) as u32;
+        let logical_destination = (self.address & (1 << 2)) != 0;
+        let vector = (self.data & 0xFF) as u8;
+        let delivery = match (self.data >> 8) & 0x7 {
+            0 => hv::DeliveryMode::Fixed,
+            1 => hv::DeliveryMode::LowestPriority,
+            2 => hv::DeliveryMode::Smi,
+            4 => hv::DeliveryMode::Nmi,
+            5 => hv::DeliveryMode::Init,
+            7 => hv::DeliveryMode::ExtInt,
+            _ => hv::DeliveryMode::Fixed,
+        };
+        let level_triggered = (self.data & (1 << 15)) != 0;
+        Some(hv::InterruptRequest {
+            vector,
+            delivery,
+            destination,
+            logical_destination,
+            level_triggered,
+        })
+    }
+}
+
 /// A type-0 configuration header with per-byte write masks and BAR emulation.
 pub struct ConfigSpace {
     bytes: [u8; CONFIG_SPACE_LEN],
@@ -259,6 +302,39 @@ impl ConfigSpace {
         self.cap_end = start + len;
         self.last_cap = Some(start);
         Ok(start)
+    }
+
+    /// Append a standard 1-vector 64-bit PCI MSI capability (Cap ID `0x05`,
+    /// 16 bytes) and return its config-space offset.
+    pub fn add_msi_capability(&mut self) -> Result<usize, ConfigError> {
+        // Body (14 bytes after ID + Next):
+        //   +2..+4:  Message Control (bit 7 = 64-bit capable -> 0x0080)
+        //   +4..+8:  Message Address Low
+        //   +8..+12: Message Address High
+        //   +12..+14: Message Data
+        //   +14..+16: Reserved
+        let mut body = [0u8; 14];
+        body[0] = 0x80; // 64-bit address capable, 1 vector (MMC = 0)
+        let off = self.add_capability(0x05, &body)?;
+        // Writable: Message Control bit 0 (MSI Enable), Addr Lo[31:2], Addr Hi, Data.
+        self.set_writable(off + 2, 2, 0x0001);
+        self.set_writable(off + 4, 4, 0xFFFF_FFFC);
+        self.set_writable(off + 8, 4, 0xFFFF_FFFF);
+        self.set_writable(off + 12, 2, 0xFFFF);
+        Ok(off)
+    }
+
+    /// Read the current 64-bit MSI configuration from the capability at `cap_offset`.
+    pub fn msi_config(&self, cap_offset: usize) -> MsiConfig {
+        let ctrl = self.register(cap_offset + 2, 2) as u16;
+        let addr_lo = self.register(cap_offset + 4, 4);
+        let addr_hi = self.register(cap_offset + 8, 4);
+        let data = self.register(cap_offset + 12, 2) as u16;
+        MsiConfig {
+            enabled: ctrl & 1 != 0,
+            address: addr_lo | (addr_hi << 32),
+            data,
+        }
     }
 
     /// Read `data.len()` bytes starting at `offset`. Beyond the header: 0.
@@ -460,5 +536,26 @@ mod tests {
         assert_eq!(b, [0; 4]);
         c.write(0x0FE, &[1, 2, 3, 4]); // unimplemented registers ignore writes
         assert_eq!(c.register(0x0FE, 2), 0);
+    }
+
+    #[test]
+    fn msi_64bit_capability_decodes_x86_interrupt_request() {
+        let mut c = ConfigSpace::new(&header());
+        let off = c.add_msi_capability().unwrap();
+        assert_eq!(c.register(off, 1), 0x05);
+        assert_eq!(c.register(off + 2, 2), 0x0080); // 64-bit capable, disabled
+        assert_eq!(c.msi_config(off).to_interrupt_request(), None);
+
+        // Program destination APIC ID 2, vector 0x45, Fixed edge-triggered, enable MSI.
+        write32(&mut c, off + 4, 0xFEE0_2000);
+        write32(&mut c, off + 8, 0);
+        c.write(off + 12, &0x0045u16.to_le_bytes());
+        c.write(off + 2, &0x0001u16.to_le_bytes());
+        let req = c.msi_config(off).to_interrupt_request().unwrap();
+        assert_eq!(req.destination, 2);
+        assert_eq!(req.vector, 0x45);
+        assert_eq!(req.delivery, hv::DeliveryMode::Fixed);
+        assert!(!req.logical_destination);
+        assert!(!req.level_triggered);
     }
 }

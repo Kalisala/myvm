@@ -8,15 +8,16 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Write};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::PioDevice;
+use crate::irq::{IrqLine, NullLine};
 
 /// COM1 I/O base port.
 pub const COM1_BASE: u16 = 0x3F8;
 /// Number of 16550 registers (ports).
 pub const COM1_LEN: u16 = 8;
-/// ISA interrupt line of COM1. Not wired to anything yet.
+/// ISA interrupt line of COM1.
 pub const COM1_IRQ: u8 = 4;
 
 // Register offsets from the base port.
@@ -30,12 +31,20 @@ const MSR: u64 = 6;
 const SCR: u64 = 7;
 
 const LCR_DLAB: u8 = 0x80;
+const IER_RDI: u8 = 0x01; // received data available interrupt
+const IER_THRI: u8 = 0x02; // transmitter holding register empty interrupt
 const IER_MASK: u8 = 0x0F;
+const FCR_FIFO_EN: u8 = 0x01;
+const FCR_CLR_RX: u8 = 0x02;
+const MCR_OUT2: u8 = 0x08; // gates INTR to ISA IRQ line on PC AT
 const MCR_MASK: u8 = 0x1F;
 const LSR_DR: u8 = 0x01; // data ready in RBR
 const LSR_THRE: u8 = 0x20; // transmit holding register empty
 const LSR_TEMT: u8 = 0x40; // transmitter empty
 const IIR_NO_INTERRUPT: u8 = 0x01;
+const IIR_THRI: u8 = 0x02;
+const IIR_RDI: u8 = 0x04;
+const IIR_FIFO_ENABLED: u8 = 0xC0;
 
 /// Power-on divisor: 12 (9600 baud from a 1.8432 MHz clock). The real chip
 /// leaves it undefined; a sane value keeps guest drivers happy.
@@ -43,42 +52,58 @@ const DEFAULT_DLL: u8 = 12;
 
 pub struct Serial16550 {
     inner: Mutex<Inner>,
+    irq: Arc<dyn IrqLine>,
 }
 
 struct Inner {
     dll: u8,
     dlm: u8,
     ier: u8,
+    fcr_fifo: bool,
     lcr: u8,
     mcr: u8,
     scr: u8,
+    thre_ipending: bool,
     rx: VecDeque<u8>,
     sink: Box<dyn Write + Send>,
     sink_error_reported: bool,
 }
 
 impl Serial16550 {
-    /// A UART whose transmitted bytes go to `sink`. The sink is flushed after
-    /// every `\n`.
+    /// A UART whose transmitted bytes go to `sink` with no IRQ line attached.
+    /// The sink is flushed after every `\n`.
     pub fn new(sink: Box<dyn Write + Send>) -> Self {
+        Self::new_with_irq(sink, Arc::new(NullLine))
+    }
+
+    /// A UART wired to an [`IrqLine`] (typically ISA IRQ 4 for COM1).
+    pub fn new_with_irq(sink: Box<dyn Write + Send>, irq: Arc<dyn IrqLine>) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 dll: DEFAULT_DLL,
                 dlm: 0,
                 ier: 0,
+                fcr_fifo: false,
                 lcr: 0,
                 mcr: 0,
                 scr: 0,
+                thre_ipending: true,
                 rx: VecDeque::new(),
                 sink,
                 sink_error_reported: false,
             }),
+            irq,
         }
     }
 
-    /// Queue incoming bytes for the guest to read from RBR.
+    /// Queue incoming bytes for the guest to read from RBR and update IRQ4.
     pub fn push_rx(&self, bytes: &[u8]) {
-        self.lock().rx.extend(bytes);
+        let level = {
+            let mut inner = self.lock();
+            inner.rx.extend(bytes);
+            inner.irq_level()
+        };
+        self.irq.set_level(level);
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -91,15 +116,34 @@ impl Inner {
         self.lcr & LCR_DLAB != 0
     }
 
+    fn pending_iir(&self) -> u8 {
+        if (self.ier & IER_RDI != 0) && !self.rx.is_empty() {
+            IIR_RDI
+        } else if (self.ier & IER_THRI != 0) && self.thre_ipending {
+            IIR_THRI
+        } else {
+            IIR_NO_INTERRUPT
+        }
+    }
+
+    fn irq_level(&self) -> bool {
+        (self.mcr & MCR_OUT2 != 0) && self.pending_iir() != IIR_NO_INTERRUPT
+    }
+
     fn read_reg(&mut self, reg: u64) -> u8 {
         match reg {
             RBR_THR_DLL if self.dlab() => self.dll,
             RBR_THR_DLL => self.rx.pop_front().unwrap_or(0),
             IER_DLM if self.dlab() => self.dlm,
             IER_DLM => self.ier,
-            // TODO(P1): IIR reports no pending interrupt until IRQ 4 is wired
-            // through the PIC/IOAPIC.
-            IIR_FCR => IIR_NO_INTERRUPT,
+            IIR_FCR => {
+                let id = self.pending_iir();
+                // Reading IIR when THRI is the reported cause clears THRI pending.
+                if id == IIR_THRI {
+                    self.thre_ipending = false;
+                }
+                id | if self.fcr_fifo { IIR_FIFO_ENABLED } else { 0 }
+            }
             LCR => self.lcr,
             MCR => self.mcr,
             // Transmitter is always instantly empty; DR reflects queued RX bytes.
@@ -114,12 +158,26 @@ impl Inner {
     fn write_reg(&mut self, reg: u64, value: u8) {
         match reg {
             RBR_THR_DLL if self.dlab() => self.dll = value,
-            RBR_THR_DLL => self.transmit(value),
+            RBR_THR_DLL => {
+                self.transmit(value);
+                // Transmit completes immediately, so THR is empty again.
+                self.thre_ipending = true;
+            }
             IER_DLM if self.dlab() => self.dlm = value,
-            IER_DLM => self.ier = value & IER_MASK,
-            // TODO(P1): FIFO control (FCR). Only the non-FIFO 16450 mode is
-            // emulated, so the write is ignored.
-            IIR_FCR => {}
+            IER_DLM => {
+                let old = self.ier;
+                self.ier = value & IER_MASK;
+                // Enabling THRI while THR is empty raises a THRE interrupt.
+                if (old & IER_THRI == 0) && (self.ier & IER_THRI != 0) {
+                    self.thre_ipending = true;
+                }
+            }
+            IIR_FCR => {
+                self.fcr_fifo = value & FCR_FIFO_EN != 0;
+                if value & FCR_CLR_RX != 0 {
+                    self.rx.clear();
+                }
+            }
             LCR => self.lcr = value,
             // Loopback (MCR bit 4) is not modelled: transmitted bytes still go
             // to the sink.
@@ -156,17 +214,25 @@ impl PioDevice for Serial16550 {
     // on a 16-bit bus does (e.g. OUT with AX writes AL to the base port and
     // AH to base+1).
     fn read(&self, offset: u64, data: &mut [u8]) {
-        let mut inner = self.lock();
-        for (i, byte) in data.iter_mut().enumerate() {
-            *byte = inner.read_reg(offset + i as u64);
-        }
+        let level = {
+            let mut inner = self.lock();
+            for (i, byte) in data.iter_mut().enumerate() {
+                *byte = inner.read_reg(offset + i as u64);
+            }
+            inner.irq_level()
+        };
+        self.irq.set_level(level);
     }
 
     fn write(&self, offset: u64, data: &[u8]) {
-        let mut inner = self.lock();
-        for (i, &byte) in data.iter().enumerate() {
-            inner.write_reg(offset + i as u64, byte);
-        }
+        let level = {
+            let mut inner = self.lock();
+            for (i, &byte) in data.iter().enumerate() {
+                inner.write_reg(offset + i as u64, byte);
+            }
+            inner.irq_level()
+        };
+        self.irq.set_level(level);
     }
 }
 
@@ -201,11 +267,43 @@ mod tests {
     }
 
     #[test]
-    fn iir_reports_no_interrupt() {
-        let (u, _out) = uart();
-        assert_eq!(rd(&u, IIR_FCR), 0x01);
-        wr(&u, IER_DLM, 0x0F);
-        assert_eq!(rd(&u, IIR_FCR), 0x01);
+    fn iir_and_irq_line_track_rx_and_thre_interrupts() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SpyIrq(AtomicBool);
+        impl IrqLine for SpyIrq {
+            fn set_level(&self, asserted: bool) {
+                self.0.store(asserted, Ordering::SeqCst);
+            }
+        }
+
+        let irq = Arc::new(SpyIrq(AtomicBool::new(false)));
+        let u = Serial16550::new_with_irq(Box::new(SharedBuffer::new()), irq.clone());
+
+        assert_eq!(rd(&u, IIR_FCR), IIR_NO_INTERRUPT);
+        assert!(!irq.0.load(Ordering::SeqCst));
+
+        // Enabling IER without MCR.OUT2 reports IIR_THRI but holds IRQ low.
+        wr(&u, IER_DLM, IER_THRI | IER_RDI);
+        assert!(!irq.0.load(Ordering::SeqCst));
+        wr(&u, MCR, MCR_OUT2);
+        assert!(irq.0.load(Ordering::SeqCst));
+        // Reading IIR reports THRI and clears it.
+        assert_eq!(rd(&u, IIR_FCR), IIR_THRI);
+        assert_eq!(rd(&u, IIR_FCR), IIR_NO_INTERRUPT);
+        assert!(!irq.0.load(Ordering::SeqCst));
+
+        // Incoming RX raises RDI + IRQ until drained.
+        u.push_rx(b"x");
+        assert!(irq.0.load(Ordering::SeqCst));
+        assert_eq!(rd(&u, IIR_FCR), IIR_RDI);
+        assert_eq!(rd(&u, RBR_THR_DLL), b'x');
+        assert_eq!(rd(&u, IIR_FCR), IIR_NO_INTERRUPT);
+        assert!(!irq.0.load(Ordering::SeqCst));
+
+        // FCR FIFO enable reflects in IIR bits 7:6.
+        wr(&u, IIR_FCR, FCR_FIFO_EN);
+        assert_eq!(rd(&u, IIR_FCR), IIR_NO_INTERRUPT | IIR_FIFO_ENABLED);
     }
 
     #[test]
