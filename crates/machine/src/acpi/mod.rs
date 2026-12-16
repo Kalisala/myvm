@@ -32,6 +32,8 @@ pub struct AcpiConfig {
     /// vCPUs the VM is created with. Must equal `layout.vcpus`.
     pub vcpus: u32,
     pub layout: MemoryLayout,
+    /// Emit the `TPM2` ACPI table and `\_SB_.TPM_` (`MSFT0101`) DSDT node.
+    pub tpm: bool,
 }
 
 /// Why the tables cannot be built.
@@ -69,10 +71,11 @@ impl AcpiTables {
         }
 
         let facs_bytes = tables::facs();
-        let dsdt_bytes = tables::with_header(b"DSDT", 2, &dsdt::body(&config.layout));
+        let dsdt_bytes = tables::with_header(b"DSDT", 2, &dsdt::body(&config.layout, config.tpm));
         let madt_bytes = tables::madt(vcpus);
         let mcfg_bytes = tables::mcfg(&config.layout);
         let hpet_bytes = tables::hpet();
+        let tpm2_bytes = config.tpm.then(tables::tpm2);
 
         // Place the tables in blob order. FADT, RSDT and XSDT need the offsets of
         // the tables before them, so they come after the fixed-size tables they
@@ -85,12 +88,26 @@ impl AcpiTables {
         let madt = place(&mut blob, &madt_bytes);
         let mcfg = place(&mut blob, &mcfg_bytes);
         let hpet = place(&mut blob, &hpet_bytes);
-        let entries = [fadt, madt, mcfg, hpet];
+        let mut entries = vec![fadt, madt, mcfg, hpet];
+        let mut checksummed = vec![
+            (dsdt, dsdt_bytes.len()),
+            (fadt, tables::FADT_LEN),
+            (madt, madt_bytes.len()),
+            (mcfg, mcfg_bytes.len()),
+            (hpet, hpet_bytes.len()),
+        ];
+        if let Some(ref bytes) = tpm2_bytes {
+            let tpm2 = place(&mut blob, bytes);
+            entries.push(tpm2);
+            checksummed.push((tpm2, bytes.len()));
+        }
         let rsdt_bytes = tables::rsdt(&entries);
         let rsdt = place(&mut blob, &rsdt_bytes);
-        let entries64 = entries.map(u64::from);
+        let entries64: Vec<u64> = entries.iter().copied().map(u64::from).collect();
         let xsdt_bytes = tables::xsdt(&entries64);
         let xsdt = place(&mut blob, &xsdt_bytes);
+        checksummed.push((rsdt, rsdt_bytes.len()));
+        checksummed.push((xsdt, xsdt_bytes.len()));
         let rsdp = tables::rsdp(rsdt, u64::from(xsdt));
 
         let loader = loader_script(LoaderTables {
@@ -98,16 +115,7 @@ impl AcpiTables {
             rsdt,
             xsdt,
             entries: entries.len() as u32,
-            // Every table with a checksum: its offset and length. FACS has none.
-            checksummed: [
-                (dsdt, dsdt_bytes.len()),
-                (fadt, tables::FADT_LEN),
-                (madt, madt_bytes.len()),
-                (mcfg, mcfg_bytes.len()),
-                (hpet, hpet_bytes.len()),
-                (rsdt, rsdt_bytes.len()),
-                (xsdt, xsdt_bytes.len()),
-            ],
+            checksummed,
         })?;
 
         Ok(Self { tables: blob, rsdp, loader })
@@ -137,7 +145,7 @@ struct LoaderTables {
     xsdt: u32,
     /// Entries in the RSDT and XSDT.
     entries: u32,
-    checksummed: [(u32, usize); 7],
+    checksummed: Vec<(u32, usize)>,
 }
 
 /// The linker script, in QEMU's order: allocate both files, then every pointer

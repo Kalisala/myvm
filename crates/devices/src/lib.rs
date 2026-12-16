@@ -30,6 +30,7 @@ mod sink;
 mod timer_agenda;
 mod timer_thread;
 pub mod time;
+mod tpm_crb;
 mod uart;
 mod xhci;
 
@@ -60,6 +61,9 @@ pub use guest_ram::{GuestMemoryMapper, GuestRam};
 pub use i8042::{I8042, I8042_CMD_PORT, I8042_DATA_PORT, I8042_KBD_IRQ, I8042_MOUSE_IRQ};
 pub use sink::SharedBuffer;
 pub use timer_thread::{HostClock, TimerThread};
+pub use tpm_crb::{
+    CRB_DATA_BUFFER_SIZE, SoftTpm2, TPM_CRB_BASE, TPM_CRB_CTRL_AREA, TPM_CRB_LEN, TpmBackend, TpmCrb,
+};
 pub use uart::{COM1_BASE, COM1_IRQ, COM1_LEN, Serial16550};
 pub use xhci::{BAR0_SIZE as XHCI_BAR0_SIZE, DEFAULT_ADDRESS as XHCI_PCI_ADDRESS, Xhci};
 

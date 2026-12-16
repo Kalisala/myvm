@@ -460,7 +460,7 @@ where
         // fw_cfg: memory map, ACPI tables and CPU counts.
         let mut fw = FwCfgBuilder::new();
         fw.add_file("etc/e820", layout.e820())?;
-        AcpiTables::build(&AcpiConfig { vcpus: cfg.vcpus, layout })?.add_to_fw_cfg(&mut fw)?;
+        AcpiTables::build(&AcpiConfig { vcpus: cfg.vcpus, layout, tpm: true })?.add_to_fw_cfg(&mut fw)?;
         fw.add_bytes(FW_KEY_NB_CPUS, (cfg.vcpus as u16).to_le_bytes().to_vec())?;
         fw.add_bytes(FW_KEY_MAX_CPUS, (cfg.vcpus as u16).to_le_bytes().to_vec())?;
         fw.add_file("bootorder", Vec::new())?;

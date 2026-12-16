@@ -15,8 +15,12 @@ const CODE_LEN: u64 = 2 << 20;
 const VARS_LEN: u64 = 128 << 10;
 
 fn build(vcpus: u32, ram: u64) -> (AcpiConfig, AcpiTables) {
+    build_with_tpm(vcpus, ram, true)
+}
+
+fn build_with_tpm(vcpus: u32, ram: u64, tpm: bool) -> (AcpiConfig, AcpiTables) {
     let layout = MemoryLayout::new(ram, vcpus, CODE_LEN, VARS_LEN).unwrap();
-    let config = AcpiConfig { vcpus, layout };
+    let config = AcpiConfig { vcpus, layout, tpm };
     let tables = AcpiTables::build(&config).unwrap();
     (config, tables)
 }
@@ -165,10 +169,10 @@ fn loader_script_has_the_expected_shape() {
     assert_eq!(t.loader.len() % ENTRY_LEN, 0);
     let types: Vec<u32> = t.loader.as_chunks::<ENTRY_LEN>().0.iter().map(|e| u32le(e, 0)).collect();
 
-    // Two allocations, then 14 pointers (4 FADT, 4 RSDT, 4 XSDT, 2 RSDP), then 9 checksums.
+    // With TPM2: two allocations, 16 pointers (4 FADT, 5 RSDT, 5 XSDT, 2 RSDP), 10 checksums.
     let mut expected: Vec<u32> = vec![1, 1];
-    expected.extend([2; 14]);
-    expected.extend([3; 9]);
+    expected.extend([2; 16]);
+    expected.extend([3; 10]);
     assert_eq!(types, expected);
 
     // The first allocation is the tables blob, the second the RSDP.
@@ -186,7 +190,7 @@ fn every_checksum_is_valid_after_loading() {
     assert_eq!(sum8(&rsdp[0..20]), 0, "RSDP checksum");
     assert_eq!(sum8(&rsdp[0..36]), 0, "RSDP extended checksum");
 
-    for name in ["FACP", "APIC", "MCFG", "HPET"] {
+    for name in ["FACP", "APIC", "MCFG", "HPET", "TPM2"] {
         assert_eq!(sum8(loaded.xsdt_table(name)), 0, "{name} checksum");
     }
     let xsdt = loaded.table_at(u64le(rsdp, 24));
@@ -221,7 +225,7 @@ fn pointers_resolve_to_the_matching_tables() {
         .into_iter()
         .map(|a| sig(loaded.table_at(a)).to_owned())
         .collect();
-    assert_eq!(xsdt_sigs, ["FACP", "APIC", "MCFG", "HPET"]);
+    assert_eq!(xsdt_sigs, ["FACP", "APIC", "MCFG", "HPET", "TPM2"]);
 
     let rsdp = loaded.rsdp();
     assert_eq!(sig(loaded.table_at(u64::from(u32le(rsdp, 16)))), "RSDT");
@@ -275,7 +279,7 @@ fn ovmf_discovers_the_expected_tables_in_order() {
         assert_eq!(sum8(table), 0, "{} would be rejected: bad checksum", sig(table));
         installed.push(sig(table).to_owned());
     }
-    assert_eq!(installed, ["FACS", "DSDT", "FACP", "APIC", "MCFG", "HPET"]);
+    assert_eq!(installed, ["FACS", "DSDT", "FACP", "APIC", "MCFG", "HPET", "TPM2"]);
 }
 
 #[test]
@@ -370,6 +374,28 @@ fn mcfg_and_hpet_describe_the_platform() {
     assert_eq!(u64le(hpet, 44), 0xFED0_0000, "GAS address");
     assert_eq!(hpet[52], 0, "HPET number");
     assert_eq!(u16le(hpet, 53), 100, "minimum clock tick");
+
+    let tpm2 = loaded.xsdt_table("TPM2");
+    assert_eq!(tpm2.len(), 52);
+    assert_eq!(tpm2[8], 4, "TPM2 revision 4");
+    assert_eq!(u16le(tpm2, 36), 0, "client platform class");
+    assert_eq!(u64le(tpm2, 40), 0xFED4_0040, "CRB control area");
+    assert_eq!(u32le(tpm2, 48), 7, "StartMethod = 7 (CRB)");
+}
+
+#[test]
+fn tpm_can_be_disabled_in_acpi_config() {
+    let (_, t) = build_with_tpm(1, 1 << 30, false);
+    let loaded = load(&t);
+    let xsdt_sigs: Vec<String> = loaded
+        .rsdp_xsdt_entries()
+        .into_iter()
+        .map(|a| sig(loaded.table_at(a)).to_owned())
+        .collect();
+    assert_eq!(xsdt_sigs, ["FACP", "APIC", "MCFG", "HPET"]);
+    let body = &loaded.table_at(loaded.dsdt_addr())[36..];
+    aml::check_block(body).unwrap();
+    assert!(!contains(body, b"MSFT0101"));
 }
 
 #[test]
@@ -396,13 +422,19 @@ fn dsdt_is_structurally_valid_aml_with_the_expected_devices() {
         let needle = [0x0C, 0x41, 0xD0, product[0], product[1]];
         assert!(contains(body, &needle), "EISA ID {needle:02x?}");
     }
-    let names: [&[u8]; 13] = [
-        b"_SB_", b"PCI0", b"RES0", b"LPC_", b"RTC_", b"COM1", b"HPET", b"KBD_", b"MOU_", b"_CRS", b"_PRT", b"_UID",
-        b"_HID",
+    let names: [&[u8]; 14] = [
+        b"_SB_", b"PCI0", b"RES0", b"TPM_", b"LPC_", b"RTC_", b"COM1", b"HPET", b"KBD_", b"MOU_", b"_CRS", b"_PRT",
+        b"_UID", b"_HID",
     ];
     for name in names {
         assert!(contains(body, name), "name {}", String::from_utf8_lossy(name));
     }
+    // TPM_ _HID = "MSFT0101" (StringPrefix 0x0D + ASCII + NUL) and CRB Memory32Fixed.
+    assert!(contains(body, b"\x0DMSFT0101\x00"), "TPM_ _HID MSFT0101");
+    let mut tpm_mem = vec![0x86, 0x09, 0x00, 0x01];
+    tpm_mem.extend_from_slice(&0xFED4_0000u32.to_le_bytes());
+    tpm_mem.extend_from_slice(&0x5000u32.to_le_bytes());
+    assert!(contains(body, &tpm_mem), "TPM_._CRS Memory32Fixed");
     // LPC_ _ADR = 0x001F0000 as a DWord.
     assert!(contains(body, &[0x08, b'_', b'A', b'D', b'R', 0x0C, 0x00, 0x00, 0x1F, 0x00]));
     // \_S5_: Package { 0, 0 }.
@@ -460,11 +492,11 @@ fn rsdp_is_acpi_2_and_points_at_the_tables() {
 fn bad_configurations_are_rejected() {
     let layout = MemoryLayout::new(1 << 30, 2, CODE_LEN, VARS_LEN).unwrap();
     assert_eq!(
-        AcpiTables::build(&AcpiConfig { vcpus: 3, layout }),
+        AcpiTables::build(&AcpiConfig { vcpus: 3, layout, tpm: true }),
         Err(AcpiError::VcpuMismatch { config: 3, layout: 2 })
     );
     assert_eq!(
-        AcpiTables::build(&AcpiConfig { vcpus: 0, layout }),
+        AcpiTables::build(&AcpiConfig { vcpus: 0, layout, tpm: true }),
         Err(AcpiError::BadVcpuCount(0))
     );
 }
@@ -606,6 +638,7 @@ mod aml {
     /// Data object at `p` (after a NameOp).
     fn data(b: &[u8], p: usize, end: usize) -> Result<usize, String> {
         let next = match *b.get(p).ok_or("data past end")? {
+            0x0D => string(b, p + 1, end)?,
             0x12 => package(b, p, end)?,
             0x11 => buffer(b, p, end)?,
             _ => integer(b, p)?.1,
@@ -614,6 +647,21 @@ mod aml {
             return Err(format!("data at {p:#x} runs past its parent"));
         }
         Ok(next)
+    }
+
+    fn string(b: &[u8], p: usize, end: usize) -> Result<usize, String> {
+        let mut q = p;
+        while q < end {
+            let c = b[q];
+            q += 1;
+            if c == 0 {
+                return Ok(q);
+            }
+            if !(0x01..=0x7F).contains(&c) {
+                return Err(format!("non-ASCII byte {c:#x} in string at {p:#x}"));
+            }
+        }
+        Err(format!("unterminated string at {p:#x}"))
     }
 
     fn package(b: &[u8], p: usize, end: usize) -> Result<usize, String> {

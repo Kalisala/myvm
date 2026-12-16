@@ -32,11 +32,22 @@ const PCI_GSI_SPAN: u32 = 8;
 const LPC_ADR: u32 = 0x001F_0000;
 
 /// The AML bytecode of the DSDT body (everything after the table header).
-pub fn body(layout: &MemoryLayout) -> Vec<u8> {
+pub fn body(layout: &MemoryLayout, tpm: bool) -> Vec<u8> {
     let mut out = Vec::new();
-    sb_scope(layout).to_aml_bytes(&mut out);
+    sb_scope(layout, tpm).to_aml_bytes(&mut out);
     soft_off_state().to_aml_bytes(&mut out);
     out
+}
+
+/// AML string constant (`0x0D` StringPrefix, ASCII bytes, NUL terminator).
+struct AmlString(&'static str);
+
+impl Aml for AmlString {
+    fn to_aml_bytes(&self, sink: &mut dyn AmlSink) {
+        sink.byte(0x0D);
+        sink.vec(self.0.as_bytes());
+        sink.byte(0x00);
+    }
 }
 
 /// AML bytes of one object. Lets helpers return finished objects without
@@ -55,8 +66,8 @@ fn encode(object: &dyn Aml) -> Encoded {
     Encoded(bytes)
 }
 
-/// `Scope(\_SB_) { Device(PCI0) { ... } }`.
-fn sb_scope(layout: &MemoryLayout) -> Encoded {
+/// `Scope(\_SB_) { Device(PCI0) { ... } [Device(TPM_) { ... }] }`.
+fn sb_scope(layout: &MemoryLayout, tpm: bool) -> Encoded {
     let hid = pnp_name("_HID", "PNP0A08");
     let cid = pnp_name("_CID", "PNP0A03");
     let uid = Name::new(Path::new("_UID"), &0u8);
@@ -67,7 +78,23 @@ fn sb_scope(layout: &MemoryLayout) -> Encoded {
     let res0 = ecam_reservation(layout);
     let lpc = lpc_bridge(layout);
     let pci0 = Device::new(Path::new("PCI0"), vec![&hid, &cid, &uid, &seg, &bbn, &crs, &prt, &res0, &lpc]);
-    encode(&Scope::new(Path::new("\\_SB_"), vec![&pci0]))
+    if tpm {
+        let tpm_dev = tpm_device(layout);
+        encode(&Scope::new(Path::new("\\_SB_"), vec![&pci0, &tpm_dev]))
+    } else {
+        encode(&Scope::new(Path::new("\\_SB_"), vec![&pci0]))
+    }
+}
+
+/// `Device(TPM_)`: TPM 2.0 CRB device (`_HID = "MSFT0101"`, `_STA = 0x0F`,
+/// `_CRS = Memory32Fixed(ReadWrite, 0xFED4_0000, 0x5000)`).
+fn tpm_device(layout: &MemoryLayout) -> Encoded {
+    let hid = Name::new(Path::new("_HID"), &AmlString("MSFT0101"));
+    let sta = Name::new(Path::new("_STA"), &0x0Fu8);
+    // Lossless: the TPM CRB window is below 4 GiB.
+    let mem = Memory32Fixed::new(true, layout.tpm.base as u32, layout.tpm.len as u32);
+    let crs = Name::new(Path::new("_CRS"), &ResourceTemplate::new(vec![&mem]));
+    encode(&Device::new(Path::new("TPM_"), vec![&hid, &sta, &crs]))
 }
 
 /// `Device(RES0)`: motherboard-resource reservation (`PNP0C02`) for the PCIe ECAM

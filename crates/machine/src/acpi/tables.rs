@@ -7,7 +7,7 @@
 //! holding offsets into the tables blob. The loader turns offsets into
 //! addresses and then fills checksums.
 
-use crate::layout::{HPET_BASE, IOAPIC_BASE, LAPIC_BASE, MemoryLayout};
+use crate::layout::{HPET_BASE, IOAPIC_BASE, LAPIC_BASE, MemoryLayout, TPM_BASE};
 
 /// OEM ID and OEM table ID written into every table header.
 const OEM_ID: [u8; 6] = *b"MYVM  ";
@@ -23,6 +23,7 @@ pub const FADT_LEN: usize = 276;
 pub const FACS_LEN: usize = 64;
 pub const HPET_TABLE_LEN: usize = 56;
 pub const MCFG_LEN: usize = 60;
+pub const TPM2_TABLE_LEN: usize = 52;
 
 /// Offsets of pointer fields inside the FADT, which the loader patches.
 pub const FADT_FIRMWARE_CTRL: usize = 36;
@@ -225,6 +226,19 @@ pub fn hpet() -> Vec<u8> {
     body.push(0); // page protection: none
     let t = with_header(b"HPET", 1, &body);
     debug_assert_eq!(t.len(), HPET_TABLE_LEN);
+    t
+}
+
+/// TCG TPM 2.0 ACPI table (revision 4): client platform class (0),
+/// CRB control area at `0xFED4_0040`, start method 7 (Command Response Buffer).
+pub fn tpm2() -> Vec<u8> {
+    let mut body = Vec::with_capacity(16);
+    body.extend_from_slice(&0u16.to_le_bytes()); // platform class: client
+    body.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    body.extend_from_slice(&(TPM_BASE + 0x40).to_le_bytes()); // control area address
+    body.extend_from_slice(&7u32.to_le_bytes()); // start method: 7 = CRB
+    let t = with_header(b"TPM2", 4, &body);
+    debug_assert_eq!(t.len(), TPM2_TABLE_LEN);
     t
 }
 

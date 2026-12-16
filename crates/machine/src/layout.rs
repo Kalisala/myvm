@@ -22,6 +22,9 @@ pub const IOAPIC_SIZE: u64 = 0x1000;
 /// HPET MMIO base (1 KiB).
 pub const HPET_BASE: u64 = 0xFED0_0000;
 pub const HPET_SIZE: u64 = 0x400;
+/// TPM 2.0 CRB MMIO base (20 KiB, 5 localities × 4 KiB).
+pub const TPM_BASE: u64 = 0xFED4_0000;
+pub const TPM_SIZE: u64 = 0x5000;
 /// Local APIC base (4 KiB). The hypervisor emulates it; it is never on our bus.
 pub const LAPIC_BASE: u64 = 0xFEE0_0000;
 pub const LAPIC_SIZE: u64 = 0x1000;
@@ -84,6 +87,7 @@ pub struct MemoryLayout {
     pub pci_mmio: Region,
     pub ioapic: Region,
     pub hpet: Region,
+    pub tpm: Region,
     pub lapic: Region,
     /// `code.fd`: read-only firmware, ending at 4 GiB.
     pub firmware_code: Region,
@@ -131,6 +135,7 @@ impl MemoryLayout {
             pci_mmio: Region { base: PCI_MMIO_BASE, len: PCI_MMIO_END - PCI_MMIO_BASE },
             ioapic: Region { base: IOAPIC_BASE, len: IOAPIC_SIZE },
             hpet: Region { base: HPET_BASE, len: HPET_SIZE },
+            tpm: Region { base: TPM_BASE, len: TPM_SIZE },
             lapic: Region { base: LAPIC_BASE, len: LAPIC_SIZE },
             firmware_code,
             firmware_vars,
@@ -240,6 +245,7 @@ mod tests {
                 l.ecam,
                 l.ioapic,
                 l.hpet,
+                l.tpm,
                 l.lapic,
                 l.firmware_vars,
                 l.firmware_code,
@@ -273,6 +279,19 @@ mod tests {
         let l = layout(LOW_RAM_MAX);
         assert_eq!(l.low_ram.len, LOW_RAM_MAX);
         assert_eq!(l.high_ram.len, 0);
+    }
+
+    #[test]
+    fn four_mib_secure_boot_ovmf_fits_above_lapic() {
+        // Standard 4 MiB Secure Boot OVMF split: 3653632 B code + 540672 B vars = 4 MiB.
+        let code = 3_653_632u64;
+        let vars = 540_672u64;
+        assert_eq!(code + vars, 4 * MIB);
+        let l = MemoryLayout::new(4 << 30, 4, code, vars).unwrap();
+        assert_eq!(l.firmware_code.end(), FOUR_GIB);
+        assert_eq!(l.firmware_vars.end(), l.firmware_code.base);
+        assert!(l.lapic.end() < l.firmware_vars.base);
+        assert!(l.tpm.end() < l.lapic.base);
     }
 
     #[test]
