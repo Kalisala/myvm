@@ -29,6 +29,8 @@ options:
   --vars <file>         writable OVMF NVRAM file (initialized from <firmware>/vars.fd if missing)
   --disk <file>         virtual disk image (raw, qcow2, or vhdx) attached via NVMe (00:03.0)
   --iso <file>          ISO image attached as an AHCI ATAPI CD-ROM (00:1F.2)
+  --usb <VID:PID>       pass through a host USB device on xHCI (repeatable; see `myvm usb list`)
+  --usb-disk <file>     attach a disk image as a virtual USB Mass Storage drive on xHCI (repeatable)
   --ram <size>          guest RAM, e.g. 512M or 2G (default 2G)
   --vcpus <n>           virtual CPUs, 1 to 255 (default 1)
   --gui                 open a host window showing the VM display with keyboard and mouse input
@@ -59,6 +61,8 @@ pub struct Options {
     pub vars: Option<PathBuf>,
     pub disk: Option<PathBuf>,
     pub iso: Option<PathBuf>,
+    pub usb: Vec<usb::UsbFilter>,
+    pub usb_disks: Vec<PathBuf>,
     pub ram_bytes: u64,
     pub vcpus: u32,
     pub timeout: Option<Duration>,
@@ -117,6 +121,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut vars = None;
     let mut disk = None;
     let mut iso = None;
+    let mut usb = Vec::new();
+    let mut usb_disks = Vec::new();
     let mut ram_bytes = DEFAULT_RAM;
     let mut vcpus = 1u32;
     let mut timeout_secs: Option<f64> = None;
@@ -144,6 +150,12 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--vars" => vars = Some(PathBuf::from(value()?)),
             "--disk" => disk = Some(PathBuf::from(value()?)),
             "--iso" => iso = Some(PathBuf::from(value()?)),
+            "--usb" => {
+                let raw = value()?;
+                let filter = usb::UsbFilter::parse(&raw).map_err(|e| format!("--usb: {e}"))?;
+                usb.push(filter);
+            }
+            "--usb-disk" => usb_disks.push(PathBuf::from(value()?)),
             "--ram" => ram_bytes = parse_size(&value()?).map_err(|e| format!("--ram: {e}"))?,
             "--vcpus" => {
                 vcpus = value()?.parse().map_err(|_| "--vcpus needs a number".to_owned())?;
@@ -200,6 +212,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         vars,
         disk,
         iso,
+        usb,
+        usb_disks,
         ram_bytes,
         vcpus,
         timeout,
@@ -336,6 +350,37 @@ fn boot(opts: &Options) -> ExitCode {
             Err(e) => {
                 eprintln!("--iso {}: {e}", iso_path.display());
                 return ExitCode::from(2);
+            }
+        }
+    }
+    for usb_disk_path in &opts.usb_disks {
+        match storage::open_disk(usb_disk_path, false) {
+            Ok(disk) => {
+                let dev = usb::UsbMassStorage::new(disk);
+                storage.usb_devices.push(dev as Arc<dyn usb::UsbDevice>);
+            }
+            Err(e) => {
+                eprintln!("--usb-disk {}: {e}", usb_disk_path.display());
+                return ExitCode::from(2);
+            }
+        }
+    }
+    for &filter in &opts.usb {
+        match usb::HostUsbDevice::open(filter) {
+            Ok(dev) => {
+                let info = dev.info();
+                eprintln!(
+                    "attached host USB {:04x}:{:04x} ({:?}, {})",
+                    info.vendor_id,
+                    info.product_id,
+                    info.speed,
+                    info.product.as_deref().unwrap_or("unnamed"),
+                );
+                storage.usb_devices.push(dev as Arc<dyn usb::UsbDevice>);
+            }
+            Err(e) => {
+                eprintln!("--usb {filter}: {e}");
+                return ExitCode::FAILURE;
             }
         }
     }
@@ -659,6 +704,7 @@ mod tests {
     fn parses_every_option() {
         let o = parse(&args(&[
             "--firmware", "fw", "--vars", "vm.vars", "--disk", "vm.raw", "--iso", "linux.iso",
+            "--usb", "0781:5567", "--usb", "0x1d6b:0x0002", "--usb-disk", "stick.qcow2",
             "--ram", "512M", "--vcpus", "4", "--timeout", "2.5", "--stats",
             "--debugcon", "-", "--max-restarts", "0", "--no-large-pages", "--no-hyperv", "--no-tpm", "-i",
         ]))
@@ -666,6 +712,14 @@ mod tests {
         assert_eq!(o.vars, Some(PathBuf::from("vm.vars")));
         assert_eq!(o.disk, Some(PathBuf::from("vm.raw")));
         assert_eq!(o.iso, Some(PathBuf::from("linux.iso")));
+        assert_eq!(
+            o.usb,
+            vec![
+                usb::UsbFilter { vendor_id: 0x0781, product_id: 0x5567 },
+                usb::UsbFilter { vendor_id: 0x1d6b, product_id: 0x0002 },
+            ]
+        );
+        assert_eq!(o.usb_disks, vec![PathBuf::from("stick.qcow2")]);
         assert_eq!(o.ram_bytes, 512 << 20);
         assert_eq!(o.vcpus, 4);
         assert_eq!(o.timeout, Some(Duration::from_millis(2500)));
@@ -714,6 +768,7 @@ mod tests {
         assert!(parse(&args(&["--firmware", "fw", "--vcpus", "0"])).unwrap_err().contains("1 to 255"));
         assert!(parse(&args(&["--firmware", "fw", "--timeout", "-1"])).is_err());
         assert!(parse(&args(&["--firmware", "fw", "--bogus"])).unwrap_err().contains("--bogus"));
+        assert!(parse(&args(&["--firmware", "fw", "--usb", "not-a-vid"])).unwrap_err().contains("--usb"));
         assert!(parse(&args(&["--firmware"])).unwrap_err().contains("needs a value"));
         assert!(
             parse(&args(&["--firmware", "fw", "--interactive", "--no-interactive"]))

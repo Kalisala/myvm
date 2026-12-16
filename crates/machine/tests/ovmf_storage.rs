@@ -139,6 +139,7 @@ mod ovmf_storage {
         let storage = PcStorage {
             disk: Some(disk.clone()),
             cdrom: Some(cdrom),
+            ..PcStorage::default()
         };
         let cfg = PcConfig { ram_bytes: 512 << 20, vcpus: 1, large_pages: true, hyperv: true, tpm: true };
         let mut pc = PcMachine::new_with_storage(&hv, cfg, &fw, io, storage, stop, events).unwrap();

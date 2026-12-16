@@ -17,7 +17,8 @@ use std::process::ExitCode;
 const USAGE: &str = "usage:
   myvm caps
   myvm hello [--stats]
-  myvm disk create <path> <size>         create a raw virtual disk (e.g. 4G)
+  myvm disk create <path> <size>         create a virtual disk (.raw/.qcow2/.vhdx, e.g. 4G)
+  myvm usb list                          list USB devices connected to the host
   myvm boot --firmware <dir> [options]   (myvm boot --help)";
 
 fn main() -> ExitCode {
@@ -26,6 +27,7 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("boot") => boot::run(&args[1..]),
         Some("disk") => disk_cmd(&args[1..]),
+        Some("usb") => usb_cmd(&args[1..]),
         _ => match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
             ["caps"] => caps(),
             ["hello"] => hello(false),
@@ -35,6 +37,55 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+    }
+}
+
+fn usb_cmd(args: &[String]) -> ExitCode {
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["list"] => match usb::list_host_devices() {
+            Ok(devices) => {
+                if devices.is_empty() {
+                    println!("no host USB devices found");
+                    return ExitCode::SUCCESS;
+                }
+                println!(
+                    "{:<10} {:<6} {:<4} {:<12} {:<30} BUS",
+                    "VID:PID", "SPEED", "ADDR", "DRIVER", "PRODUCT"
+                );
+                for d in &devices {
+                    let speed = match d.speed {
+                        usb::UsbSpeed::Low => "Low",
+                        usb::UsbSpeed::Full => "Full",
+                        usb::UsbSpeed::High => "High",
+                        usb::UsbSpeed::Super => "Super",
+                    };
+                    let driver = d.driver.as_deref().unwrap_or("-");
+                    let label = match (d.manufacturer.as_deref(), d.product.as_deref()) {
+                        (Some(m), Some(p)) if !p.contains(m) => format!("{m} {p}"),
+                        (_, Some(p)) => p.to_owned(),
+                        (Some(m), None) => m.to_owned(),
+                        (None, None) => format!("class {:02x}:{:02x}", d.class, d.subclass),
+                    };
+                    println!(
+                        "{:04x}:{:04x}  {:<6} {:<4} {:<12} {:<30} {}",
+                        d.vendor_id, d.product_id, speed, d.device_address, driver, label, d.bus_id
+                    );
+                }
+                println!(
+                    "\n{} host USB device(s). Pass --usb VID:PID to `myvm boot` to pass through (Windows requires WinUSB driver).",
+                    devices.len()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("usb list: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        _ => {
+            eprintln!("usage: myvm usb list");
+            ExitCode::from(2)
+        }
     }
 }
 

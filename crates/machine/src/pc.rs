@@ -100,13 +100,16 @@ pub struct PcIo {
     pub debugcon: Box<dyn Write + Send>,
 }
 
-/// Optional virtual storage media attached to the PC.
+/// Optional virtual storage and USB devices attached to the PC.
 #[derive(Clone, Default)]
 pub struct PcStorage {
     /// Virtual hard disk attached to the PCIe NVMe controller (`00:03.0`, NSID 1).
     pub disk: Option<Arc<dyn BlockBackend>>,
     /// Optical disc / ISO image attached to the ICH9 AHCI ATAPI CD-ROM (`00:1F.2`, Port 0).
     pub cdrom: Option<Arc<dyn BlockBackend>>,
+    /// Extra USB devices (host passthrough or virtual USB mass storage) attached to
+    /// free xHCI root hub ports according to their speed.
+    pub usb_devices: Vec<Arc<dyn usb::UsbDevice>>,
 }
 
 /// Why a [`PcMachine::run`] ended.
@@ -230,13 +233,15 @@ impl<V: Vm + 'static> GuestMemoryMapper for VmMapper<V> {
 /// The PC: VM, guest RAM, device bus, interrupt controllers and timers.
 ///
 /// Field order matters:
-/// 1. Storage controllers (`_nvme`, `_ahci`) drop first so their async I/O
-///    workers drain and join cleanly while `vm` and `memory` are still alive.
+/// 1. Storage controllers (`_nvme`, `ahci`) and `xhci` drop first so async I/O
+///    and USB passthrough workers drain and join cleanly while `vm` and `memory`
+///    are still alive.
 /// 2. `vm` drops before `memory` and `display` so all hypervisor GPA mappings
 ///    are removed before host RAM or VRAM buffers are released.
 pub struct PcMachine<H: Hypervisor> {
     _nvme: Option<Arc<Nvme>>,
     ahci: Option<Arc<Ahci>>,
+    xhci: Arc<Xhci>,
     vm: Arc<H::Vm>,
     memory: Arc<GuestMemory>,
     bus: Arc<Bus>,
@@ -246,7 +251,6 @@ pub struct PcMachine<H: Hypervisor> {
     uart: Arc<Serial16550>,
     display: Arc<BochsDisplay>,
     ps2: Arc<I8042>,
-    _xhci: Arc<Xhci>,
     tablet: Arc<UsbTablet>,
     hyperv: Option<Arc<HyperV>>,
     /// Keeps the timer thread alive for as long as the devices use it.
@@ -441,6 +445,14 @@ where
         )?;
         let tablet = UsbTablet::new();
         xhci.attach_device(1, Arc::clone(&tablet) as Arc<dyn usb::UsbDevice>);
+        for dev in storage.usb_devices {
+            let speed = dev.speed();
+            if xhci.attach_auto(dev).is_none() {
+                return Err(Error::InvalidConfig(format!(
+                    "no free xHCI root hub port available for {speed:?}-speed USB device"
+                )));
+            }
+        }
 
         // Optional TPM 2.0 CRB device at 0xFED4_0000..0xFED4_5000.
         if cfg.tpm {
@@ -516,6 +528,7 @@ where
         Ok(Self {
             _nvme: nvme,
             ahci,
+            xhci,
             vm,
             memory,
             bus,
@@ -525,7 +538,6 @@ where
             uart,
             display,
             ps2,
-            _xhci: xhci,
             tablet,
             hyperv,
             _timers: timers,
@@ -571,6 +583,24 @@ where
     /// The USB HID absolute pointer tablet attached to xHCI port 1.
     pub fn tablet(&self) -> &Arc<UsbTablet> {
         &self.tablet
+    }
+
+    /// The xHCI USB 3.0 host controller (`00:02.0`).
+    pub fn xhci(&self) -> &Arc<Xhci> {
+        &self.xhci
+    }
+
+    /// Hot-plug a USB device onto the first free xHCI root hub port matching its
+    /// speed. Returns the 1-based port number on success, or `None` if all matching
+    /// ports are occupied.
+    pub fn attach_usb(&self, device: Arc<dyn usb::UsbDevice>) -> Option<u8> {
+        self.xhci.attach_auto(device)
+    }
+
+    /// Hot-unplug a USB device from the given 1-based xHCI root hub port.
+    /// Returns `true` if a device was detached.
+    pub fn detach_usb(&self, port_1based: u8) -> bool {
+        self.xhci.detach_device(port_1based)
     }
 
     /// The COM1 UART, for pushing host input bytes into the guest's receive queue.
