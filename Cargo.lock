@@ -984,6 +984,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "myvm-img"
+version = "0.1.0"
+dependencies = [
+ "storage",
+]
+
+[[package]]
 name = "naga"
 version = "24.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
