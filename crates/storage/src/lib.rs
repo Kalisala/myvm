@@ -7,6 +7,7 @@
 
 mod iso;
 mod mem;
+mod qcow2;
 mod raw;
 mod worker;
 
@@ -14,6 +15,7 @@ use std::io;
 
 pub use iso::IsoImage;
 pub use mem::MemDisk;
+pub use qcow2::{QCOW2_MAGIC, Qcow2Disk};
 pub use raw::RawDisk;
 pub use worker::IoWorker;
 
