@@ -324,6 +324,29 @@ impl ConfigSpace {
         Ok(off)
     }
 
+    /// Append a minimal PCI Express Endpoint capability (Cap ID `0x10`, 20 bytes)
+    /// reporting a Gen1 x1 link, so PCIe drivers like Linux `e1000e` see valid
+    /// `DEVCAP`/`DEVCTL`/`LNKCAP`/`LNKSTA` registers.
+    pub fn add_pcie_endpoint_capability(&mut self) -> Result<usize, ConfigError> {
+        let mut body = [0u8; 18];
+        // +2..+4: PCIe Capabilities Register: version = 2, device type = 0 (Endpoint)
+        body[0..2].copy_from_slice(&0x0002u16.to_le_bytes());
+        // +4..+8: Device Capabilities: max payload 256B (1)
+        body[2..6].copy_from_slice(&0x0000_0001u32.to_le_bytes());
+        // +8..+10: Device Control (default 0x0000)
+        // +10..+12: Device Status (default 0x0000)
+        // +12..+16: Link Capabilities: Max Link Speed = 1 (2.5 GT/s), Max Width = 1 (x1)
+        body[10..14].copy_from_slice(&0x0000_0011u32.to_le_bytes());
+        // +16..+18: Link Control (default 0x0000)
+        // +18..+20: Link Status: Current Speed = 1 (2.5 GT/s), Negotiated Width = 1 (x1)
+        body[16..18].copy_from_slice(&0x0011u16.to_le_bytes());
+        let off = self.add_capability(0x10, &body)?;
+        // Device Control (+8..+10) and Link Control (+16..+18) writable.
+        self.set_writable(off + 8, 2, 0xFFFF);
+        self.set_writable(off + 16, 2, 0xFFFF);
+        Ok(off)
+    }
+
     /// Read the current 64-bit MSI configuration from the capability at `cap_offset`.
     pub fn msi_config(&self, cap_offset: usize) -> MsiConfig {
         let ctrl = self.register(cap_offset + 2, 2) as u16;

@@ -10,6 +10,7 @@ mod ahci;
 mod bochs_display;
 mod bus;
 mod debugcon;
+mod e1000e;
 pub mod edid;
 mod ioapic;
 mod hpet;
@@ -48,6 +49,7 @@ pub use bochs_display::{
 };
 pub use bus::{Bus, BusError};
 pub use debugcon::{DEBUGCON_PORT, DebugCon};
+pub use e1000e::{BAR0_SIZE as E1000E_BAR0_SIZE, DEFAULT_ADDRESS as E1000E_PCI_ADDRESS, E1000e};
 pub use ioapic::{IOAPIC_BASE, IOAPIC_MMIO_LEN, IOAPIC_PINS, IoApic};
 pub use pic::{Pic, PicPio, PicPort};
 pub use hpet::{HPET_BASE, HPET_LEN, HPET_NUM_TIMERS, Hpet, HpetIrqs, INT_ROUTE_PINS};
