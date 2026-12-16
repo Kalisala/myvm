@@ -13,6 +13,7 @@ mod debugcon;
 pub mod edid;
 mod ioapic;
 mod hpet;
+pub mod hyperv;
 mod fw_cfg;
 mod guest_ram;
 mod i8042;
@@ -47,6 +48,7 @@ pub use debugcon::{DEBUGCON_PORT, DebugCon};
 pub use ioapic::{IOAPIC_BASE, IOAPIC_MMIO_LEN, IOAPIC_PINS, IoApic};
 pub use pic::{Pic, PicPio, PicPort};
 pub use hpet::{HPET_BASE, HPET_LEN, HPET_NUM_TIMERS, Hpet, HpetIrqs, INT_ROUTE_PINS};
+pub use hyperv::HyperV;
 pub use reset::{
     FADT_RESET_REG_ADDRESS, FADT_RESET_VALUE, RST_CNT_PORT, ResetControl, RstCntPort,
     SYSTEM_CONTROL_A_PORT, SystemControlAPort,
