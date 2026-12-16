@@ -52,13 +52,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use log::{debug, warn};
 use windows::Win32::System::Hypervisor::{
     WHV_EXTENDED_VM_EXITS, WHV_INTERRUPT_CONTROL, WHV_MAP_GPA_RANGE_FLAGS, WHV_PARTITION_HANDLE,
-    WHV_X64_MSR_EXIT_BITMAP, WHvMapGpaRangeFlagExecute, WHvMapGpaRangeFlagRead,
+    WHV_REGISTER_VALUE, WHV_X64_MSR_EXIT_BITMAP, WHvMapGpaRangeFlagExecute, WHvMapGpaRangeFlagRead,
     WHvMapGpaRangeFlagTrackDirtyPages, WHvMapGpaRangeFlagWrite,
     WHvPartitionPropertyCodeCpuidExitList, WHvPartitionPropertyCodeExtendedVmExits,
     WHvPartitionPropertyCodeInterruptClockFrequency,
     WHvPartitionPropertyCodeLocalApicEmulationMode, WHvPartitionPropertyCodeProcessorClockFrequency,
     WHvPartitionPropertyCodeProcessorCount, WHvPartitionPropertyCodeX64MsrExitBitmap,
-    WHvX64LocalApicEmulationModeXApic,
+    WHvX64LocalApicEmulationModeXApic, WHvX64RegisterTsc,
 };
 
 /// `WHV_EXTENDED_VM_EXITS` bit 0: intercept CPUID leaves listed in `CpuidExitList`.
@@ -402,5 +402,30 @@ impl Vm for WhpxVm {
             }
         }
         self.partition.api.processor_clock_frequency_hz()
+    }
+
+    fn vcpu_tsc(&self, index: u32) -> Option<u64> {
+        if index >= self.partition.vcpu_count {
+            return None;
+        }
+        let name = WHvX64RegisterTsc;
+        // SAFETY: WHV_REGISTER_VALUE is a union of plain integers; zero-init is valid.
+        let mut value: WHV_REGISTER_VALUE = unsafe { std::mem::zeroed() };
+        // SAFETY: partition is live, `index` is checked, 1 name and 1 value are passed.
+        let hr = unsafe {
+            (self.partition.api.get_virtual_processor_registers)(
+                self.partition.handle,
+                index,
+                &raw const name,
+                1,
+                &raw mut value,
+            )
+        };
+        if hr.is_ok() {
+            // SAFETY: WHvX64RegisterTsc is a 64-bit integer register.
+            Some(unsafe { value.Reg64 })
+        } else {
+            None
+        }
     }
 }

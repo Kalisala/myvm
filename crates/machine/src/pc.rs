@@ -450,6 +450,9 @@ where
         // Optional Hyper-V enlightenments (Reference TSC page, SynIC/STIMERs, Crash MSRs).
         let hyperv = if cfg.hyperv {
             let tsc_freq_hz = vm.tsc_frequency_hz().unwrap_or(2_500_000_000);
+            let vm_for_tsc = Arc::downgrade(&vm);
+            let read_tsc: devices::hyperv::TscReadFn =
+                Arc::new(move |vcpu: u32| vm_for_tsc.upgrade().and_then(|v| v.vcpu_tsc(vcpu)));
             Some(HyperV::new(
                 cfg.vcpus,
                 tsc_freq_hz,
@@ -458,6 +461,7 @@ where
                 Arc::clone(&clock),
                 Arc::clone(&queue),
                 Arc::clone(&msi_sink),
+                Some(read_tsc),
             ))
         } else {
             None

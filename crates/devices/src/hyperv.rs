@@ -107,6 +107,9 @@ const HYPERCALL_STUB: [u8; 6] = [0xB8, 0x02, 0x00, 0x00, 0x00, 0xC3];
 /// Callback that delivers an APIC interrupt message (typically `Vm::request_interrupt`).
 pub type InterruptDeliverFn = Arc<dyn Fn(&InterruptRequest) + Send + Sync>;
 
+/// Callback that reads a vCPU's current guest TSC counter (typically `Vm::vcpu_tsc`).
+pub type TscReadFn = Arc<dyn Fn(u32) -> Option<u64> + Send + Sync>;
+
 #[derive(Default)]
 struct StimerState {
     config: u64,
@@ -153,11 +156,13 @@ pub struct HyperV {
     clock: Arc<dyn Clock>,
     timers: Arc<dyn TimerQueue>,
     deliver_irq: InterruptDeliverFn,
+    read_tsc: Option<TscReadFn>,
     inner: Mutex<Inner>,
 }
 
 impl HyperV {
     /// Create a Hyper-V enlightenment provider for `vcpu_count` vCPUs.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         vcpu_count: u32,
         tsc_freq_hz: u64,
@@ -166,6 +171,7 @@ impl HyperV {
         clock: Arc<dyn Clock>,
         timers: Arc<dyn TimerQueue>,
         deliver_irq: InterruptDeliverFn,
+        read_tsc: Option<TscReadFn>,
     ) -> Arc<Self> {
         let count = vcpu_count.max(1) as usize;
         let inner = Inner {
@@ -184,6 +190,7 @@ impl HyperV {
             clock,
             timers,
             deliver_irq,
+            read_tsc,
             inner: Mutex::new(inner),
         })
     }
@@ -326,20 +333,30 @@ impl HyperV {
                 let mut inner = self.lock();
                 if val & 1 != 0 {
                     let gpa = val & !0xFFF;
+                    let scale = self.tsc_scale();
+                    // Align guest Reference TSC page with `TIME_REF_COUNT` (`self.clock`) so
+                    // STIMER absolute deadlines computed from the TSC page match `self.clock`.
+                    let tsc_offset: i64 = if let Some(ref read_tsc) = self.read_tsc
+                        && let Some(guest_tsc) = read_tsc(vcpu)
+                    {
+                        let ref_now = self.ref_time_100ns();
+                        let scaled = ((u128::from(guest_tsc) * u128::from(scale)) >> 64) as i128;
+                        (i128::from(ref_now) - scaled) as i64
+                    } else {
+                        0
+                    };
                     let mut page = [0u8; 4096];
                     // Offset 0: tsc_sequence = 1 (valid).
                     page[0..4].copy_from_slice(&1u32.to_le_bytes());
                     // Offset 8: tsc_scale = floor((10_000_000 << 64) / tsc_freq_hz).
-                    page[8..16].copy_from_slice(&self.tsc_scale().to_le_bytes());
-                    // Offset 16: tsc_offset = 0 (WHPX initializes guest TSC at 0 on
-                    // partition creation, matching our monotonic clock epoch).
-                    page[16..24].copy_from_slice(&0i64.to_le_bytes());
+                    page[8..16].copy_from_slice(&scale.to_le_bytes());
+                    // Offset 16: tsc_offset aligning guest RDTSC to TIME_REF_COUNT.
+                    page[16..24].copy_from_slice(&tsc_offset.to_le_bytes());
                     if gpa != 0 && self.ram.write(gpa, &page) {
                         inner.reference_tsc_msr = val;
                         debug!(
-                            "Hyper-V reference TSC page installed at GPA {gpa:#x} (freq={} Hz, scale={:#x})",
-                            self.tsc_freq_hz,
-                            self.tsc_scale()
+                            "Hyper-V reference TSC page installed at GPA {gpa:#x} (freq={} Hz, scale={:#x}, offset={tsc_offset})",
+                            self.tsc_freq_hz, scale
                         );
                     } else {
                         inner.reference_tsc_msr = val & !1;
@@ -617,6 +634,7 @@ mod tests {
             clock,
             timers.clone(),
             Arc::new(move |req| irqs_cb.lock().unwrap().push(*req)),
+            None,
         );
         Harness { hv, ram, timers, irqs }
     }
@@ -676,6 +694,33 @@ mod tests {
         // One second of TSC ticks multiplied by scale >> 64 must equal 10_000_000 (100 ns units).
         let one_sec_100ns = ((u128::from(freq) * u128::from(scale)) >> 64) as u64;
         assert!((9_999_999..=10_000_000).contains(&one_sec_100ns), "got {one_sec_100ns}");
+    }
+
+    #[test]
+    fn reference_tsc_page_aligns_offset_to_clock_epoch() {
+        let freq = 2_000_000_000u64; // 2 GHz
+        let ram = VecRam::new(64 * 1024);
+        let clock = Arc::new(ManualClock::new());
+        let timers = Arc::new(ManualTimers::new(Arc::clone(&clock)));
+        // Advance VM clock to 5 seconds (50_000_000 ticks at 10 MHz), while guest TSC
+        // reads only 2 seconds (4_000_000_000 cycles).
+        timers.advance(Duration::from_secs(5));
+        let hv = HyperV::new(
+            1,
+            freq,
+            DEFAULT_APIC_FREQ_HZ,
+            ram.clone(),
+            clock,
+            timers,
+            Arc::new(|_| {}),
+            Some(Arc::new(|_| Some(4_000_000_000))),
+        );
+        let page_gpa = 0x4000u64;
+        assert!(hv.msr_write(0, HV_X64_MSR_REFERENCE_TSC, page_gpa | 1));
+        let scale = ram.read_u64(page_gpa + 8);
+        let offset = ram.read_u64(page_gpa + 16) as i64;
+        let computed = (((4_000_000_000u128 * u128::from(scale)) >> 64) as i64).wrapping_add(offset);
+        assert_eq!(computed, 50_000_000, "TSC page must align with TIME_REF_COUNT");
     }
 
     #[test]

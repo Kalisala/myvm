@@ -75,6 +75,11 @@ impl PciInterrupt {
         func.msi_config(*off).to_interrupt_request()
     }
 
+    /// Whether the guest has enabled MSI on this PCI function.
+    pub fn msi_enabled(&self) -> bool {
+        self.current_msi().is_some()
+    }
+
     /// Update the interrupt level. When MSI is enabled, fires an MSI edge on a
     /// `false -> true` transition (or when `pulse` is requested) and keeps INTx
     /// deasserted.

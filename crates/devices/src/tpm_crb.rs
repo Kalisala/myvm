@@ -322,6 +322,7 @@ const TPM_CC_HIERARCHY_CONTROL: u32 = 0x0000_0121;
 const TPM_CC_NV_UNDEFINE_SPACE: u32 = 0x0000_0122;
 const TPM_CC_CLEAR: u32 = 0x0000_0126;
 const TPM_CC_CLEAR_CONTROL: u32 = 0x0000_0127;
+const TPM_CC_HIERARCHY_CHANGE_AUTH: u32 = 0x0000_0129;
 const TPM_CC_NV_DEFINE_SPACE: u32 = 0x0000_012A;
 const TPM_CC_NV_WRITE: u32 = 0x0000_0137;
 const TPM_CC_SELF_TEST: u32 = 0x0000_0143;
@@ -347,6 +348,7 @@ const SUPPORTED_CC_ATTRS: &[u32] = &[
     TPM_CC_NV_UNDEFINE_SPACE | (2 << 25),
     TPM_CC_CLEAR | (1 << 25),
     TPM_CC_CLEAR_CONTROL | (1 << 25),
+    TPM_CC_HIERARCHY_CHANGE_AUTH | (1 << 25),
     TPM_CC_NV_DEFINE_SPACE | (1 << 25),
     TPM_CC_NV_WRITE | (2 << 25),
     TPM_CC_SELF_TEST,
@@ -488,9 +490,10 @@ impl TpmBackend for SoftTpm2 {
                 st.nv.clear();
                 Ok((Vec::new(), Vec::new()))
             }
-            TPM_CC_CLEAR_CONTROL | TPM_CC_HIERARCHY_CONTROL | TPM_CC_FLUSH_CONTEXT => {
-                Ok((Vec::new(), Vec::new()))
-            }
+            TPM_CC_CLEAR_CONTROL
+            | TPM_CC_HIERARCHY_CONTROL
+            | TPM_CC_HIERARCHY_CHANGE_AUTH
+            | TPM_CC_FLUSH_CONTEXT => Ok((Vec::new(), Vec::new())),
             _ => {
                 debug!("SoftTpm2: unsupported command code {cc:#010x}");
                 Err(TPM_RC_COMMAND_CODE)

@@ -291,6 +291,11 @@ pub trait Vm: Send + Sync {
     fn tsc_frequency_hz(&self) -> Option<u64> {
         None
     }
+
+    /// Read vCPU `index`'s current guest TSC counter, if supported.
+    fn vcpu_tsc(&self, _index: u32) -> Option<u64> {
+        None
+    }
 }
 
 /// One virtual processor.

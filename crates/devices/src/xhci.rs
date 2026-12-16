@@ -214,6 +214,7 @@ struct State {
     max_slots_en: usize,
     mfindex: u32,
     ir0: Interrupter,
+    events_pushed: bool,
     ports: [PortState; MAX_PORTS],
     slots: Vec<SlotState>, // 1-based slot IDs (`0..=MAX_SLOTS`), heap-backed to keep stack small
 }
@@ -230,6 +231,7 @@ impl State {
             max_slots_en: 0,
             mfindex: 0,
             ir0: Interrupter::default(),
+            events_pushed: false,
             ports: std::array::from_fn(|_| PortState::default()),
             slots: (0..=MAX_SLOTS).map(|_| SlotState::default()).collect(),
         }
@@ -245,6 +247,7 @@ impl State {
         self.max_slots_en = 0;
         self.mfindex = 0;
         self.ir0 = Interrupter::default();
+        self.events_pushed = false;
         for slot in &mut self.slots {
             *slot = SlotState::default();
         }
@@ -298,6 +301,7 @@ impl State {
         }
         self.usbsts |= USBSTS_EINT;
         self.ir0.iman |= IMAN_IP;
+        self.events_pushed = true;
     }
 
     fn push_cmd_completion(&mut self, ram: &dyn GuestRam, cmd_gpa: u64, cc: u32, slot_id: u8) {
@@ -913,8 +917,28 @@ impl XhciMmio {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn update_irq(&self, st: &mut State) -> (bool, bool) {
+        let pushed = std::mem::take(&mut st.events_pushed);
+        let level = st.irq_level();
+        // Per xHCI 1.1 §4.17.5: when MSI is enabled, asserting an interrupt
+        // automatically clears IMAN.IP so subsequent events trigger new MSIs
+        // even if the driver does not W1C IMAN.IP between completions.
+        if level && self.irq.msi_enabled() {
+            st.ir0.iman &= !IMAN_IP;
+        }
+        (level, pushed)
+    }
+
+    fn deliver_irq(&self, level: bool, pushed: bool) {
+        if level && pushed {
+            self.irq.trigger();
+        } else {
+            self.irq.set_level(level);
+        }
+    }
+
     fn kick_port(&self, port_idx: usize) {
-        let level = {
+        let (level, pushed) = {
             let mut st = self.lock();
             let ram: &dyn GuestRam = &*self.ram;
             for slot_id in 1..=MAX_SLOTS {
@@ -926,9 +950,9 @@ impl XhciMmio {
                     }
                 }
             }
-            st.irq_level()
+            self.update_irq(&mut st)
         };
-        self.irq.set_level(level);
+        self.deliver_irq(level, pushed);
     }
 }
 
@@ -948,7 +972,7 @@ impl MmioDevice for XhciMmio {
     }
 
     fn write(&self, offset: u64, data: &[u8]) {
-        let level = {
+        let (level, pushed) = {
             let mut st = self.lock();
             let ram: &dyn GuestRam = &*self.ram;
             let mut pos = 0usize;
@@ -968,9 +992,9 @@ impl MmioDevice for XhciMmio {
                     pos += take;
                 }
             }
-            st.irq_level()
+            self.update_irq(&mut st)
         };
-        self.irq.set_level(level);
+        self.deliver_irq(level, pushed);
     }
 }
 
@@ -1033,7 +1057,7 @@ impl Xhci {
             }
         }));
 
-        let level = {
+        let (level, pushed) = {
             let mut st = self.mmio.lock();
             let spd = u32::from(dev.speed().xhci_port_speed_id());
             st.ports[port_idx].device = Some(dev);
@@ -1042,9 +1066,9 @@ impl Xhci {
             if st.usbcmd & USBCMD_RS != 0 {
                 st.push_port_change(&*self.mmio.ram, port_1based);
             }
-            st.irq_level()
+            self.mmio.update_irq(&mut st)
         };
-        self.mmio.irq.set_level(level);
+        self.mmio.deliver_irq(level, pushed);
     }
 }
 
@@ -1286,6 +1310,75 @@ mod tests {
         // Acknowledge IMAN.IP -> IRQ deasserts.
         wr32(&bus, base + IR0_BASE, IMAN_IE | IMAN_IP);
         assert!(!irq.asserted());
+    }
+
+    #[test]
+    fn xhci_msi_fires_consecutive_completions_and_auto_clears_iman_ip() {
+        let bus = Arc::new(Bus::new());
+        let root = PciRoot::new();
+        root.map_config_ports(&bus).unwrap();
+        let ram = VecRam::new(0x1_0000);
+        let irq = LevelIrq::new();
+        let msis = Arc::new(Mutex::new(Vec::<hv::InterruptRequest>::new()));
+        let msis_cb = Arc::clone(&msis);
+
+        let _xhci = Xhci::new(
+            Arc::clone(&bus),
+            &root,
+            DEFAULT_ADDRESS,
+            Arc::clone(&ram) as Arc<dyn GuestRam>,
+            Arc::clone(&irq) as Arc<dyn IrqLine>,
+            Some(Arc::new(move |req| msis_cb.lock().unwrap().push(*req))),
+        )
+        .unwrap();
+
+        let base = 0x8200_0000u64;
+        let cfg_addr = |reg: u16| 0x8000_0000u32 | (2 << 11) | u32::from(reg & 0xFC);
+        let cfg_write = |reg: u16, val: u32| {
+            bus.pio_write(0xCF8, &cfg_addr(reg).to_le_bytes());
+            bus.pio_write(0xCFC, &val.to_le_bytes());
+        };
+        let cfg_read = |reg: u16| -> u32 {
+            bus.pio_write(0xCF8, &cfg_addr(reg).to_le_bytes());
+            let mut b = [0u8; 4];
+            bus.pio_read(0xCFC, &mut b);
+            u32::from_le_bytes(b)
+        };
+
+        // Map BAR0 and locate/enable 64-bit MSI capability (vector 0x41 on CPU 0).
+        cfg_write(0x10, base as u32);
+        cfg_write(0x14, 0);
+        cfg_write(0x04, u32::from(COMMAND_MEMORY));
+        let msi_off = (cfg_read(0x34) & 0xFF) as u16;
+        assert_eq!(cfg_read(msi_off) & 0xFF, 0x05, "MSI capability ID");
+        cfg_write(msi_off + 4, 0xFEE0_0000);
+        cfg_write(msi_off + 8, 0);
+        cfg_write(msi_off + 12, 0x0041);
+        cfg_write(msi_off, cfg_read(msi_off) | (1 << 16)); // MSI Enable
+
+        // Set up Event Ring + Command Ring and start controller with interrupts enabled.
+        let erst = 0x1000u64;
+        let evt_ring = 0x2000u64;
+        let cmd_ring = 0x3000u64;
+        ram.write_bytes(erst, &evt_ring.to_le_bytes());
+        ram.write_bytes(erst + 8, &16u32.to_le_bytes());
+        wr32(&bus, base + IR0_BASE + 8, 1);
+        wr64(&bus, base + IR0_BASE + 16, erst);
+        wr64(&bus, base + OP_BASE + 0x18, cmd_ring | 1);
+        wr32(&bus, base + IR0_BASE, IMAN_IE);
+        wr32(&bus, base + OP_BASE, USBCMD_RS | USBCMD_INTE);
+
+        // Issue two consecutive NOOP commands WITHOUT writing IMAN_IP in between.
+        ram.write_trb(cmd_ring, Trb { param: 0, status: 0, control: (TRB_CMD_NOOP << 10) | 1 });
+        wr32(&bus, base + DB_BASE, 0);
+        assert_eq!(msis.lock().unwrap().len(), 1);
+        assert_eq!(msis.lock().unwrap()[0].vector, 0x41);
+        assert_eq!(rd32(&bus, base + IR0_BASE) & IMAN_IP, 0, "MSI auto-clears IMAN.IP");
+        assert!(!irq.asserted(), "INTx stays deasserted under MSI");
+
+        ram.write_trb(cmd_ring + 16, Trb { param: 0, status: 0, control: (TRB_CMD_NOOP << 10) | 1 });
+        wr32(&bus, base + DB_BASE, 0);
+        assert_eq!(msis.lock().unwrap().len(), 2, "second command must also fire MSI");
     }
 
     #[test]
