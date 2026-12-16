@@ -48,13 +48,14 @@ fn disk_cmd(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            match storage::RawDisk::create(path, size) {
+            match storage::create_disk(path, storage::DiskFormat::from_extension(path), size) {
                 Ok(disk) => {
                     println!(
-                        "created raw disk {} ({} bytes, {} sectors)",
+                        "created {} disk {} ({} bytes, {} sectors)",
+                        storage::DiskFormat::from_extension(path),
                         path,
-                        storage::BlockBackend::size_bytes(&disk),
-                        storage::BlockBackend::sector_count(&disk),
+                        disk.size_bytes(),
+                        disk.sector_count(),
                     );
                     ExitCode::SUCCESS
                 }

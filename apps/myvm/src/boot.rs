@@ -27,7 +27,7 @@ pub const USAGE: &str = "usage: myvm boot --firmware <dir> [options]
 options:
   --firmware <dir>      directory with code.fd and vars.fd (required)
   --vars <file>         writable OVMF NVRAM file (initialized from <firmware>/vars.fd if missing)
-  --disk <file>         raw virtual disk image attached via NVMe (00:03.0)
+  --disk <file>         virtual disk image (raw, qcow2, or vhdx) attached via NVMe (00:03.0)
   --iso <file>          ISO image attached as an AHCI ATAPI CD-ROM (00:1F.2)
   --ram <size>          guest RAM, e.g. 512M or 2G (default 2G)
   --vcpus <n>           virtual CPUs, 1 to 255 (default 1)
@@ -322,8 +322,8 @@ fn boot(opts: &Options) -> ExitCode {
 
     let mut storage = PcStorage::default();
     if let Some(disk_path) = &opts.disk {
-        match storage::RawDisk::open(disk_path, false) {
-            Ok(d) => storage.disk = Some(Arc::new(d)),
+        match storage::open_disk(disk_path, false) {
+            Ok(d) => storage.disk = Some(d),
             Err(e) => {
                 eprintln!("--disk {}: {e}", disk_path.display());
                 return ExitCode::from(2);

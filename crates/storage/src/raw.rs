@@ -47,6 +47,25 @@ impl RawDisk {
             read_only: false,
         })
     }
+
+    /// Grow a raw disk file to `new_size_bytes` (rounded up to 512 bytes).
+    /// Shrinking is rejected to prevent data loss.
+    pub fn resize(path: impl AsRef<Path>, new_size_bytes: u64) -> io::Result<u64> {
+        let aligned = new_size_bytes.next_multiple_of(u64::from(DISK_SECTOR_SIZE));
+        let file = OpenOptions::new().read(true).write(true).open(path.as_ref())?;
+        let cur = file.metadata()?.len();
+        if aligned < cur {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("shrinking raw disk from {cur} to {aligned} bytes is not supported"),
+            ));
+        }
+        if aligned > cur {
+            file.set_len(aligned)?;
+            file.sync_data()?;
+        }
+        Ok(aligned)
+    }
 }
 
 pub(crate) fn file_read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
