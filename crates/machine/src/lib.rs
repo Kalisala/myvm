@@ -10,6 +10,7 @@ pub mod acpi;
 pub mod layout;
 pub mod pc;
 pub mod selftest;
+pub mod vm_config;
 
 pub use acpi::{AcpiConfig, AcpiError, AcpiTables};
 pub use layout::{LayoutError, MemoryLayout};

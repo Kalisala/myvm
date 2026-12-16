@@ -12,7 +12,9 @@ usb.workspace = true
 log.workspace = true
 acpi_tables.workspace = true
 memmap2.workspace = true
+serde.workspace = true
 thiserror.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 iced-x86.workspace = true

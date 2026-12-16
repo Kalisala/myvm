@@ -1,0 +1,417 @@
+//! Portable TOML VM definitions (`vm.toml`) and VM library directory management.
+//!
+//! Default library path:
+//! - `$MYVM_HOME/vms/<name>/vm.toml` if `MYVM_HOME` is set
+//! - `%USERPROFILE%\.myvm\vms\<name>\vm.toml` on Windows
+//! - `$HOME/.myvm/vms/<name>/vm.toml` on Unix
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// File name of a VM definition inside its directory.
+pub const VM_CONFIG_FILE: &str = "vm.toml";
+/// File name of the live process-per-VM IPC state descriptor inside a VM directory.
+pub const VM_RUN_STATE_FILE: &str = ".run.json";
+
+/// Guest OS preset used by the New-VM wizard and `myvm vm create`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuestPreset {
+    Linux,
+    Windows11,
+    Custom,
+}
+
+/// Complete declarative definition of a virtual machine (`vm.toml`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmDefinition {
+    pub name: String,
+    #[serde(default = "default_preset")]
+    pub preset: GuestPreset,
+    /// Directory containing OVMF `code.fd` and `vars.fd`.
+    pub firmware: PathBuf,
+    /// Writable OVMF NVRAM file (defaults to `<vm-dir>/vars.fd`).
+    #[serde(default)]
+    pub vars: Option<PathBuf>,
+    /// Virtual CPUs (1..=255).
+    #[serde(default = "default_vcpus")]
+    pub vcpus: u32,
+    /// Guest RAM in MiB (e.g. 2048 = 2 GiB).
+    #[serde(default = "default_ram_mib")]
+    pub ram_mib: u64,
+    /// Primary NVMe virtual disk image (`.qcow2`, `.vhdx`, or `.raw`).
+    #[serde(default)]
+    pub disk: Option<PathBuf>,
+    /// Optical disc ISO image attached to AHCI ATAPI.
+    #[serde(default)]
+    pub iso: Option<PathBuf>,
+    /// Virtual USB Mass Storage disk images attached to xHCI.
+    #[serde(default)]
+    pub usb_disks: Vec<PathBuf>,
+    /// Host USB passthrough filters (`VID:PID` hex strings).
+    #[serde(default)]
+    pub usb: Vec<String>,
+    /// Optional COM2 target (`COM3:115200`, `loopback`, `tcp:host:port`).
+    #[serde(default)]
+    pub com2: Option<String>,
+    /// Enable Intel 82574L (`e1000e`) user-mode NAT networking.
+    #[serde(default = "default_true")]
+    pub net: bool,
+    /// Enable Intel ICH9 HDA audio.
+    #[serde(default = "default_true")]
+    pub audio: bool,
+    /// Enable Hyper-V CPUID/MSR enlightenments.
+    #[serde(default = "default_true")]
+    pub hyperv: bool,
+    /// Enable TPM 2.0 CRB device.
+    #[serde(default = "default_true")]
+    pub tpm: bool,
+    /// Try large pages for guest RAM.
+    #[serde(default = "default_true")]
+    pub large_pages: bool,
+    /// Show the live stats HUD overlay on startup in GUI mode.
+    #[serde(default)]
+    pub hud: bool,
+}
+
+fn default_preset() -> GuestPreset {
+    GuestPreset::Linux
+}
+fn default_vcpus() -> u32 {
+    2
+}
+fn default_ram_mib() -> u64 {
+    2048
+}
+fn default_true() -> bool {
+    true
+}
+
+impl VmDefinition {
+    /// Build a sensible default VM definition for `preset`.
+    pub fn for_preset(name: impl Into<String>, preset: GuestPreset, firmware: PathBuf) -> Self {
+        let (vcpus, ram_mib, tpm, hyperv) = match preset {
+            GuestPreset::Linux => (2, 2048, true, true),
+            GuestPreset::Windows11 => (4, 4096, true, true),
+            GuestPreset::Custom => (2, 2048, true, true),
+        };
+        Self {
+            name: name.into(),
+            preset,
+            firmware,
+            vars: None,
+            vcpus,
+            ram_mib,
+            disk: None,
+            iso: None,
+            usb_disks: Vec::new(),
+            usb: Vec::new(),
+            com2: None,
+            net: true,
+            audio: true,
+            hyperv,
+            tpm,
+            large_pages: true,
+            hud: false,
+        }
+    }
+
+    /// Guest RAM in bytes.
+    pub fn ram_bytes(&self) -> u64 {
+        self.ram_mib.saturating_mul(1 << 20)
+    }
+
+    /// Resolve a path field relative to `vm_dir` when it is not absolute.
+    pub fn resolve_path(vm_dir: &Path, path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            vm_dir.join(path)
+        }
+    }
+
+    /// Load a `vm.toml` file from disk.
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let text = fs::read_to_string(path)?;
+        toml::from_str(&text)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))
+    }
+
+    /// Serialize and write this definition as pretty TOML.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let text = toml::to_string_pretty(self)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        fs::write(path, text)
+    }
+}
+
+/// One discovered VM entry inside a library directory.
+#[derive(Clone, Debug)]
+pub struct VmEntry {
+    pub dir: PathBuf,
+    pub config_path: PathBuf,
+    pub def: VmDefinition,
+}
+
+impl VmEntry {
+    pub fn run_state_path(&self) -> PathBuf {
+        self.dir.join(VM_RUN_STATE_FILE)
+    }
+
+    pub fn snapshots_dir(&self) -> PathBuf {
+        self.dir.join("snapshots")
+    }
+
+    pub fn resolved_disk(&self) -> Option<PathBuf> {
+        self.def.disk.as_deref().map(|p| VmDefinition::resolve_path(&self.dir, p))
+    }
+
+    pub fn resolved_vars(&self) -> Option<PathBuf> {
+        self.def.vars.as_deref().map(|p| VmDefinition::resolve_path(&self.dir, p))
+    }
+
+    pub fn resolved_iso(&self) -> Option<PathBuf> {
+        self.def.iso.as_deref().map(|p| VmDefinition::resolve_path(&self.dir, p))
+    }
+}
+
+/// Return the default MyVM home directory (`$MYVM_HOME` or `~/.myvm`).
+pub fn default_myvm_home() -> PathBuf {
+    if let Ok(custom) = std::env::var("MYVM_HOME")
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE")
+        && !profile.trim().is_empty()
+    {
+        return PathBuf::from(profile).join(".myvm");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(".myvm");
+    }
+    PathBuf::from(".myvm")
+}
+
+/// Return the default directory containing named VM folders (`<myvm_home>/vms`).
+pub fn default_vms_dir() -> PathBuf {
+    default_myvm_home().join("vms")
+}
+
+/// Auto-locate the bundled OVMF firmware directory (`firmware/ovmf` next to CWD
+/// or the executable).
+pub fn detect_firmware_dir() -> PathBuf {
+    let cwd_candidate = PathBuf::from("firmware").join("ovmf");
+    if cwd_candidate.join("code.fd").exists() {
+        return fs::canonicalize(&cwd_candidate).unwrap_or(cwd_candidate);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            let cand = ancestor.join("firmware").join("ovmf");
+            if cand.join("code.fd").exists() {
+                return cand;
+            }
+        }
+    }
+    cwd_candidate
+}
+
+/// Validate a VM name so it is safe as a directory name.
+pub fn validate_vm_name(name: &str) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("VM name cannot be empty".to_owned());
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err("VM name cannot be '.' or '..'".to_owned());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
+    {
+        return Err("VM name may only contain letters, digits, spaces, '-', '_', '.'".to_owned());
+    }
+    Ok(())
+}
+
+/// List all valid VMs inside `vms_dir`, sorted alphabetically by name.
+pub fn list_vms_in(vms_dir: &Path) -> io::Result<Vec<VmEntry>> {
+    if !vms_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    for item in fs::read_dir(vms_dir)? {
+        let item = item?;
+        let dir = item.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let config_path = dir.join(VM_CONFIG_FILE);
+        if !config_path.is_file() {
+            continue;
+        }
+        match VmDefinition::load(&config_path) {
+            Ok(def) => entries.push(VmEntry { dir, config_path, def }),
+            Err(e) => log::warn!("skipping invalid VM config {}: {e}", config_path.display()),
+        }
+    }
+    entries.sort_by_key(|a| a.def.name.to_lowercase());
+    Ok(entries)
+}
+
+/// Resolve a user-supplied VM reference: either a direct path to a `vm.toml`
+/// file/folder, or a named VM inside `vms_dir`.
+pub fn resolve_vm_entry(vms_dir: &Path, name_or_path: &str) -> io::Result<VmEntry> {
+    let direct = PathBuf::from(name_or_path);
+    let config_path = if direct.is_file() {
+        direct
+    } else if direct.join(VM_CONFIG_FILE).is_file() {
+        direct.join(VM_CONFIG_FILE)
+    } else {
+        vms_dir.join(name_or_path).join(VM_CONFIG_FILE)
+    };
+    let dir = config_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let def = VmDefinition::load(&config_path)?;
+    Ok(VmEntry { dir, config_path, def })
+}
+
+/// Parameters for creating a new managed VM (wizard or `myvm vm create`).
+#[derive(Clone, Debug)]
+pub struct CreateVmParams {
+    pub name: String,
+    pub preset: GuestPreset,
+    pub firmware: PathBuf,
+    pub vcpus: u32,
+    pub ram_mib: u64,
+    /// Size of the new virtual disk in bytes (`0` skips disk creation).
+    pub disk_bytes: u64,
+    pub disk_format: storage::DiskFormat,
+    pub iso: Option<PathBuf>,
+    pub net: bool,
+    pub audio: bool,
+    pub hyperv: bool,
+    pub tpm: bool,
+}
+
+/// Create `<vms_dir>/<name>/` with `vm.toml`, optional virtual disk image, and
+/// per-VM `vars.fd` copied from `<firmware>/vars.fd` if present.
+pub fn create_vm_in(vms_dir: &Path, params: &CreateVmParams) -> io::Result<VmEntry> {
+    validate_vm_name(&params.name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let dir = vms_dir.join(params.name.trim());
+    if dir.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("VM '{}' already exists at {}", params.name, dir.display()),
+        ));
+    }
+    fs::create_dir_all(&dir)?;
+
+    let disk_rel = if params.disk_bytes > 0 {
+        let ext = match params.disk_format {
+            storage::DiskFormat::Raw => "raw",
+            storage::DiskFormat::Qcow2 => "qcow2",
+            storage::DiskFormat::Vhdx => "vhdx",
+        };
+        let filename = format!("disk.{ext}");
+        let disk_path = dir.join(&filename);
+        storage::create_disk(&disk_path, params.disk_format, params.disk_bytes)?;
+        Some(PathBuf::from(filename))
+    } else {
+        None
+    };
+
+    let vars_src = params.firmware.join("vars.fd");
+    let vars_rel = if vars_src.is_file() {
+        let dst = dir.join("vars.fd");
+        fs::copy(&vars_src, &dst)?;
+        Some(PathBuf::from("vars.fd"))
+    } else {
+        Some(PathBuf::from("vars.fd"))
+    };
+
+    let def = VmDefinition {
+        name: params.name.trim().to_owned(),
+        preset: params.preset,
+        firmware: params.firmware.clone(),
+        vars: vars_rel,
+        vcpus: params.vcpus.clamp(1, 255),
+        ram_mib: params.ram_mib.max(128),
+        disk: disk_rel,
+        iso: params.iso.clone(),
+        usb_disks: Vec::new(),
+        usb: Vec::new(),
+        com2: None,
+        net: params.net,
+        audio: params.audio,
+        hyperv: params.hyperv,
+        tpm: params.tpm,
+        large_pages: true,
+        hud: false,
+    };
+
+    let config_path = dir.join(VM_CONFIG_FILE);
+    def.save(&config_path)?;
+    Ok(VmEntry { dir, config_path, def })
+}
+
+/// Permanently remove a managed VM directory and all its files.
+pub fn delete_vm_dir(entry: &VmEntry) -> io::Result<()> {
+    fs::remove_dir_all(&entry.dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vm_definition_round_trips_toml_and_manages_library() {
+        let tmp = std::env::temp_dir().join(format!("myvm-cfg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let entry = create_vm_in(
+            &tmp,
+            &CreateVmParams {
+                name: "alpine-dev".into(),
+                preset: GuestPreset::Linux,
+                firmware: PathBuf::from("firmware/ovmf"),
+                vcpus: 2,
+                ram_mib: 1024,
+                disk_bytes: 8 << 20,
+                disk_format: storage::DiskFormat::Qcow2,
+                iso: None,
+                net: true,
+                audio: true,
+                hyperv: true,
+                tpm: true,
+            },
+        )
+        .unwrap();
+
+        assert!(entry.config_path.is_file());
+        assert!(entry.resolved_disk().unwrap().is_file());
+
+        let listed = list_vms_in(&tmp).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].def.name, "alpine-dev");
+        assert_eq!(listed[0].def.ram_bytes(), 1024 << 20);
+
+        let loaded = resolve_vm_entry(&tmp, "alpine-dev").unwrap();
+        assert_eq!(loaded.def, entry.def);
+
+        delete_vm_dir(&loaded).unwrap();
+        assert!(list_vms_in(&tmp).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
