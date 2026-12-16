@@ -236,7 +236,7 @@ impl<V: Vm + 'static> GuestMemoryMapper for VmMapper<V> {
 ///    are removed before host RAM or VRAM buffers are released.
 pub struct PcMachine<H: Hypervisor> {
     _nvme: Option<Arc<Nvme>>,
-    _ahci: Option<Arc<Ahci>>,
+    ahci: Option<Arc<Ahci>>,
     vm: Arc<H::Vm>,
     memory: Arc<GuestMemory>,
     bus: Arc<Bus>,
@@ -515,7 +515,7 @@ where
 
         Ok(Self {
             _nvme: nvme,
-            _ahci: ahci,
+            ahci,
             vm,
             memory,
             bus,
@@ -576,6 +576,23 @@ where
     /// The COM1 UART, for pushing host input bytes into the guest's receive queue.
     pub fn serial(&self) -> &Arc<Serial16550> {
         &self.uart
+    }
+
+    /// The ICH9 AHCI ATAPI controller (`00:1F.2`), if attached.
+    pub fn ahci(&self) -> Option<&Arc<Ahci>> {
+        self.ahci.as_ref()
+    }
+
+    /// Hot-swap the ISO/CD-ROM medium in the AHCI ATAPI drive (`None` ejects).
+    /// Returns `false` if this machine was started without an AHCI drive.
+    pub fn swap_iso(&self, cdrom: Option<Arc<dyn BlockBackend>>) -> bool {
+        match &self.ahci {
+            Some(ahci) => {
+                ahci.swap_cdrom(cdrom);
+                true
+            }
+            None => false,
+        }
     }
 
     /// The PCIe ECAM window currently mapped by the Q35 host bridge, if `PCIEXBAR`

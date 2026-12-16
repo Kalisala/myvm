@@ -116,6 +116,12 @@ const SENSE_NOT_READY_NO_MEDIUM: (u8, u8, u8) = (0x02, 0x3A, 0x00);
 const SENSE_ILLEGAL_OP: (u8, u8, u8) = (0x05, 0x20, 0x00);
 const SENSE_ILLEGAL_LBA: (u8, u8, u8) = (0x05, 0x21, 0x00);
 const SENSE_ILLEGAL_CDB_FIELD: (u8, u8, u8) = (0x05, 0x24, 0x00);
+const SENSE_MEDIUM_CHANGED: (u8, u8, u8) = (0x06, 0x28, 0x00);
+
+// MMC-3 Media Event codes for GET EVENT STATUS NOTIFICATION (0x4A).
+const MEDIA_EVENT_NO_CHANGE: u8 = 0x00;
+const MEDIA_EVENT_NEW_MEDIA: u8 = 0x02;
+const MEDIA_EVENT_MEDIA_REMOVAL: u8 = 0x03;
 
 #[derive(Clone, Copy, Default)]
 struct Sense {
@@ -125,6 +131,8 @@ struct Sense {
 }
 
 struct Port {
+    /// True if a physical SATA ATAPI drive is attached to this port (even if its tray is empty).
+    has_drive: bool,
     backend: Option<Arc<dyn BlockBackend>>,
     clb: u64,
     fb: u64,
@@ -141,11 +149,15 @@ struct Port {
     in_flight: u32,
     srst: bool,
     sense: Sense,
+    unit_attention: Option<Sense>,
+    media_event: u8,
 }
 
 impl Port {
     fn new(backend: Option<Arc<dyn BlockBackend>>) -> Self {
+        let has_drive = backend.is_some();
         let mut p = Self {
+            has_drive,
             backend,
             clb: 0,
             fb: 0,
@@ -162,6 +174,8 @@ impl Port {
             in_flight: 0,
             srst: false,
             sense: Sense::default(),
+            unit_attention: None,
+            media_event: MEDIA_EVENT_NO_CHANGE,
         };
         p.reset_link();
         p
@@ -173,7 +187,8 @@ impl Port {
         self.in_flight = 0;
         self.srst = false;
         self.sense = Sense::default();
-        if self.backend.is_some() {
+        self.unit_attention = None;
+        if self.has_drive {
             self.sig = SATA_SIG_ATAPI;
             self.ssts = SSTS_PRESENT_GEN3;
             self.tfd = TFD_READY;
@@ -187,7 +202,7 @@ impl Port {
     }
 
     fn post_initial_d2h_fis(&self, ram: &dyn GuestRam) {
-        if self.backend.is_none() || self.fb == 0 || (self.cmd & PXCMD_FRE == 0) {
+        if !self.has_drive || self.fb == 0 || (self.cmd & PXCMD_FRE == 0) {
             return;
         }
         let mut fis = [0u8; 20];
@@ -387,17 +402,27 @@ impl AhciCore {
     }
 
     fn execute_slot(&self, port_idx: usize, slot: usize) {
-        let (clb, fb, fre, backend, prev_srst, prev_sense) = {
+        let (clb, fb, fre, has_drive, backend, prev_srst, prev_sense, prev_ua, prev_event) = {
             let st = self.lock();
             let p = &st.ports[port_idx];
-            (p.clb, p.fb, p.cmd & PXCMD_FRE != 0, p.backend.clone(), p.srst, p.sense)
+            (
+                p.clb,
+                p.fb,
+                p.cmd & PXCMD_FRE != 0,
+                p.has_drive,
+                p.backend.clone(),
+                p.srst,
+                p.sense,
+                p.unit_attention,
+                p.media_event,
+            )
         };
 
         let ram: &dyn GuestRam = &*self.ram;
         let hdr_gpa = clb.wrapping_add((slot as u64) * 32);
         let mut hdr = [0u8; 32];
         if clb == 0 || !ram.read(hdr_gpa, &mut hdr) {
-            self.finish_slot(port_idx, slot, TFD_READY, 0, None, None, None);
+            self.finish_slot(port_idx, slot, TFD_READY, 0, None, None, None, None, None);
             return;
         }
 
@@ -410,17 +435,17 @@ impl AhciCore {
 
         let mut cfis = [0u8; 64];
         if ctba == 0 || !ram.read(ctba, &mut cfis) {
-            self.finish_slot(port_idx, slot, TFD_READY, 0, None, None, None);
+            self.finish_slot(port_idx, slot, TFD_READY, 0, None, None, None, None, None);
             return;
         }
 
         if cfis[0] != FIS_REG_H2D {
-            self.finish_slot(port_idx, slot, TFD_READY, PXIS_DHRS, None, None, None);
+            self.finish_slot(port_idx, slot, TFD_READY, PXIS_DHRS, None, None, None, None, None);
             return;
         }
 
         let is_cmd = (cfis[1] & 0x80) != 0;
-        let Some(backend) = backend else {
+        if !has_drive {
             self.finish_slot(
                 port_idx,
                 slot,
@@ -429,9 +454,11 @@ impl AhciCore {
                 None,
                 None,
                 None,
+                None,
+                None,
             );
             return;
-        };
+        }
 
         // Control FIS (C=0): handle software reset (SRST 1 -> 0).
         if !is_cmd {
@@ -448,9 +475,11 @@ impl AhciCore {
                     Some(false),
                     Some(Sense::default()),
                     Some(SATA_SIG_ATAPI),
+                    Some(None),
+                    None,
                 );
             } else {
-                self.finish_slot(port_idx, slot, TFD_READY, 0, Some(srst_now), None, None);
+                self.finish_slot(port_idx, slot, TFD_READY, 0, Some(srst_now), None, None, None, None);
             }
             return;
         }
@@ -475,6 +504,8 @@ impl AhciCore {
                     None,
                     None,
                     Some(SATA_SIG_ATAPI),
+                    None,
+                    None,
                 );
             }
             ATA_CMD_IDENTIFY_PACKET => {
@@ -486,13 +517,20 @@ impl AhciCore {
                     write_pio_setup_fis(ram, fb, status, 0, written as u16);
                     write_d2h_fis(ram, fb, status, 0, 0, 0, 0, 0, true);
                 }
-                self.finish_slot(port_idx, slot, u32::from(status), PXIS_PSS | PXIS_DHRS, None, None, None);
+                self.finish_slot(port_idx, slot, u32::from(status), PXIS_PSS | PXIS_DHRS, None, None, None, None, None);
             }
             ATA_CMD_PACKET => {
                 let mut acmd = [0u8; 16];
                 let _ = ram.read(ctba + 0x40, &mut acmd);
                 let dma = (cfis[3] & 0x01) != 0;
-                let (result, new_sense) = execute_atapi_packet(&*backend, &acmd, prev_sense, is_write);
+                let (result, new_sense, new_ua, new_event) = execute_atapi_packet(
+                    backend.as_deref(),
+                    &acmd,
+                    prev_sense,
+                    prev_ua,
+                    prev_event,
+                    is_write,
+                );
                 match result {
                     PacketOutcome::DataIn(data) => {
                         let written = write_prdt(ram, prdt_base, prdtl, &data);
@@ -505,7 +543,17 @@ impl AhciCore {
                             write_d2h_fis(ram, fb, status, 0, 0, 0, 0, 0x03, true);
                         }
                         let is_bits = if dma { PXIS_DHRS } else { PXIS_PSS | PXIS_DHRS };
-                        self.finish_slot(port_idx, slot, u32::from(status), is_bits, None, Some(new_sense), None);
+                        self.finish_slot(
+                            port_idx,
+                            slot,
+                            u32::from(status),
+                            is_bits,
+                            None,
+                            Some(new_sense),
+                            None,
+                            new_ua,
+                            new_event,
+                        );
                     }
                     PacketOutcome::NoData => {
                         let _ = ram.write(hdr_gpa + 4, &0u32.to_le_bytes());
@@ -513,7 +561,17 @@ impl AhciCore {
                         if fre && fb != 0 {
                             write_d2h_fis(ram, fb, status, 0, 0, 0, 0, 0x03, true);
                         }
-                        self.finish_slot(port_idx, slot, u32::from(status), PXIS_DHRS, None, Some(new_sense), None);
+                        self.finish_slot(
+                            port_idx,
+                            slot,
+                            u32::from(status),
+                            PXIS_DHRS,
+                            None,
+                            Some(new_sense),
+                            None,
+                            new_ua,
+                            new_event,
+                        );
                     }
                     PacketOutcome::CheckCondition(sense) => {
                         let _ = ram.write(hdr_gpa + 4, &0u32.to_le_bytes());
@@ -530,6 +588,8 @@ impl AhciCore {
                             None,
                             Some(sense),
                             None,
+                            new_ua,
+                            new_event,
                         );
                     }
                 }
@@ -547,6 +607,8 @@ impl AhciCore {
                     Some(false),
                     Some(Sense::default()),
                     Some(SATA_SIG_ATAPI),
+                    Some(None),
+                    None,
                 );
             }
             ATA_CMD_SET_FEATURES | ATA_CMD_FLUSH_CACHE | ATA_CMD_CHECK_POWER_MODE => {
@@ -555,7 +617,7 @@ impl AhciCore {
                 if fre && fb != 0 {
                     write_d2h_fis(ram, fb, status, 0, 0, 0, 0, sc, true);
                 }
-                self.finish_slot(port_idx, slot, u32::from(status), PXIS_DHRS, None, None, None);
+                self.finish_slot(port_idx, slot, u32::from(status), PXIS_DHRS, None, None, None, None, None);
             }
             other => {
                 log::debug!("ahci: unsupported ATA command {other:#04x} on ATAPI port {port_idx}");
@@ -569,6 +631,8 @@ impl AhciCore {
                     slot,
                     u32::from(status) | (u32::from(err) << 8),
                     PXIS_DHRS | PXIS_TFES,
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -587,6 +651,8 @@ impl AhciCore {
         srst: Option<bool>,
         sense: Option<Sense>,
         sig: Option<u32>,
+        unit_attention: Option<Option<Sense>>,
+        media_event: Option<u8>,
     ) {
         let irq_level = {
             let mut st = self.lock();
@@ -604,6 +670,12 @@ impl AhciCore {
             }
             if let Some(sg) = sig {
                 p.sig = sg;
+            }
+            if let Some(ua) = unit_attention {
+                p.unit_attention = ua;
+            }
+            if let Some(ev) = media_event {
+                p.media_event = ev;
             }
             st.sync_is();
             st.irq_level()
@@ -623,23 +695,34 @@ fn sense_of((key, asc, ascq): (u8, u8, u8)) -> Sense {
 }
 
 fn execute_atapi_packet(
-    backend: &dyn BlockBackend,
+    backend: Option<&dyn BlockBackend>,
     cdb: &[u8; 16],
     prev_sense: Sense,
+    prev_ua: Option<Sense>,
+    prev_event: u8,
     _is_write: bool,
-) -> (PacketOutcome, Sense) {
+) -> (PacketOutcome, Sense, Option<Option<Sense>>, Option<u8>) {
     let op = cdb[0];
-    let sectors = backend.sector_count();
+    let sectors = backend.map_or(0, |b| b.sector_count());
+    let has_media = backend.is_some() && sectors > 0;
     let ok = sense_of(SENSE_NONE);
+
+    // SPC-3 §5.14: deliver pending UNIT ATTENTION on any command other than
+    // INQUIRY, REQUEST SENSE, GET CONFIGURATION, or GET EVENT STATUS NOTIFICATION.
+    if let Some(ua) = prev_ua
+        && !matches!(op, 0x03 | 0x12 | 0x46 | 0x4A)
+    {
+        return (PacketOutcome::CheckCondition(ua), ua, Some(None), None);
+    }
 
     match op {
         // TEST UNIT READY
         0x00 => {
-            if sectors == 0 {
+            if !has_media {
                 let s = sense_of(SENSE_NOT_READY_NO_MEDIUM);
-                (PacketOutcome::CheckCondition(s), s)
+                (PacketOutcome::CheckCondition(s), s, None, None)
             } else {
-                (PacketOutcome::NoData, ok)
+                (PacketOutcome::NoData, ok, None, None)
             }
         }
         // REQUEST SENSE
@@ -652,7 +735,7 @@ fn execute_atapi_packet(
             buf[12] = prev_sense.asc;
             buf[13] = prev_sense.ascq;
             buf.truncate(usize::from(cdb[4]));
-            (PacketOutcome::DataIn(buf), ok)
+            (PacketOutcome::DataIn(buf), ok, None, None)
         }
         // INQUIRY
         0x12 => {
@@ -669,11 +752,11 @@ fn execute_atapi_packet(
                     }
                     _ => {
                         let s = sense_of(SENSE_ILLEGAL_CDB_FIELD);
-                        return (PacketOutcome::CheckCondition(s), s);
+                        return (PacketOutcome::CheckCondition(s), s, None, None);
                     }
                 };
                 buf.truncate(alloc);
-                return (PacketOutcome::DataIn(buf), ok);
+                return (PacketOutcome::DataIn(buf), ok, None, None);
             }
             let mut buf = vec![0u8; 36];
             buf[0] = 0x05; // CD/DVD-ROM peripheral device type
@@ -685,7 +768,7 @@ fn execute_atapi_packet(
             buf[16..32].copy_from_slice(b"DVD-ROM         ");
             buf[32..36].copy_from_slice(b"1.0 ");
             buf.truncate(alloc);
-            (PacketOutcome::DataIn(buf), ok)
+            (PacketOutcome::DataIn(buf), ok, None, None)
         }
         // MODE SENSE (6) / MODE SENSE (10)
         0x1A | 0x5A => {
@@ -711,49 +794,58 @@ fn execute_atapi_packet(
                 // Read-Write Error Recovery page.
                 page.extend_from_slice(&[0x01, 0x06, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00]);
             }
+            let medium_type = if has_media { 0x01 } else { 0x70 };
             let mut out = if op == 0x1A {
                 let mut hdr = vec![0u8; 4];
                 hdr[0] = (3 + page.len()) as u8;
-                hdr[1] = 0x70; // door closed, medium present
+                hdr[1] = medium_type;
                 hdr.extend_from_slice(&page);
                 hdr
             } else {
                 let mut hdr = vec![0u8; 8];
                 let total = (6 + page.len()) as u16;
                 hdr[0..2].copy_from_slice(&total.to_be_bytes());
-                hdr[2] = 0x70;
+                hdr[2] = medium_type;
                 hdr.extend_from_slice(&page);
                 hdr
             };
             out.truncate(alloc);
-            (PacketOutcome::DataIn(out), ok)
+            (PacketOutcome::DataIn(out), ok, None, None)
         }
         // START STOP UNIT / PREVENT ALLOW MEDIUM REMOVAL / SYNCHRONIZE CACHE
-        0x1B | 0x1E | 0x35 => (PacketOutcome::NoData, ok),
+        0x1B | 0x1E | 0x35 => (PacketOutcome::NoData, ok, None, None),
         // READ CAPACITY (10)
         0x25 => {
-            if sectors == 0 {
+            if !has_media {
                 let s = sense_of(SENSE_NOT_READY_NO_MEDIUM);
-                return (PacketOutcome::CheckCondition(s), s);
+                return (PacketOutcome::CheckCondition(s), s, None, None);
             }
             let last_lba = u32::try_from(sectors.saturating_sub(1)).unwrap_or(u32::MAX);
             let mut buf = vec![0u8; 8];
             buf[0..4].copy_from_slice(&last_lba.to_be_bytes());
             buf[4..8].copy_from_slice(&CDROM_SECTOR_SIZE.to_be_bytes());
-            (PacketOutcome::DataIn(buf), ok)
+            (PacketOutcome::DataIn(buf), ok, None, None)
         }
         // SERVICE ACTION IN (16): READ CAPACITY (16)
         0x9E if (cdb[1] & 0x1F) == 0x10 => {
+            if !has_media {
+                let s = sense_of(SENSE_NOT_READY_NO_MEDIUM);
+                return (PacketOutcome::CheckCondition(s), s, None, None);
+            }
             let alloc = u32::from_be_bytes([cdb[10], cdb[11], cdb[12], cdb[13]]) as usize;
             let last_lba = sectors.saturating_sub(1);
             let mut buf = vec![0u8; 32];
             buf[0..8].copy_from_slice(&last_lba.to_be_bytes());
             buf[8..12].copy_from_slice(&CDROM_SECTOR_SIZE.to_be_bytes());
             buf.truncate(alloc);
-            (PacketOutcome::DataIn(buf), ok)
+            (PacketOutcome::DataIn(buf), ok, None, None)
         }
         // READ (10), READ (12), READ (16)
         0x28 | 0xA8 | 0x88 => {
+            let Some(backend) = backend else {
+                let s = sense_of(SENSE_NOT_READY_NO_MEDIUM);
+                return (PacketOutcome::CheckCondition(s), s, None, None);
+            };
             let (lba, count): (u64, u64) = match op {
                 0x28 => (
                     u64::from(u32::from_be_bytes([cdb[2], cdb[3], cdb[4], cdb[5]])),
@@ -769,26 +861,30 @@ fn execute_atapi_packet(
                 ),
             };
             if count == 0 {
-                return (PacketOutcome::NoData, ok);
+                return (PacketOutcome::NoData, ok, None, None);
             }
             if lba.checked_add(count).is_none_or(|end| end > sectors) {
                 let s = sense_of(SENSE_ILLEGAL_LBA);
-                return (PacketOutcome::CheckCondition(s), s);
+                return (PacketOutcome::CheckCondition(s), s, None, None);
             }
             let byte_off = lba * u64::from(CDROM_SECTOR_SIZE);
             let byte_len = (count * u64::from(CDROM_SECTOR_SIZE)) as usize;
             let mut data = vec![0u8; byte_len];
             match backend.read_at(byte_off, &mut data) {
-                Ok(()) => (PacketOutcome::DataIn(data), ok),
+                Ok(()) => (PacketOutcome::DataIn(data), ok, None, None),
                 Err(e) => {
                     log::warn!("ahci: ISO read failed at LBA {lba} (+{count}): {e}");
                     let s = sense_of(SENSE_ILLEGAL_LBA);
-                    (PacketOutcome::CheckCondition(s), s)
+                    (PacketOutcome::CheckCondition(s), s, None, None)
                 }
             }
         }
         // READ TOC/PMA/ATIP
         0x43 => {
+            if !has_media {
+                let s = sense_of(SENSE_NOT_READY_NO_MEDIUM);
+                return (PacketOutcome::CheckCondition(s), s, None, None);
+            }
             let msf = cdb[1] & 0x02 != 0;
             let format = cdb[2] & 0x0F;
             let alloc = usize::from(u16::from_be_bytes([cdb[7], cdb[8]]));
@@ -823,21 +919,22 @@ fn execute_atapi_packet(
                 }
                 _ => {
                     let s = sense_of(SENSE_ILLEGAL_CDB_FIELD);
-                    return (PacketOutcome::CheckCondition(s), s);
+                    return (PacketOutcome::CheckCondition(s), s, None, None);
                 }
             };
             buf.truncate(alloc);
-            (PacketOutcome::DataIn(buf), ok)
+            (PacketOutcome::DataIn(buf), ok, None, None)
         }
         // GET CONFIGURATION
         0x46 => {
             let alloc = usize::from(u16::from_be_bytes([cdb[7], cdb[8]]));
             let mut buf = vec![0u8; 8];
-            // Data length = 4, Current Profile = 0x0008 (CD-ROM) or 0x0010 (DVD-ROM).
+            // Data length = 4, Current Profile = 0x0008 (CD-ROM) when media loaded, 0 when empty.
             buf[0..4].copy_from_slice(&4u32.to_be_bytes());
-            buf[6..8].copy_from_slice(&0x0008u16.to_be_bytes());
+            let profile: u16 = if has_media { 0x0008 } else { 0x0000 };
+            buf[6..8].copy_from_slice(&profile.to_be_bytes());
             buf.truncate(alloc);
-            (PacketOutcome::DataIn(buf), ok)
+            (PacketOutcome::DataIn(buf), ok, None, None)
         }
         // GET EVENT STATUS NOTIFICATION
         0x4A => {
@@ -846,13 +943,17 @@ fn execute_atapi_packet(
             buf[0..2].copy_from_slice(&6u16.to_be_bytes());
             buf[2] = 0x04; // Media class
             buf[3] = 0x10; // supported classes: media
-            buf[4] = 0x00; // no change
-            buf[5] = 0x02; // media present
+            buf[4] = prev_event;
+            buf[5] = if has_media { 0x02 } else { 0x00 }; // bit 1 = media present
             buf.truncate(alloc);
-            (PacketOutcome::DataIn(buf), ok)
+            (PacketOutcome::DataIn(buf), ok, None, Some(MEDIA_EVENT_NO_CHANGE))
         }
         // READ DISC INFORMATION
         0x51 => {
+            if !has_media {
+                let s = sense_of(SENSE_NOT_READY_NO_MEDIUM);
+                return (PacketOutcome::CheckCondition(s), s, None, None);
+            }
             let alloc = usize::from(u16::from_be_bytes([cdb[7], cdb[8]]));
             let mut buf = vec![0u8; 34];
             buf[0..2].copy_from_slice(&32u16.to_be_bytes());
@@ -862,12 +963,12 @@ fn execute_atapi_packet(
             buf[5] = 1; // first track in last session
             buf[6] = 1; // last track in last session
             buf.truncate(alloc);
-            (PacketOutcome::DataIn(buf), ok)
+            (PacketOutcome::DataIn(buf), ok, None, None)
         }
         other => {
             log::trace!("ahci: unsupported ATAPI CDB {other:#04x}");
             let s = sense_of(SENSE_ILLEGAL_OP);
-            (PacketOutcome::CheckCondition(s), s)
+            (PacketOutcome::CheckCondition(s), s, None, None)
         }
     }
 }
@@ -1091,6 +1192,28 @@ impl Ahci {
     pub fn flush_worker(&self) {
         self.core.worker.barrier();
     }
+
+    /// Hot-swap the ISO/CD-ROM medium in Port 0 (`None` ejects the disc;
+    /// `Some(iso)` inserts a new disc). Drains in-flight ATAPI I/O cleanly,
+    /// latches SCSI `UNIT ATTENTION` (`0x06/0x28/0x00`), and updates MMC-3
+    /// `GET EVENT STATUS NOTIFICATION` (`NewMedia` / `MediaRemoval`).
+    pub fn swap_cdrom(&self, new_media: Option<Arc<dyn BlockBackend>>) {
+        self.core.worker.barrier();
+        let mut st = self.core.lock();
+        let p = &mut st.ports[0];
+        let had_media = p.backend.is_some();
+        let has_new = new_media.is_some();
+        p.has_drive = true;
+        p.backend = new_media;
+        p.sense = Sense::default();
+        if has_new {
+            p.media_event = MEDIA_EVENT_NEW_MEDIA;
+            p.unit_attention = Some(sense_of(SENSE_MEDIUM_CHANGED));
+        } else if had_media {
+            p.media_event = MEDIA_EVENT_MEDIA_REMOVAL;
+            p.unit_attention = Some(sense_of(SENSE_MEDIUM_CHANGED));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1289,5 +1412,70 @@ mod tests {
         let sense = ram.read_bytes(buf, 18);
         assert_eq!(sense[2] & 0x0F, 0x05, "ILLEGAL REQUEST");
         assert_eq!(sense[12], 0x20, "INVALID COMMAND OPERATION CODE");
+
+        // 5. Hot-swap eject -> GET EVENT STATUS reports MediaRemoval + empty,
+        //    TEST UNIT READY gets UNIT ATTENTION (0x06/0x28), then NOT READY (0x02/0x3A).
+        ahci.swap_cdrom(None);
+        cdb = [0u8; 16];
+        cdb[0] = 0x4A; // GET EVENT STATUS NOTIFICATION
+        cdb[8] = 8;
+        submit_fis(&bus, &ram, abar, clb, ctba, &cfis, Some(&cdb), buf, 8, &ahci);
+        let ev = ram.read_bytes(buf, 8);
+        assert_eq!(ev[4], MEDIA_EVENT_MEDIA_REMOVAL);
+        assert_eq!(ev[5], 0x00, "tray empty");
+
+        // First TUR gets UNIT ATTENTION (medium changed).
+        cdb = [0u8; 16];
+        cdb[0] = 0x00;
+        submit_fis(&bus, &ram, abar, clb, ctba, &cfis, Some(&cdb), 0, 0, &ahci);
+        assert_ne!(rd32(&bus, abar + PORT_BASE + PORT_TFD) & u32::from(ATA_STS_ERR), 0);
+        cdb = [0u8; 16];
+        cdb[0] = 0x03;
+        cdb[4] = 18;
+        submit_fis(&bus, &ram, abar, clb, ctba, &cfis, Some(&cdb), buf, 18, &ahci);
+        let sense = ram.read_bytes(buf, 18);
+        assert_eq!((sense[2] & 0x0F, sense[12]), (0x06, 0x28), "UNIT ATTENTION: medium changed");
+
+        // Second TUR gets NOT READY / MEDIUM NOT PRESENT.
+        cdb = [0u8; 16];
+        cdb[0] = 0x00;
+        submit_fis(&bus, &ram, abar, clb, ctba, &cfis, Some(&cdb), 0, 0, &ahci);
+        cdb = [0u8; 16];
+        cdb[0] = 0x03;
+        cdb[4] = 18;
+        submit_fis(&bus, &ram, abar, clb, ctba, &cfis, Some(&cdb), buf, 18, &ahci);
+        let sense = ram.read_bytes(buf, 18);
+        assert_eq!((sense[2] & 0x0F, sense[12]), (0x02, 0x3A), "NOT READY: medium not present");
+
+        // 6. Hot-swap insert ISO B (8 sectors, marker at LBA 0) -> NewMedia + UNIT ATTENTION + new data.
+        let mut iso_b = vec![0u8; 8 * 2048];
+        iso_b[0..8].copy_from_slice(b"NEWDISC2");
+        ahci.swap_cdrom(Some(Arc::new(MemDisk::from_bytes(iso_b, 2048, true))));
+
+        cdb = [0u8; 16];
+        cdb[0] = 0x4A;
+        cdb[8] = 8;
+        submit_fis(&bus, &ram, abar, clb, ctba, &cfis, Some(&cdb), buf, 8, &ahci);
+        let ev = ram.read_bytes(buf, 8);
+        assert_eq!(ev[4], MEDIA_EVENT_NEW_MEDIA);
+        assert_eq!(ev[5], 0x02, "media present");
+
+        // Clear UNIT ATTENTION with TUR, then read new capacity & sector 0.
+        cdb = [0u8; 16];
+        cdb[0] = 0x00;
+        submit_fis(&bus, &ram, abar, clb, ctba, &cfis, Some(&cdb), 0, 0, &ahci);
+        assert_ne!(rd32(&bus, abar + PORT_BASE + PORT_TFD) & u32::from(ATA_STS_ERR), 0);
+
+        cdb = [0u8; 16];
+        cdb[0] = 0x25; // READ CAPACITY (10)
+        submit_fis(&bus, &ram, abar, clb, ctba, &cfis, Some(&cdb), buf, 8, &ahci);
+        let cap = ram.read_bytes(buf, 8);
+        assert_eq!(u32::from_be_bytes(cap[0..4].try_into().unwrap()), 7, "new ISO last LBA = 7");
+
+        cdb = [0u8; 16];
+        cdb[0] = 0x28;
+        cdb[8] = 1;
+        submit_fis(&bus, &ram, abar, clb, ctba, &cfis, Some(&cdb), buf, 2048, &ahci);
+        assert_eq!(&ram.read_bytes(buf, 8), b"NEWDISC2");
     }
 }
