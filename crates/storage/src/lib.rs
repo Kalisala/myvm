@@ -9,6 +9,7 @@ mod iso;
 mod mem;
 mod qcow2;
 mod raw;
+mod vhdx;
 mod worker;
 
 use std::io;
@@ -17,6 +18,7 @@ pub use iso::IsoImage;
 pub use mem::MemDisk;
 pub use qcow2::{QCOW2_MAGIC, Qcow2Disk};
 pub use raw::RawDisk;
+pub use vhdx::{VHDX_MAGIC, VhdxDisk};
 pub use worker::IoWorker;
 
 /// Standard hard-disk logical block size (512 bytes).
