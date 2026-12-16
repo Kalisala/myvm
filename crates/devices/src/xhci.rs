@@ -140,26 +140,14 @@ struct RingCursor {
     cycle: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Default)]
 struct ControlState {
     setup: Option<SetupPacket>,
-    data_out: [u8; 256],
-    data_out_len: usize,
+    data_out: Vec<u8>,
     pending_result: Option<bool>,
 }
 
-impl Default for ControlState {
-    fn default() -> Self {
-        Self {
-            setup: None,
-            data_out: [0; 256],
-            data_out_len: 0,
-            pending_result: None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct EndpointState {
     enabled: bool,
     ring: RingCursor,
@@ -227,7 +215,7 @@ struct State {
     mfindex: u32,
     ir0: Interrupter,
     ports: [PortState; MAX_PORTS],
-    slots: [SlotState; MAX_SLOTS + 1], // 1-based slot IDs
+    slots: Vec<SlotState>, // 1-based slot IDs (`0..=MAX_SLOTS`), heap-backed to keep stack small
 }
 
 impl State {
@@ -243,7 +231,7 @@ impl State {
             mfindex: 0,
             ir0: Interrupter::default(),
             ports: std::array::from_fn(|_| PortState::default()),
-            slots: std::array::from_fn(|_| SlotState::default()),
+            slots: (0..=MAX_SLOTS).map(|_| SlotState::default()).collect(),
         }
     }
 
@@ -639,8 +627,7 @@ impl State {
                     ep.ring.dequeue = trb_gpa.wrapping_add(16);
                     ep.ctrl = ControlState {
                         setup: Some(setup),
-                        data_out: [0; 256],
-                        data_out_len: 0,
+                        data_out: Vec::new(),
                         pending_result: None,
                     };
                     if trb.control & TRB_IOC != 0 {
@@ -683,25 +670,24 @@ impl State {
                         }
                     } else {
                         let ep = &mut self.slots[slot_id].endpoints[dci];
-                        let n = len.min(ep.ctrl.data_out.len());
+                        let n = len.min(4096);
+                        ep.ctrl.data_out.resize(n, 0);
                         if n > 0 {
                             let _ = ram.read(trb.param, &mut ep.ctrl.data_out[..n]);
                         }
-                        ep.ctrl.data_out_len = n;
                         if trb.control & TRB_IOC != 0 {
                             self.push_transfer_event(ram, trb_gpa, CC_SUCCESS, 0, slot_id as u8, dci as u8);
                         }
                     }
                 }
                 TRB_STATUS if dci == 1 => {
-                    let ctrl = self.slots[slot_id].endpoints[dci].ctrl;
+                    let ctrl = std::mem::take(&mut self.slots[slot_id].endpoints[dci].ctrl);
                     self.slots[slot_id].endpoints[dci].ring.dequeue = trb_gpa.wrapping_add(16);
-                    self.slots[slot_id].endpoints[dci].ctrl = ControlState::default();
                     let ok = match (ctrl.pending_result, ctrl.setup) {
                         (Some(ok), _) => ok,
                         (None, Some(setup)) => {
                             !matches!(
-                                dev.control_transfer(setup, &ctrl.data_out[..ctrl.data_out_len]),
+                                dev.control_transfer(setup, &ctrl.data_out),
                                 ControlResult::Stall
                             )
                         }
@@ -1292,5 +1278,14 @@ mod tests {
         // Acknowledge IMAN.IP -> IRQ deasserts.
         wr32(&bus, base + IR0_BASE, IMAN_IE | IMAN_IP);
         assert!(!irq.asserted());
+    }
+
+    #[test]
+    fn xhci_state_stays_small_on_the_stack() {
+        assert!(
+            std::mem::size_of::<State>() < 4096,
+            "State is {} bytes on the stack; keep slot storage heap-backed so Windows 1 MiB main stacks never overflow",
+            std::mem::size_of::<State>()
+        );
     }
 }

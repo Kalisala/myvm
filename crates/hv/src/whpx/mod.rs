@@ -53,8 +53,9 @@ use log::{debug, warn};
 use windows::Win32::System::Hypervisor::{
     WHV_INTERRUPT_CONTROL, WHV_MAP_GPA_RANGE_FLAGS, WHV_PARTITION_HANDLE,
     WHvMapGpaRangeFlagExecute, WHvMapGpaRangeFlagRead, WHvMapGpaRangeFlagTrackDirtyPages,
-    WHvMapGpaRangeFlagWrite, WHvPartitionPropertyCodeLocalApicEmulationMode,
-    WHvPartitionPropertyCodeProcessorCount, WHvX64LocalApicEmulationModeXApic,
+    WHvMapGpaRangeFlagWrite, WHvPartitionPropertyCodeInterruptClockFrequency,
+    WHvPartitionPropertyCodeLocalApicEmulationMode, WHvPartitionPropertyCodeProcessorCount,
+    WHvX64LocalApicEmulationModeXApic,
 };
 
 pub use vcpu::WhpxVcpu;
@@ -128,6 +129,21 @@ impl Hypervisor for Whpx {
                     std::mem::size_of::<i32>() as u32,
                 )
             })?;
+
+            // Match KVM/OVMF's 1 GHz LAPIC timer frequency (OvmfPkg PcdFSBClock = 1 GHz);
+            // WHPX defaults to 200 MHz, which makes OVMF's 10 ms timer tick every 50 ms.
+            let apic_freq_hz: u64 = 1_000_000_000;
+            // SAFETY: the buffer is a u64 and its size is passed.
+            if let Err(e) = check("WHvSetPartitionProperty(InterruptClockFrequency)", unsafe {
+                (api.set_partition_property)(
+                    handle,
+                    WHvPartitionPropertyCodeInterruptClockFrequency,
+                    (&raw const apic_freq_hz).cast(),
+                    std::mem::size_of::<u64>() as u32,
+                )
+            }) {
+                debug!("InterruptClockFrequency=1GHz not accepted by host WHPX: {e}");
+            }
         }
         // SAFETY: `handle` is the partition created above.
         check("WHvSetupPartition", unsafe { (api.setup_partition)(handle) })?;
