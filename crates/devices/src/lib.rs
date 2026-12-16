@@ -6,6 +6,7 @@
 //! and is then shared read-only with them as an [`hv::IoHandler`].
 
 mod acpi_pm;
+mod ahci;
 mod bochs_display;
 mod bus;
 mod debugcon;
@@ -35,6 +36,7 @@ pub use acpi_pm::{
     PM1A_CNT_LEN, PM1A_CNT_OFFSET, PM1A_EVT_LEN, PM1A_EVT_OFFSET, SLP_TYP_S3, SLP_TYP_S5,
     SLP_TYP_TABLE, SMI_EN_OFFSET, SMI_STS_OFFSET, SleepState,
 };
+pub use ahci::{ABAR_SIZE as AHCI_ABAR_SIZE, Ahci, DEFAULT_ADDRESS as AHCI_PCI_ADDRESS};
 pub use bochs_display::{
     BAR2_SIZE as BOCHS_BAR2_SIZE, BochsDisplay, DEFAULT_ADDRESS as BOCHS_PCI_ADDRESS,
     DEFAULT_VRAM_SIZE as BOCHS_DEFAULT_VRAM_SIZE, DirtyUpdate, DisplayMode,
