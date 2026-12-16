@@ -14,13 +14,18 @@ mod gui;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage:\n  myvm caps\n  myvm hello [--stats]\n  myvm boot --firmware <dir> [options]   (myvm boot --help)";
+const USAGE: &str = "usage:
+  myvm caps
+  myvm hello [--stats]
+  myvm disk create <path> <size>         create a raw virtual disk (e.g. 4G)
+  myvm boot --firmware <dir> [options]   (myvm boot --help)";
 
 fn main() -> ExitCode {
     env_logger::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("boot") => boot::run(&args[1..]),
+        Some("disk") => disk_cmd(&args[1..]),
         _ => match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
             ["caps"] => caps(),
             ["hello"] => hello(false),
@@ -30,6 +35,39 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+    }
+}
+
+fn disk_cmd(args: &[String]) -> ExitCode {
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["create", path, size_str] => {
+            let size = match boot::parse_size(size_str) {
+                Ok(n) => n,
+                Err(msg) => {
+                    eprintln!("disk create: {msg}");
+                    return ExitCode::from(2);
+                }
+            };
+            match storage::RawDisk::create(path, size) {
+                Ok(disk) => {
+                    println!(
+                        "created raw disk {} ({} bytes, {} sectors)",
+                        path,
+                        storage::BlockBackend::size_bytes(&disk),
+                        storage::BlockBackend::sector_count(&disk),
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("disk create {path}: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: myvm disk create <path> <size>");
+            ExitCode::from(2)
+        }
     }
 }
 

@@ -387,6 +387,7 @@ dependencies = [
  "arc-swap",
  "hv",
  "log",
+ "storage",
  "thiserror 2.0.21",
  "usb",
  "windows 0.62.2",
@@ -923,6 +924,7 @@ dependencies = [
  "iced-x86",
  "log",
  "memmap2",
+ "storage",
  "thiserror 2.0.21",
  "usb",
  "windows 0.62.2",
@@ -976,6 +978,7 @@ dependencies = [
  "frontend",
  "hv",
  "machine",
+ "storage",
  "usb",
  "windows 0.62.2",
 ]

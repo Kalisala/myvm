@@ -19,13 +19,16 @@ use crate::gui::GuiBridge;
 #[cfg(windows)]
 use machine::StatsSnapshot;
 #[cfg(windows)]
-use machine::pc::{Firmware, PcConfig, PcIo, PcMachine, PcOutcome, stop_channel};
+use machine::pc::{Firmware, PcConfig, PcIo, PcMachine, PcOutcome, PcStorage, stop_channel};
 use machine::pc::{StopHandle, StopReason};
 
 pub const USAGE: &str = "usage: myvm boot --firmware <dir> [options]
 
 options:
   --firmware <dir>      directory with code.fd and vars.fd (required)
+  --vars <file>         writable OVMF NVRAM file (initialized from <firmware>/vars.fd if missing)
+  --disk <file>         raw virtual disk image attached via NVMe (00:03.0)
+  --iso <file>          ISO image attached as an AHCI ATAPI CD-ROM (00:1F.2)
   --ram <size>          guest RAM, e.g. 512M or 2G (default 2G)
   --vcpus <n>           virtual CPUs, 1 to 255 (default 1)
   --gui                 open a host window showing the VM display with keyboard and mouse input
@@ -48,9 +51,12 @@ const DEFAULT_TIMEOUT_SECS: f64 = 60.0;
 const DEFAULT_RESTARTS: u32 = 3;
 
 /// Parsed `boot` options.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Options {
     pub firmware: PathBuf,
+    pub vars: Option<PathBuf>,
+    pub disk: Option<PathBuf>,
+    pub iso: Option<PathBuf>,
     pub ram_bytes: u64,
     pub vcpus: u32,
     pub timeout: Option<Duration>,
@@ -104,6 +110,9 @@ pub fn run(args: &[String]) -> ExitCode {
 /// Parse `boot` arguments. Errors name the offending option.
 pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut firmware = None;
+    let mut vars = None;
+    let mut disk = None;
+    let mut iso = None;
     let mut ram_bytes = DEFAULT_RAM;
     let mut vcpus = 1u32;
     let mut timeout_secs: Option<f64> = None;
@@ -126,6 +135,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         };
         match arg.as_str() {
             "--firmware" => firmware = Some(PathBuf::from(value()?)),
+            "--vars" => vars = Some(PathBuf::from(value()?)),
+            "--disk" => disk = Some(PathBuf::from(value()?)),
+            "--iso" => iso = Some(PathBuf::from(value()?)),
             "--ram" => ram_bytes = parse_size(&value()?).map_err(|e| format!("--ram: {e}"))?,
             "--vcpus" => {
                 vcpus = value()?.parse().map_err(|_| "--vcpus needs a number".to_owned())?;
@@ -177,6 +189,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         .map_err(|e| format!("--timeout: {e}"))?;
     Ok(Options {
         firmware,
+        vars,
+        disk,
+        iso,
         ram_bytes,
         vcpus,
         timeout,
@@ -273,19 +288,53 @@ fn boot(opts: &Options) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let firmware = match Firmware::load(&opts.firmware) {
+    let mut firmware = match Firmware::load(&opts.firmware) {
         Ok(fw) => fw,
         Err(e) => {
             eprintln!("firmware: {e}");
             return ExitCode::from(2);
         }
     };
+    if let Some(vars_path) = &opts.vars {
+        if vars_path.exists() {
+            match std::fs::read(vars_path) {
+                Ok(bytes) => firmware.vars = bytes,
+                Err(e) => {
+                    eprintln!("--vars {}: {e}", vars_path.display());
+                    return ExitCode::from(2);
+                }
+            }
+        } else if let Err(e) = std::fs::write(vars_path, &firmware.vars) {
+            eprintln!("--vars {}: {e}", vars_path.display());
+            return ExitCode::from(2);
+        }
+    }
+
+    let mut storage = PcStorage::default();
+    if let Some(disk_path) = &opts.disk {
+        match storage::RawDisk::open(disk_path, false) {
+            Ok(d) => storage.disk = Some(Arc::new(d)),
+            Err(e) => {
+                eprintln!("--disk {}: {e}", disk_path.display());
+                return ExitCode::from(2);
+            }
+        }
+    }
+    if let Some(iso_path) = &opts.iso {
+        match storage::IsoImage::open(iso_path) {
+            Ok(cd) => storage.cdrom = Some(Arc::new(cd)),
+            Err(e) => {
+                eprintln!("--iso {}: {e}", iso_path.display());
+                return ExitCode::from(2);
+            }
+        }
+    }
 
     let interactive = opts.resolve_interactive(io::stdin().is_terminal());
     let timeout = opts.resolve_timeout(interactive);
 
     if opts.gui {
-        return boot_gui(hv, opts, firmware, interactive, timeout);
+        return boot_gui(hv, opts, firmware, storage, interactive, timeout);
     }
 
     let stdin_forwarder = if interactive {
@@ -295,33 +344,30 @@ fn boot(opts: &Options) -> ExitCode {
         None
     };
 
-    run_boot_loop(&hv, opts, &firmware, interactive, timeout, stdin_forwarder.as_ref(), None)
+    run_boot_loop(
+        &hv,
+        opts,
+        &mut firmware,
+        &storage,
+        interactive,
+        timeout,
+        stdin_forwarder.as_ref(),
+        None,
+    )
 }
 
 #[cfg(windows)]
 fn boot_gui(
     hv: hv::whpx::Whpx,
     opts: &Options,
-    firmware: Firmware,
+    mut firmware: Firmware,
+    storage: PcStorage,
     interactive: bool,
     timeout: Option<Duration>,
 ) -> ExitCode {
     let bridge = GuiBridge::new(1280, 800);
     let vm_bridge = Arc::clone(&bridge);
-    let opts_owned = Options {
-        firmware: opts.firmware.clone(),
-        ram_bytes: opts.ram_bytes,
-        vcpus: opts.vcpus,
-        timeout: opts.timeout,
-        interactive: opts.interactive,
-        gui: opts.gui,
-        hud: opts.hud,
-        stats: opts.stats,
-        debugcon: opts.debugcon.clone(),
-        until: opts.until.clone(),
-        max_restarts: opts.max_restarts,
-        large_pages: opts.large_pages,
-    };
+    let opts_owned = opts.clone();
 
     let vm_thread = std::thread::Builder::new()
         .name("myvm-vm".into())
@@ -335,7 +381,8 @@ fn boot_gui(
             run_boot_loop(
                 &hv,
                 &opts_owned,
-                &firmware,
+                &mut firmware,
+                &storage,
                 interactive,
                 timeout,
                 stdin_forwarder.as_ref(),
@@ -373,10 +420,12 @@ fn boot_gui(
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn run_boot_loop(
     hv: &hv::whpx::Whpx,
     opts: &Options,
-    firmware: &Firmware,
+    firmware: &mut Firmware,
+    storage: &PcStorage,
     interactive: bool,
     timeout: Option<Duration>,
     stdin_forwarder: Option<&StdinForwarder>,
@@ -387,7 +436,7 @@ fn run_boot_loop(
         if gui.is_some_and(GuiBridge::is_closed) {
             return ExitCode::SUCCESS;
         }
-        let attempt = match boot_once(hv, opts, firmware, interactive, timeout, stdin_forwarder, gui) {
+        let attempt = match boot_once(hv, opts, firmware, storage, interactive, timeout, stdin_forwarder, gui) {
             Ok(a) => a,
             Err(msg) => {
                 eprintln!("boot failed: {msg}");
@@ -395,6 +444,12 @@ fn run_boot_loop(
                 return ExitCode::FAILURE;
             }
         };
+        if let Some(vars_path) = &opts.vars {
+            firmware.vars = attempt.vars.clone();
+            if let Err(e) = std::fs::write(vars_path, &firmware.vars) {
+                eprintln!("warning: failed to persist --vars {}: {e}", vars_path.display());
+            }
+        }
         if attempt.outcome.reason == StopReason::Reset
             && restarts < opts.max_restarts
             && !gui.is_some_and(GuiBridge::is_closed)
@@ -423,13 +478,17 @@ struct Attempt {
     run_started: Instant,
     stats: Vec<StatsSnapshot>,
     total: StatsSnapshot,
+    /// Live OVMF variable store contents at the end of this attempt.
+    vars: Vec<u8>,
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn boot_once(
     hv: &hv::whpx::Whpx,
     opts: &Options,
     firmware: &Firmware,
+    storage: &PcStorage,
     interactive: bool,
     timeout: Option<Duration>,
     stdin: Option<&StdinForwarder>,
@@ -463,7 +522,8 @@ fn boot_once(
     };
     let stop_for_stdin = stop.clone();
     let stop_for_gui = stop.clone();
-    let mut pc = PcMachine::new(hv, config, firmware, io, stop, events).map_err(|e| e.to_string())?;
+    let mut pc = PcMachine::new_with_storage(hv, config, firmware, io, storage.clone(), stop, events)
+        .map_err(|e| e.to_string())?;
     if let Some(stdin) = stdin {
         stdin.set_target(Arc::downgrade(pc.serial()), stop_for_stdin);
     }
@@ -490,12 +550,15 @@ fn boot_once(
 
     let stats = pc.stats();
     let per_vcpu = (0..opts.vcpus as usize).map(|i| stats.snapshot_vcpu(i)).collect();
+    let total = stats.snapshot();
+    let vars = pc.firmware_vars();
     Ok(Attempt {
         outcome,
         matched: matched.get().copied(),
         run_started,
         stats: per_vcpu,
-        total: stats.snapshot(),
+        total,
+        vars,
     })
 }
 
@@ -581,10 +644,14 @@ mod tests {
     #[test]
     fn parses_every_option() {
         let o = parse(&args(&[
-            "--firmware", "fw", "--ram", "512M", "--vcpus", "4", "--timeout", "2.5", "--stats",
+            "--firmware", "fw", "--vars", "vm.vars", "--disk", "vm.raw", "--iso", "linux.iso",
+            "--ram", "512M", "--vcpus", "4", "--timeout", "2.5", "--stats",
             "--debugcon", "-", "--max-restarts", "0", "--no-large-pages", "-i",
         ]))
         .unwrap();
+        assert_eq!(o.vars, Some(PathBuf::from("vm.vars")));
+        assert_eq!(o.disk, Some(PathBuf::from("vm.raw")));
+        assert_eq!(o.iso, Some(PathBuf::from("linux.iso")));
         assert_eq!(o.ram_bytes, 512 << 20);
         assert_eq!(o.vcpus, 4);
         assert_eq!(o.timeout, Some(Duration::from_millis(2500)));

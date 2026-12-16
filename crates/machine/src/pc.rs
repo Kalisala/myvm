@@ -21,20 +21,21 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use devices::irq::{ChipLine, IrqChip, IrqLine, NullLine, SplitLine};
-use devices::pci::{Ich9Lpc, PciRoot, Q35Mch};
+use devices::pci::{Ich9Lpc, MsiSink, PciRoot, Q35Mch};
 use devices::pit::{PIT_BASE, PIT_LEN, Pit};
 use devices::rtc::{RTC_BASE, RTC_LEN, Rtc, RtcZone};
 use devices::time::{Clock, TimerQueue};
 use devices::{
-    AcpiPm, BOCHS_DEFAULT_VRAM_SIZE, BOCHS_PCI_ADDRESS, BochsDisplay, Bus, COM1_BASE, COM1_LEN, DEBUGCON_PORT,
-    DebugCon, FW_CFG_BASE, FW_CFG_LEN, FwCfgBuilder, GuestMemoryMapper, GuestRam, HostClock, HPET_BASE, HPET_LEN,
-    Hpet, HpetIrqs, I8042, I8042_CMD_PORT, I8042_DATA_PORT, INT_ROUTE_PINS, IOAPIC_BASE, IOAPIC_MMIO_LEN, IoApic,
-    Pic, PicPort, PioDevice, ResetControl, SYSTEM_CONTROL_A_PORT, Serial16550, SleepState, TimerThread,
-    XHCI_PCI_ADDRESS, Xhci,
+    AHCI_PCI_ADDRESS, AcpiPm, Ahci, BOCHS_DEFAULT_VRAM_SIZE, BOCHS_PCI_ADDRESS, BochsDisplay, Bus, COM1_BASE,
+    COM1_LEN, DEBUGCON_PORT, DebugCon, FW_CFG_BASE, FW_CFG_LEN, FwCfgBuilder, GuestMemoryMapper, GuestRam,
+    HostClock, HPET_BASE, HPET_LEN, Hpet, HpetIrqs, I8042, I8042_CMD_PORT, I8042_DATA_PORT, INT_ROUTE_PINS,
+    IOAPIC_BASE, IOAPIC_MMIO_LEN, IoApic, NVME_PCI_ADDRESS, Nvme, Pic, PicPort, PioDevice, ResetControl,
+    SYSTEM_CONTROL_A_PORT, Serial16550, SleepState, TimerThread, XHCI_PCI_ADDRESS, Xhci,
 };
 use hv::{
     Hypervisor, InterruptRequest, MemFlags, SpecialRegs, StandardRegs, Vcpu, VcpuExit, Vm, VmConfig,
 };
+use storage::BlockBackend;
 use usb::UsbTablet;
 
 use crate::acpi::{AcpiConfig, AcpiTables};
@@ -90,6 +91,15 @@ pub struct PcIo {
     pub serial: Box<dyn Write + Send>,
     /// Port 0x402 (OVMF's debug log in DEBUG builds).
     pub debugcon: Box<dyn Write + Send>,
+}
+
+/// Optional virtual storage media attached to the PC.
+#[derive(Clone, Default)]
+pub struct PcStorage {
+    /// Virtual hard disk attached to the PCIe NVMe controller (`00:03.0`, NSID 1).
+    pub disk: Option<Arc<dyn BlockBackend>>,
+    /// Optical disc / ISO image attached to the ICH9 AHCI ATAPI CD-ROM (`00:1F.2`, Port 0).
+    pub cdrom: Option<Arc<dyn BlockBackend>>,
 }
 
 /// Why a [`PcMachine::run`] ended.
@@ -212,9 +222,14 @@ impl<V: Vm + 'static> GuestMemoryMapper for VmMapper<V> {
 
 /// The PC: VM, guest RAM, device bus, interrupt controllers and timers.
 ///
-/// Field order matters: `vm` is dropped first, so the hypervisor's mappings of
-/// guest RAM and device VRAM are gone before either host buffer is released.
+/// Field order matters:
+/// 1. Storage controllers (`_nvme`, `_ahci`) drop first so their async I/O
+///    workers drain and join cleanly while `vm` and `memory` are still alive.
+/// 2. `vm` drops before `memory` and `display` so all hypervisor GPA mappings
+///    are removed before host RAM or VRAM buffers are released.
 pub struct PcMachine<H: Hypervisor> {
+    _nvme: Option<Arc<Nvme>>,
+    _ahci: Option<Arc<Ahci>>,
     vm: Arc<H::Vm>,
     memory: Arc<GuestMemory>,
     bus: Arc<Bus>,
@@ -248,12 +263,26 @@ impl<H: Hypervisor> PcMachine<H>
 where
     H::Vm: 'static,
 {
-    /// Build the platform. Nothing runs until [`PcMachine::run`].
+    /// Build the platform with no storage media attached. Nothing runs until [`PcMachine::run`].
     pub fn new(
         hv: &H,
         cfg: PcConfig,
         firmware: &Firmware,
         io: PcIo,
+        stop: StopHandle,
+        events: StopEvents,
+    ) -> Result<Self> {
+        Self::new_with_storage(hv, cfg, firmware, io, PcStorage::default(), stop, events)
+    }
+
+    /// Build the platform with optional virtual storage media (`disk` on NVMe,
+    /// `cdrom` on ICH9 AHCI ATAPI). Nothing runs until [`PcMachine::run`].
+    pub fn new_with_storage(
+        hv: &H,
+        cfg: PcConfig,
+        firmware: &Firmware,
+        io: PcIo,
+        storage: PcStorage,
         stop: StopHandle,
         events: StopEvents,
     ) -> Result<Self> {
@@ -351,7 +380,7 @@ where
         let reset = ResetControl::new(Box::new(move || stop_reset.request(StopReason::Reset)));
         bus.add_pio(SYSTEM_CONTROL_A_PORT, 1, Arc::new(reset.system_control_a_port()))?;
 
-        let uart = Arc::new(Serial16550::new(io.serial));
+        let uart = Arc::new(Serial16550::new_with_irq(io.serial, isa(4)));
         bus.add_pio(COM1_BASE, COM1_LEN, Arc::clone(&uart) as Arc<dyn PioDevice>)?;
         bus.add_pio(DEBUGCON_PORT, 1, Arc::new(DebugCon::new(io.debugcon)))?;
 
@@ -366,7 +395,8 @@ where
         bus.add_pio(I8042_CMD_PORT, 1, ps2.command_port())?;
 
         // PCI: configuration mechanism #1, the Q35 host bridge, Bochs display,
-        // xHCI controller (with USB HID tablet), and the ICH9 LPC bridge.
+        // xHCI controller (with USB HID tablet), optional NVMe + ICH9 AHCI, and
+        // the ICH9 LPC bridge.
         let root = PciRoot::new();
         root.map_config_ports_with_reset(&bus, Arc::new(reset.rst_cnt_port()))?;
         let mch = Q35Mch::new(Arc::clone(&bus), &root, layout.low_ram.len)?;
@@ -381,11 +411,50 @@ where
             800,
         )?;
         let ram: Arc<dyn GuestRam> = memory.clone();
+        let msi_sink: MsiSink = Arc::new({
+            let vm_weak = Arc::downgrade(&vm);
+            move |req: &InterruptRequest| deliver(&vm_weak, req)
+        });
         // PCI slot 2 INTA -> GSI 16 + ((2 + 0) % 8) = 18 (matches DSDT _PRT).
         let xhci_irq: Arc<dyn IrqLine> = Arc::new(ChipLine::new(Arc::clone(&ioapic_chip), 18));
         let xhci = Xhci::new(Arc::clone(&bus), &root, XHCI_PCI_ADDRESS, Arc::clone(&ram), xhci_irq)?;
         let tablet = UsbTablet::new();
         xhci.attach_device(1, Arc::clone(&tablet) as Arc<dyn usb::UsbDevice>);
+
+        // Optional NVMe controller at 00:03.0 (INTA -> GSI 16 + ((3 + 0) % 8) = 19, plus 64-bit MSI).
+        let nvme = match storage.disk {
+            Some(disk) => {
+                let nvme_irq: Arc<dyn IrqLine> = Arc::new(ChipLine::new(Arc::clone(&ioapic_chip), 19));
+                Some(Nvme::new(
+                    Arc::clone(&bus),
+                    &root,
+                    NVME_PCI_ADDRESS,
+                    Arc::clone(&ram),
+                    nvme_irq,
+                    Some(Arc::clone(&msi_sink)),
+                    disk,
+                )?)
+            }
+            None => None,
+        };
+
+        // Optional ICH9 AHCI SATA controller at 00:1F.2 (INTA -> GSI 16 + ((31 + 0) % 8) = 23, plus 64-bit MSI).
+        let ahci = match storage.cdrom {
+            Some(cdrom) => {
+                let ahci_irq: Arc<dyn IrqLine> = Arc::new(ChipLine::new(Arc::clone(&ioapic_chip), 23));
+                Some(Ahci::new(
+                    Arc::clone(&bus),
+                    &root,
+                    AHCI_PCI_ADDRESS,
+                    Arc::clone(&ram),
+                    ahci_irq,
+                    Some(Arc::clone(&msi_sink)),
+                    Some(cdrom),
+                )?)
+            }
+            None => None,
+        };
+
         Ich9Lpc::new(Arc::clone(&bus), &root, pm)?;
 
         // fw_cfg: memory map, ACPI tables and CPU counts.
@@ -399,6 +468,8 @@ where
         bus.add_pio(FW_CFG_BASE, FW_CFG_LEN, Arc::new(fw.build(ram)))?;
 
         Ok(Self {
+            _nvme: nvme,
+            _ahci: ahci,
             vm,
             memory,
             bus,
@@ -464,6 +535,15 @@ where
     /// is enabled.
     pub fn ecam_span(&self) -> Option<devices::pci::Span> {
         self.mch.ecam_span()
+    }
+
+    /// Snapshot the current contents of the OVMF variable store (NVRAM) so a
+    /// caller can persist UEFI boot entries across reboots.
+    pub fn firmware_vars(&self) -> Vec<u8> {
+        let len = self.layout.firmware_vars.len as usize;
+        let mut buf = vec![0u8; len];
+        let _ = GuestMemory::read(&self.memory, self.layout.firmware_vars.base, &mut buf);
+        buf
     }
 
     /// Run until a stop is requested or `timeout` elapses (`None` waits

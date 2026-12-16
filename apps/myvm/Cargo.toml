@@ -9,6 +9,7 @@ devices.workspace = true
 frontend.workspace = true
 hv.workspace = true
 machine.workspace = true
+storage.workspace = true
 usb.workspace = true
 env_logger.workspace = true
 
