@@ -152,6 +152,10 @@ struct Comparator {
     period: u64,
     /// `TN_VAL_SET` was written; the next comparator write sets only `value`.
     val_set: bool,
+    /// A `TN_VAL_SET` write just programmed `value`; the immediately following
+    /// comparator write in periodic mode updates only `period` without clobbering
+    /// `value` (Intel HPET spec §2.3.9.2.2; used by Linux `hpet_set_periodic`).
+    period_follows: bool,
     /// Bumped on every (re)arm or cancel, so stale callbacks do nothing.
     generation: u64,
     timer: Option<TimerId>,
@@ -483,8 +487,12 @@ impl Shared {
         }
         if mask & TN_VAL_SET != 0 && value & TN_VAL_SET != 0 {
             st.comparators[n].val_set = true;
+            st.comparators[n].period_follows = false;
         }
         st.comparators[n].config = config;
+        if config & TN_TYPE_PERIODIC == 0 {
+            st.comparators[n].period_follows = false;
+        }
         if config & TN_INT_TYPE_LEVEL == 0 {
             // Edge mode has no status bit.
             st.isr &= !(1u64 << n);
@@ -502,11 +510,32 @@ impl Shared {
         mask: u64,
     ) {
         let c = &mut st.comparators[n];
+        let periodic = c.config & TN_TYPE_PERIODIC != 0;
+        let mode32 = c.config & TN_32MODE != 0;
+
+        if periodic && c.val_set {
+            // First write after TN_VAL_SET: set comparator value directly; next write sets period.
+            c.value = (c.value & !mask) | (value & mask);
+            c.val_set = false;
+            c.period_follows = true;
+            self.arm_from_counter(st, n, now);
+            return;
+        }
+
+        if periodic && c.period_follows {
+            // Second write in Linux's periodic sequence: update period only without clobbering `value`.
+            let mut period = (c.period & !mask) | (value & mask);
+            if mode32 {
+                period &= u64::from(u32::MAX);
+            }
+            c.period = period;
+            c.period_follows = false;
+            return;
+        }
+
         let new = (c.value & !mask) | (value & mask);
-        // In periodic mode the first write (and every write without VAL_SET)
-        // also sets the increment.
-        if c.config & TN_TYPE_PERIODIC != 0 && !c.val_set {
-            c.period = new;
+        if periodic {
+            c.period = if mode32 { new & u64::from(u32::MAX) } else { new };
         }
         c.value = new;
         c.val_set = false;
@@ -740,12 +769,31 @@ mod tests {
         // Edge, periodic, enabled, pin 20.
         wr64(&w.hpet, tcfg(0), TN_INT_ENB | TN_TYPE_PERIODIC | route(20));
         wr64(&w.hpet, REG_CONFIG, CFG_ENABLE);
-        wr64(&w.hpet, tcmp(0), 100); // period 1 繕s; first match at 1 繕s
+        wr64(&w.hpet, tcmp(0), 100); // period 1 µs; first match at 1 µs
 
         w.timers.advance_to(Duration::from_nanos(5_500));
         assert_eq!(w.pin20.rising(), 5);
         assert_eq!(rd64(&w.hpet, tcmp(0)), 600, "accumulator advanced 5 periods");
         assert_eq!(rd64(&w.hpet, REG_ISR), 0, "edge mode has no status bit");
+    }
+
+    #[test]
+    fn linux_val_set_periodic_sequence_preserves_initial_comparator() {
+        let w = world();
+        wr64(&w.hpet, REG_CONFIG, CFG_ENABLE | CFG_LEG_RT);
+        // Advance main counter past the period value (e.g. counter = 500_000, period = 100_000).
+        w.timers.advance_to(Duration::from_millis(5));
+        assert_eq!(rd64(&w.hpet, REG_COUNTER), 500_000);
+
+        // Linux hpet_set_periodic: write TN_VAL_SET | PERIODIC | 32MODE | INT_ENB,
+        // then write (cnt + period) to comparator, then write (period) to comparator.
+        wr64(&w.hpet, tcfg(0), TN_VAL_SET | TN_TYPE_PERIODIC | TN_32MODE | TN_INT_ENB);
+        w.hpet.write(tcmp(0), &600_000u32.to_le_bytes()); // initial match at 6 ms
+        w.hpet.write(tcmp(0), &100_000u32.to_le_bytes()); // period = 1 ms (must NOT clobber 600_000!)
+
+        assert_eq!(rd64(&w.hpet, tcmp(0)), 600_000);
+        w.timers.advance_to(Duration::from_millis(10) + Duration::from_micros(500));
+        assert_eq!(w.legacy0.rising(), 5, "should fire at 6, 7, 8, 9, 10 ms");
     }
 
     #[test]
