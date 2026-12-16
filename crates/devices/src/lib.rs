@@ -19,6 +19,7 @@ mod i8042;
 pub mod input;
 pub mod irq;
 mod manual_time;
+mod nvme;
 mod pic;
 pub mod pci;
 pub mod pit;
@@ -51,6 +52,7 @@ pub use reset::{
     SYSTEM_CONTROL_A_PORT, SystemControlAPort,
 };
 pub use manual_time::{ManualClock, ManualTimers};
+pub use nvme::{BAR0_SIZE as NVME_BAR0_SIZE, DEFAULT_ADDRESS as NVME_PCI_ADDRESS, Nvme};
 pub use fw_cfg::{FILE_FIRST_KEY, FW_CFG_BASE, FW_CFG_LEN, FwCfg, FwCfgBuilder, FwCfgError, KEY_FILE_DIR};
 pub use guest_ram::{GuestMemoryMapper, GuestRam};
 pub use i8042::{I8042, I8042_CMD_PORT, I8042_DATA_PORT, I8042_KBD_IRQ, I8042_MOUSE_IRQ};
