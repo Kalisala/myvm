@@ -136,8 +136,9 @@ impl VramBuffer {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len()) }
     }
 
-    fn zero(&mut self) {
-        // SAFETY: `self.ptr` is valid for `self.len()` bytes and uniquely owned here.
+    fn zero(&self) {
+        // SAFETY: `self.ptr` is valid for `self.len()` bytes; concurrent guest
+        // writes to VRAM are benign data races just like hardware VRAM clears.
         unsafe { std::ptr::write_bytes(self.ptr, 0, self.len()) };
     }
 }
@@ -150,7 +151,7 @@ impl Drop for VramBuffer {
 }
 
 struct Core {
-    vram: VramBuffer,
+    vram: Arc<VramBuffer>,
     mapper: Arc<dyn GuestMemoryMapper>,
     bar0_gpa: Option<u64>,
     edid: [u8; EDID_LEN],
@@ -170,7 +171,7 @@ impl Core {
         dispi[VBE_DISPI_INDEX_VIDEO_MEMORY_64K] = (vram_size >> 16) as u16;
         let pages = vram_size / PAGE_SIZE;
         Self {
-            vram: VramBuffer::new(vram_size),
+            vram: Arc::new(VramBuffer::new(vram_size)),
             mapper,
             bar0_gpa: None,
             edid: generate_edid(pref_w, pref_h),
@@ -264,16 +265,24 @@ impl Core {
                 let _ = value;
             }
             VBE_DISPI_INDEX_XRES => {
-                self.dispi[index] = value.min(MAX_XRES);
-                self.full_refresh = true;
+                let clamped = value.min(MAX_XRES);
+                if self.dispi[index] != clamped {
+                    self.dispi[index] = clamped;
+                    self.full_refresh = true;
+                }
             }
             VBE_DISPI_INDEX_YRES => {
-                self.dispi[index] = value.min(MAX_YRES);
-                self.full_refresh = true;
+                let clamped = value.min(MAX_YRES);
+                if self.dispi[index] != clamped {
+                    self.dispi[index] = clamped;
+                    self.full_refresh = true;
+                }
             }
             VBE_DISPI_INDEX_BPP => {
-                self.dispi[index] = value;
-                self.full_refresh = true;
+                if self.dispi[index] != value {
+                    self.dispi[index] = value;
+                    self.full_refresh = true;
+                }
             }
             VBE_DISPI_INDEX_ENABLE => {
                 let was_enabled = self.dispi[index] & VBE_DISPI_ENABLED != 0;
@@ -303,8 +312,13 @@ impl Core {
             | VBE_DISPI_INDEX_VIRT_HEIGHT
             | VBE_DISPI_INDEX_X_OFFSET
             | VBE_DISPI_INDEX_Y_OFFSET => {
-                self.dispi[index] = value;
-                self.full_refresh = true;
+                // Linux `bochs-drm` rewrites X_OFFSET=0 / Y_OFFSET=0 on every
+                // atomic plane update; only trigger a full-frame upload when
+                // the geometry or scanout offset actually changes.
+                if self.dispi[index] != value {
+                    self.dispi[index] = value;
+                    self.full_refresh = true;
+                }
             }
             VBE_DISPI_INDEX_VIDEO_MEMORY_64K => {}
             _ => {}
@@ -328,11 +342,11 @@ impl Core {
     fn write_qext_u32(&mut self, word_offset: u64, value: u32) {
         if word_offset == 4 {
             match value {
-                QEXT_ENDIAN_LE => {
+                QEXT_ENDIAN_LE if self.big_endian => {
                     self.big_endian = false;
                     self.full_refresh = true;
                 }
-                QEXT_ENDIAN_BE => {
+                QEXT_ENDIAN_BE if !self.big_endian => {
                     self.big_endian = true;
                     self.full_refresh = true;
                 }
@@ -511,65 +525,95 @@ impl BochsDisplay {
 
     /// Poll for framebuffer changes and invoke `f` with a zero-copy slice of
     /// the guest's active VRAM region.
+    ///
+    /// Releases the internal device mutex before invoking `f` so GPU texture
+    /// uploads never stall guest BAR2 MMIO accesses on vCPU threads.
     pub fn poll_frame(&self, f: impl FnOnce(DirtyUpdate<'_>)) {
-        let mut core = self.lock_core();
-        let Some(mode) = core.active_mode() else {
-            f(DirtyUpdate::Disabled);
-            return;
-        };
-        let active_len = mode.height as usize * mode.stride_bytes as usize;
-        let pixel_end = mode.byte_offset + active_len;
+        enum Pending {
+            Unchanged,
+            Full {
+                mode: DisplayMode,
+                vram: Arc<VramBuffer>,
+                pixel_end: usize,
+            },
+            DirtyRows {
+                mode: DisplayMode,
+                vram: Arc<VramBuffer>,
+                pixel_end: usize,
+                rows: Vec<Range<u32>>,
+            },
+        }
 
-        if core.full_refresh {
-            core.full_refresh = false;
-            // Drain any stale dirty bits so the next poll only reports new writes.
-            if let Some(bar0_gpa) = core.bar0_gpa {
-                let (query_gpa, query_len, _) = page_aligned_span(bar0_gpa, mode.byte_offset, active_len);
-                let words = (query_len as usize / PAGE_SIZE).div_ceil(64);
-                let Core { mapper, dirty_bitmap, .. } = &mut *core;
-                let _ = mapper.query_dirty(query_gpa, query_len, &mut dirty_bitmap[..words]);
+        let pending = {
+            let mut core = self.lock_core();
+            let Some(mode) = core.active_mode() else {
+                drop(core);
+                f(DirtyUpdate::Disabled);
+                return;
+            };
+            let active_len = mode.height as usize * mode.stride_bytes as usize;
+            let pixel_end = mode.byte_offset + active_len;
+
+            if core.full_refresh {
+                core.full_refresh = false;
+                // Drain any stale dirty bits so the next poll only reports new writes.
+                if let Some(bar0_gpa) = core.bar0_gpa {
+                    let (query_gpa, query_len, _) = page_aligned_span(bar0_gpa, mode.byte_offset, active_len);
+                    let words = (query_len as usize / PAGE_SIZE).div_ceil(64);
+                    let Core { mapper, dirty_bitmap, .. } = &mut *core;
+                    let _ = mapper.query_dirty(query_gpa, query_len, &mut dirty_bitmap[..words]);
+                }
+                Pending::Full { mode, vram: Arc::clone(&core.vram), pixel_end }
+            } else if let Some(bar0_gpa) = core.bar0_gpa {
+                let (query_gpa, query_len, page_base_offset) =
+                    page_aligned_span(bar0_gpa, mode.byte_offset, active_len);
+                let page_count = query_len as usize / PAGE_SIZE;
+                let words = page_count.div_ceil(64);
+                let query_ok = {
+                    let Core { mapper, dirty_bitmap, .. } = &mut *core;
+                    mapper.query_dirty(query_gpa, query_len, &mut dirty_bitmap[..words])
+                };
+
+                if let Err(e) = query_ok {
+                    log::warn!("bochs-display: query_dirty failed ({e}); falling back to full upload");
+                    Pending::Full { mode, vram: Arc::clone(&core.vram), pixel_end }
+                } else {
+                    let Core { vram, dirty_bitmap, dirty_rows, .. } = &mut *core;
+                    coalesce_dirty_rows(
+                        &dirty_bitmap[..words],
+                        page_count,
+                        page_base_offset,
+                        mode.byte_offset,
+                        mode.stride_bytes as usize,
+                        mode.height,
+                        dirty_rows,
+                    );
+                    if dirty_rows.is_empty() {
+                        Pending::Unchanged
+                    } else {
+                        Pending::DirtyRows {
+                            mode,
+                            vram: Arc::clone(vram),
+                            pixel_end,
+                            rows: dirty_rows.clone(),
+                        }
+                    }
+                }
+            } else {
+                Pending::Unchanged
             }
-            let pixels = &core.vram.as_slice()[mode.byte_offset..pixel_end];
-            f(DirtyUpdate::Full { mode, pixels });
-            return;
-        }
-
-        let Some(bar0_gpa) = core.bar0_gpa else {
-            f(DirtyUpdate::Unchanged);
-            return;
         };
 
-        let (query_gpa, query_len, page_base_offset) =
-            page_aligned_span(bar0_gpa, mode.byte_offset, active_len);
-        let page_count = query_len as usize / PAGE_SIZE;
-        let words = page_count.div_ceil(64);
-        let query_ok = {
-            let Core { mapper, dirty_bitmap, .. } = &mut *core;
-            mapper.query_dirty(query_gpa, query_len, &mut dirty_bitmap[..words])
-        };
-
-        if let Err(e) = query_ok {
-            log::warn!("bochs-display: query_dirty failed ({e}); falling back to full upload");
-            let pixels = &core.vram.as_slice()[mode.byte_offset..pixel_end];
-            f(DirtyUpdate::Full { mode, pixels });
-            return;
-        }
-
-        let Core { vram, dirty_bitmap, dirty_rows, .. } = &mut *core;
-        coalesce_dirty_rows(
-            &dirty_bitmap[..words],
-            page_count,
-            page_base_offset,
-            mode.byte_offset,
-            mode.stride_bytes as usize,
-            mode.height,
-            dirty_rows,
-        );
-        if dirty_rows.is_empty() {
-            f(DirtyUpdate::Unchanged);
-        } else {
-            let pixels = &vram.as_slice()[mode.byte_offset..pixel_end];
-            f(DirtyUpdate::DirtyRows { mode, rows: dirty_rows.as_slice(), pixels });
+        match pending {
+            Pending::Unchanged => f(DirtyUpdate::Unchanged),
+            Pending::Full { mode, vram, pixel_end } => {
+                let pixels = &vram.as_slice()[mode.byte_offset..pixel_end];
+                f(DirtyUpdate::Full { mode, pixels });
+            }
+            Pending::DirtyRows { mode, vram, pixel_end, rows } => {
+                let pixels = &vram.as_slice()[mode.byte_offset..pixel_end];
+                f(DirtyUpdate::DirtyRows { mode, rows: &rows, pixels });
+            }
         }
     }
 }
@@ -846,6 +890,16 @@ mod tests {
                 assert_eq!(rows, &[0..4, 160..162]);
             }
             _ => panic!("expected DirtyRows"),
+        });
+
+        // Unchanged X_OFFSET / Y_OFFSET writes (as Linux `bochs-drm` emits on
+        // every atomic plane flush) must not force a full-frame upload.
+        wr16(&bus, bar2 + DISPI_BASE + 2 * VBE_DISPI_INDEX_X_OFFSET as u64, 0);
+        wr16(&bus, bar2 + DISPI_BASE + 2 * VBE_DISPI_INDEX_Y_OFFSET as u64, 0);
+        mapper.set_dirty_pages(&[0]);
+        disp.poll_frame(|u| match u {
+            DirtyUpdate::DirtyRows { rows, .. } => assert_eq!(rows, std::slice::from_ref(&(0..2))),
+            _ => panic!("expected DirtyRows after unchanged offset writes"),
         });
 
         // NOCLEAR preserves VRAM on re-enable, whereas clearing omits NOCLEAR.

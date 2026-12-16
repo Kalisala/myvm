@@ -4,7 +4,10 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg(not(windows))]
 use std::sync::{Arc, Condvar, Mutex};
+#[cfg(windows)]
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -113,8 +116,12 @@ pub struct RenderShared {
     guest_h: AtomicU32,
     show_hud: AtomicBool,
     grabbed: AtomicBool,
+    #[cfg(not(windows))]
     wake_mu: Mutex<u64>,
+    #[cfg(not(windows))]
     wake_cv: Condvar,
+    #[cfg(windows)]
+    wake_event: os_wait::WakeEvent,
 }
 
 impl RenderShared {
@@ -128,15 +135,24 @@ impl RenderShared {
             guest_h: AtomicU32::new(0),
             show_hud: AtomicBool::new(show_hud),
             grabbed: AtomicBool::new(grabbed),
+            #[cfg(not(windows))]
             wake_mu: Mutex::new(0),
+            #[cfg(not(windows))]
             wake_cv: Condvar::new(),
+            #[cfg(windows)]
+            wake_event: os_wait::WakeEvent::new().expect("create render wake event"),
         })
     }
 
     pub fn notify(&self) {
-        let mut seq = self.wake_mu.lock().unwrap();
-        *seq = seq.wrapping_add(1);
-        self.wake_cv.notify_one();
+        #[cfg(windows)]
+        self.wake_event.set();
+        #[cfg(not(windows))]
+        {
+            let mut seq = self.wake_mu.lock().unwrap();
+            *seq = seq.wrapping_add(1);
+            self.wake_cv.notify_one();
+        }
     }
 
     pub fn resize(&self, width: u32, height: u32) {
@@ -707,6 +723,8 @@ fn render_loop(
     let mut fps_ema = 0.0f64;
     let mut last_frame_ms = 0.0f64;
     let mut need_present = true;
+    #[cfg(windows)]
+    let hires_timer = os_wait::HiResTimer::new().ok();
 
     while !shared.stop.load(Ordering::Acquire) {
         if shared.surface_dirty.swap(false, Ordering::AcqRel) {
@@ -793,17 +811,114 @@ fn render_loop(
                 Err(wgpu::SurfaceError::Timeout | wgpu::SurfaceError::Other) => {}
             }
         } else {
-            // Pace idle polling at ~2-4 ms while allowing instant wakeup on
-            // host input or resize so input->photon latency stays well under
-            // the 25 ms target.
+            // Pace polling at ~2 ms while input or frames are active (and ~8 ms
+            // when completely idle) using a high-resolution waitable timer on
+            // Windows so sleeps do not quantize to the 15.6 ms OS system tick.
             let since_present = now.duration_since(last_present);
-            let wait = if since_present < Duration::from_millis(200) {
+            let recent_input = input
+                .last_input_at()
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(250));
+            let wait = if recent_input || since_present < Duration::from_millis(200) {
                 Duration::from_millis(2)
             } else {
-                Duration::from_millis(4)
+                Duration::from_millis(8)
             };
-            let guard = shared.wake_mu.lock().unwrap();
-            let _ = shared.wake_cv.wait_timeout(guard, wait).unwrap();
+            #[cfg(windows)]
+            {
+                if let Some(timer) = &hires_timer {
+                    timer.wait_or_event(&shared.wake_event, wait);
+                } else {
+                    shared.wake_event.wait_timeout(wait);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let guard = shared.wake_mu.lock().unwrap();
+                let _ = shared.wake_cv.wait_timeout(guard, wait).unwrap();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod os_wait {
+    use std::io;
+    use std::time::Duration;
+
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE,
+        SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects, WaitForSingleObject,
+    };
+    use windows::core::PCWSTR;
+
+    struct Handle(HANDLE);
+
+    // SAFETY: Win32 event and waitable timer handles are thread-safe kernel objects
+    // closed exactly once on drop.
+    unsafe impl Send for Handle {}
+    unsafe impl Sync for Handle {}
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: We uniquely own this handle.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Auto-reset wakeup event for lock-free renderer notifications.
+    pub(super) struct WakeEvent(Handle);
+
+    impl WakeEvent {
+        pub(super) fn new() -> io::Result<Self> {
+            // SAFETY: Unnamed auto-reset event, initially unsignaled.
+            let h = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
+                .map_err(io::Error::other)?;
+            Ok(Self(Handle(h)))
+        }
+
+        pub(super) fn set(&self) {
+            // SAFETY: Handle stays valid for `&self`'s lifetime.
+            let _ = unsafe { SetEvent(self.0.0) };
+        }
+
+        pub(super) fn wait_timeout(&self, dur: Duration) {
+            let ms = dur.as_millis().min(u32::MAX as u128) as u32;
+            // SAFETY: Handle stays valid for `&self`'s lifetime.
+            let _ = unsafe { WaitForSingleObject(self.0.0, ms) };
+        }
+    }
+
+    /// High-resolution waitable timer (~0.5 ms granularity on Windows 10/11).
+    pub(super) struct HiResTimer(Handle);
+
+    impl HiResTimer {
+        pub(super) fn new() -> io::Result<Self> {
+            // SAFETY: Request high-resolution timer; fall back to standard timer if unsupported.
+            let h = unsafe {
+                CreateWaitableTimerExW(
+                    None,
+                    PCWSTR::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS.0,
+                )
+            }
+            .or_else(|_| unsafe {
+                CreateWaitableTimerExW(None, PCWSTR::null(), 0, TIMER_ALL_ACCESS.0)
+            })
+            .map_err(io::Error::other)?;
+            Ok(Self(Handle(h)))
+        }
+
+        pub(super) fn wait_or_event(&self, wake: &WakeEvent, dur: Duration) {
+            let units = dur.as_nanos().div_ceil(100).clamp(1, i64::MAX as u128) as i64;
+            let due = -units; // negative = relative to now
+            let handles = [self.0.0, wake.0.0];
+            // SAFETY: Both handles and `due` live for the duration of the calls.
+            unsafe {
+                let _ = SetWaitableTimer(self.0.0, &due, 0, None, None, false);
+                let _ = WaitForMultipleObjects(&handles, false, INFINITE);
+            }
         }
     }
 }
@@ -841,5 +956,23 @@ mod tests {
         }
         assert_eq!(tracker.last_ms(), Some(20.0));
         assert_eq!(tracker.p95_ms(), Some(19.0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hires_timer_wakes_promptly_on_timeout_and_event() {
+        let timer = os_wait::HiResTimer::new().expect("hires timer");
+        let wake = os_wait::WakeEvent::new().expect("wake event");
+
+        // Pre-signaled event wakes immediately instead of waiting 500 ms.
+        wake.set();
+        let t0 = Instant::now();
+        timer.wait_or_event(&wake, Duration::from_millis(500));
+        assert!(t0.elapsed() < Duration::from_millis(50));
+
+        // 2 ms timeout should not quantize to the 15.6 ms OS system tick.
+        let t1 = Instant::now();
+        timer.wait_or_event(&wake, Duration::from_millis(2));
+        assert!(t1.elapsed() < Duration::from_millis(12));
     }
 }

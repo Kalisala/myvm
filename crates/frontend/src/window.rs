@@ -9,7 +9,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{
     DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
 };
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode as WinitKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
@@ -41,6 +41,11 @@ impl Default for WindowConfig {
     }
 }
 
+#[derive(Debug)]
+enum UserEvent {
+    GrabReleased,
+}
+
 /// Open the host VM window and run the `winit` event loop on the calling thread
 /// until the user closes the window.
 ///
@@ -53,13 +58,16 @@ pub fn run_window(
     stats: Arc<dyn StatsProvider>,
     on_close: Box<dyn FnOnce() + Send>,
 ) -> Result<(), FrontendError> {
-    let event_loop =
-        EventLoop::new().map_err(|e| FrontendError::EventLoop(format!("EventLoop::new: {e}")))?;
+    let event_loop = EventLoop::<UserEvent>::with_user_event()
+        .build()
+        .map_err(|e| FrontendError::EventLoop(format!("EventLoop::build: {e}")))?;
+    let proxy = event_loop.create_proxy();
     let mut app = VmApp {
         config,
         display,
         input,
         stats,
+        proxy,
         on_close: Some(on_close),
         window: None,
         render: None,
@@ -84,6 +92,7 @@ struct VmApp {
     display: Arc<dyn DisplaySource>,
     input: Arc<dyn InputSink>,
     stats: Arc<dyn StatsProvider>,
+    proxy: EventLoopProxy<UserEvent>,
     on_close: Option<Box<dyn FnOnce() + Send>>,
     window: Option<Arc<Window>>,
     render: Option<RenderThread>,
@@ -124,7 +133,7 @@ impl VmApp {
     }
 }
 
-impl ApplicationHandler for VmApp {
+impl ApplicationHandler<UserEvent> for VmApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -170,8 +179,7 @@ impl ApplicationHandler for VmApp {
             }
         };
 
-        let title_base = self.config.title.clone();
-        let win_for_hook = Arc::clone(&window);
+        let proxy_for_hook = self.proxy.clone();
         let shared_for_release = Arc::clone(&shared);
         let shared_for_input = Arc::clone(&shared);
         let grab = KeyboardGrab::new(
@@ -179,9 +187,9 @@ impl ApplicationHandler for VmApp {
             Arc::clone(&self.input),
             move || {
                 shared_for_release.set_grabbed(false);
-                win_for_hook.set_title(&format!(
-                    "{title_base} [Click to grab keyboard | F12: HUD]"
-                ));
+                // Post asynchronously so the WH_KEYBOARD_LL hook never blocks
+                // on a synchronous cross-thread SetWindowTextW call.
+                let _ = proxy_for_hook.send_event(UserEvent::GrabReleased);
             },
             move || {
                 shared_for_input.notify();
@@ -193,6 +201,12 @@ impl ApplicationHandler for VmApp {
         self.render = Some(render);
         self.grab = Some(grab);
         self.update_title();
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::GrabReleased => self.update_title(),
+        }
     }
 
     fn window_event(

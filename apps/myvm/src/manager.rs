@@ -59,7 +59,7 @@ impl WizardState {
             net: true,
             audio: true,
             hyperv: true,
-            tpm: true,
+            tpm: false,
             error: None,
         }
     }
@@ -72,6 +72,7 @@ impl WizardState {
                 self.ram_mib = 2048;
                 self.disk_gib = 16;
                 self.disk_format = DiskFormat::Qcow2;
+                self.tpm = false;
             }
             GuestPreset::Windows11 => {
                 self.vcpus = 4;

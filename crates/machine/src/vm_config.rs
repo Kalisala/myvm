@@ -94,9 +94,9 @@ impl VmDefinition {
     /// Build a sensible default VM definition for `preset`.
     pub fn for_preset(name: impl Into<String>, preset: GuestPreset, firmware: PathBuf) -> Self {
         let (vcpus, ram_mib, tpm, hyperv) = match preset {
-            GuestPreset::Linux => (2, 2048, true, true),
+            GuestPreset::Linux => (2, 2048, false, true),
             GuestPreset::Windows11 => (4, 4096, true, true),
-            GuestPreset::Custom => (2, 2048, true, true),
+            GuestPreset::Custom => (2, 2048, false, true),
         };
         Self {
             name: name.into(),

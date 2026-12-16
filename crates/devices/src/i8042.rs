@@ -501,6 +501,11 @@ impl I8042 {
         }
     }
 
+    /// Number of unread bytes currently queued in the 8042 output buffer.
+    pub fn pending_count(&self) -> usize {
+        self.lock().out_buf.len()
+    }
+
     /// Inject a host key press or release immediately (raises IRQ1 when enabled).
     pub fn inject_key(&self, key: KeyCode, pressed: bool) {
         let mut act = Actions::default();

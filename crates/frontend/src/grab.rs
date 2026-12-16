@@ -243,12 +243,12 @@ unsafe extern "system" fn ll_keyboard_proc(
         }
     }
 
-    let ctrl_down = unsafe { (GetAsyncKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 };
-
     let intercept = vk == u32::from(VK_LWIN.0)
         || vk == u32::from(VK_RWIN.0)
         || (vk == u32::from(VK_TAB.0) && alt_down)
-        || (vk == u32::from(VK_ESCAPE.0) && (alt_down || ctrl_down));
+        || (vk == u32::from(VK_ESCAPE.0)
+            && (alt_down
+                || unsafe { (GetAsyncKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 }));
 
     if intercept {
         let shared = HOOK_STATE.lock().ok().and_then(|g| g.clone());
