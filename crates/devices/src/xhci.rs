@@ -446,11 +446,21 @@ impl State {
             }
             TRB_CMD_SET_TR_DEQUEUE => {
                 let dci = ((trb.control >> 16) & 0x1F) as usize;
-                if (1..=MAX_SLOTS).contains(&slot_id) && self.slots[slot_id].enabled && dci >= 1 {
+                if (1..=MAX_SLOTS).contains(&slot_id) && self.slots[slot_id].enabled && (1..32).contains(&dci) {
                     self.slots[slot_id].endpoints[dci].ring = RingCursor {
                         dequeue: trb.param & !0xF,
                         cycle: trb.param & 1 != 0,
                     };
+                    let output_ctx = self.slots[slot_id].output_ctx;
+                    if output_ctx != 0 {
+                        let ep_ctx_addr = output_ctx + (dci as u64) * 32;
+                        let mut ep_ctx = [0u32; 8];
+                        if read_ctx(ram, ep_ctx_addr, &mut ep_ctx) {
+                            ep_ctx[2] = trb.param as u32;
+                            ep_ctx[3] = (trb.param >> 32) as u32;
+                            let _ = write_ctx(ram, ep_ctx_addr, &ep_ctx);
+                        }
+                    }
                     self.push_cmd_completion(ram, trb_gpa, CC_SUCCESS, slot_id as u8);
                 } else {
                     self.push_cmd_completion(ram, trb_gpa, CC_SLOT_NOT_ENABLED, slot_id as u8);
