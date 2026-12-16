@@ -20,7 +20,7 @@ use machine::vm_config::{
 use storage::{DiskFormat, SnapshotEntry, create_snapshot, delete_snapshot, list_snapshots, restore_snapshot};
 
 use crate::icons::{self, Icon, palette};
-use crate::ipc::{IpcRequest, IpcResponse, VmLiveStatus, query_status, send_request, spawn_vm_process};
+use crate::ipc::{IpcRequest, IpcResponse, VmLiveStatus, query_status, send_request, spawn_vm_process, vm_log_path};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DetailTab {
@@ -125,7 +125,7 @@ impl WizardState {
             name: String::new(),
             preset: GuestPreset::Linux,
             vcpus: 2,
-            ram_mib: 2048,
+            ram_mib: 4096,
             disk_gib: 16,
             disk_format: DiskFormat::Qcow2,
             iso: String::new(),
@@ -144,7 +144,7 @@ impl WizardState {
         match preset {
             GuestPreset::Linux => {
                 self.vcpus = 2;
-                self.ram_mib = 2048;
+                self.ram_mib = 4096;
                 self.disk_gib = 16;
                 self.disk_format = DiskFormat::Qcow2;
                 self.tpm = false;
@@ -361,6 +361,16 @@ impl Drop for ManagerApp {
 }
 
 /// A grid label with a small muted icon in front of it.
+/// Open `path` with Windows Explorer, which launches the file's associated program. Errors are ignored.
+fn open_in_explorer(path: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
 fn icon_label(ui: &mut egui::Ui, icon: Icon, text: &str) {
     ui.horizontal(|ui| {
         icons::inline(ui, icon, 14.0, palette::MUTED);
@@ -588,6 +598,18 @@ impl ManagerApp {
             egui::Grid::new("vm_summary_grid").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
                 icon_label(ui, Icon::File, "Config file:");
                 ui.label(entry.config_path.display().to_string());
+                ui.end_row();
+                icon_label(ui, Icon::File, "Log file:");
+                ui.horizontal(|ui| {
+                    let log = vm_log_path(entry);
+                    ui.label(log.display().to_string());
+                    let exists = log.exists();
+                    ui.add_enabled_ui(exists, |ui| {
+                        if icons::small_icon_button(ui, Icon::FolderOpen, "Open", text_color).clicked() {
+                            open_in_explorer(&log);
+                        }
+                    });
+                });
                 ui.end_row();
                 icon_label(ui, Icon::Cpu, "CPU / RAM:");
                 ui.label(format!("{} vCPU(s), {} MiB", entry.def.vcpus, entry.def.ram_mib));

@@ -6,6 +6,7 @@
 //! [`usb::UsbDevice`] implementations such as [`usb::UsbTablet`].
 
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Instant;
 
 use usb::{ControlResult, EndpointType, SetupPacket, TransferInResult, TransferOutResult, UsbDevice, UsbSpeed};
 
@@ -223,6 +224,40 @@ impl Default for Interrupter {
     }
 }
 
+/// Diagnostic counters kept by the controller, shown by [`Xhci::diag_dump`]. Plain integers so
+/// `State` stays small. They survive HCRST, so the history of a guest's stop/reset cycles is kept.
+#[derive(Clone, Copy, Default)]
+struct XhciDiag {
+    events_written: u64,
+    transfer_events: u64,
+    cmd_stop_ep: u64,
+    cmd_reset_ep: u64,
+    cmd_set_tr_dequeue: u64,
+    cmd_reset_device: u64,
+    cmd_configure_ep: u64,
+    cmd_disable_slot: u64,
+    /// Last Set TR Dequeue Pointer command, as `(slot, dci, raw parameter)`.
+    last_set_tr_dequeue: Option<(u8, u8, u64)>,
+    /// Interrupts delivered: the IRQ level was asserted together with a newly pushed event.
+    irq_triggers: u64,
+    /// Dword writes to ERDP (low and high halves are counted separately).
+    erdp_writes: u64,
+    last_erdp_write: Option<Instant>,
+    /// Events written since the guest last wrote ERDP. Reset by every ERDP write.
+    events_since_erdp: u64,
+    /// Endpoint doorbell rings (doorbell index other than 0).
+    doorbells_ep: u64,
+    /// `process_endpoint_ring` stopped because `UsbDevice::transfer_in` returned `Pending`.
+    pending_breaks: u64,
+    /// `process_endpoint_ring` stopped at a TRB whose cycle bit differs from the ring's. Normal
+    /// whenever the guest has queued nothing new, so a rising count alone is not a fault.
+    cycle_mismatch_breaks: u64,
+    /// Heuristic overrun: an event is about to be written at the address ERDP points to, and events
+    /// were written since the guest last moved ERDP. The ring is then full and an event the guest
+    /// has not consumed gets overwritten.
+    event_ring_overruns: u64,
+}
+
 struct State {
     usbcmd: u32,
     usbsts: u32,
@@ -236,6 +271,7 @@ struct State {
     events_pushed: bool,
     ports: [PortState; MAX_PORTS],
     slots: Vec<SlotState>, // 1-based slot IDs (`0..=MAX_SLOTS`), heap-backed to keep stack small
+    diag: XhciDiag,
 }
 
 impl State {
@@ -253,6 +289,7 @@ impl State {
             events_pushed: false,
             ports: std::array::from_fn(|_| PortState::default()),
             slots: (0..=MAX_SLOTS).map(|_| SlotState::default()).collect(),
+            diag: XhciDiag::default(),
         }
     }
 
@@ -278,6 +315,13 @@ impl State {
                 port.portsc = PORTSC_PP | (5 << PORTSC_PLS_SHIFT);
             }
         }
+    }
+
+    /// Bookkeeping for a guest write to ERDP: clears the overrun heuristic's "events since ERDP".
+    fn note_erdp_write(&mut self) {
+        self.diag.erdp_writes += 1;
+        self.diag.last_erdp_write = Some(Instant::now());
+        self.diag.events_since_erdp = 0;
     }
 
     fn irq_level(&self) -> bool {
@@ -318,7 +362,13 @@ impl State {
             out.control &= !1;
         }
         let addr = seg_base + u64::from(self.ir0.ring_idx) * 16;
+        let erdp_addr = self.ir0.erdp & !0xF;
+        if erdp_addr != 0 && addr == erdp_addr && self.diag.events_since_erdp > 0 {
+            self.diag.event_ring_overruns += 1;
+        }
         let _ = ram.write(addr, &out.to_bytes());
+        self.diag.events_written += 1;
+        self.diag.events_since_erdp += 1;
         self.ir0.ring_idx += 1;
         if self.ir0.ring_idx >= seg_size {
             self.ir0.ring_idx = 0;
@@ -355,6 +405,7 @@ impl State {
         dci: u8,
         event_data: bool,
     ) {
+        self.diag.transfer_events += 1;
         self.push_event(
             ram,
             Trb {
@@ -434,6 +485,7 @@ impl State {
                 }
             }
             TRB_CMD_DISABLE_SLOT => {
+                self.diag.cmd_disable_slot += 1;
                 if (1..=MAX_SLOTS).contains(&slot_id) && self.slots[slot_id].enabled {
                     self.slots[slot_id] = SlotState::default();
                     self.push_cmd_completion(ram, trb_gpa, CC_SUCCESS, slot_id as u8);
@@ -445,12 +497,18 @@ impl State {
                 self.cmd_address_device(ram, trb_gpa, trb, slot_id);
             }
             TRB_CMD_CONFIGURE_EP => {
+                self.diag.cmd_configure_ep += 1;
                 self.cmd_configure_ep(ram, trb_gpa, trb, slot_id);
             }
             TRB_CMD_EVALUATE_CTX => {
                 self.cmd_evaluate_ctx(ram, trb_gpa, trb, slot_id);
             }
             TRB_CMD_RESET_EP | TRB_CMD_STOP_EP => {
+                if trb.trb_type() == TRB_CMD_STOP_EP {
+                    self.diag.cmd_stop_ep += 1;
+                } else {
+                    self.diag.cmd_reset_ep += 1;
+                }
                 if (1..=MAX_SLOTS).contains(&slot_id) && self.slots[slot_id].enabled {
                     self.push_cmd_completion(ram, trb_gpa, CC_SUCCESS, slot_id as u8);
                 } else {
@@ -459,6 +517,8 @@ impl State {
             }
             TRB_CMD_SET_TR_DEQUEUE => {
                 let dci = ((trb.control >> 16) & 0x1F) as usize;
+                self.diag.cmd_set_tr_dequeue += 1;
+                self.diag.last_set_tr_dequeue = Some((slot_id as u8, dci as u8, trb.param));
                 if (1..=MAX_SLOTS).contains(&slot_id) && self.slots[slot_id].enabled && (1..32).contains(&dci) {
                     self.slots[slot_id].endpoints[dci].ring = RingCursor {
                         dequeue: trb.param & !0xF,
@@ -480,6 +540,7 @@ impl State {
                 }
             }
             TRB_CMD_RESET_DEVICE => {
+                self.diag.cmd_reset_device += 1;
                 if (1..=MAX_SLOTS).contains(&slot_id) && self.slots[slot_id].enabled {
                     if let Some(p) = self.slots[slot_id].port_idx
                         && let Some(dev) = &self.ports[p].device
@@ -669,6 +730,7 @@ impl State {
             }
             let trb = Trb::from_bytes(raw);
             if trb.cycle() != ring.cycle {
+                self.diag.cycle_mismatch_breaks += 1;
                 break;
             }
             match trb.trb_type() {
@@ -797,7 +859,10 @@ impl State {
                     if is_in {
                         let total_len: usize = td.segments.iter().map(|s| s.len).sum();
                         match dev.transfer_in(ep_num, ep_type, total_len) {
-                            TransferInResult::Pending => break,
+                            TransferInResult::Pending => {
+                                self.diag.pending_breaks += 1;
+                                break;
+                            }
                             TransferInResult::Stall => {
                                 self.slots[slot_id].endpoints[dci].ring = td.next_ring;
                                 self.push_transfer_event(
@@ -1044,6 +1109,7 @@ impl State {
                 self.reload_erst(ram);
             }
             0x1038 => {
+                self.note_erdp_write();
                 let ehb_clear = val & (1 << 3) != 0;
                 let prev_ehb = self.ir0.erdp & (1 << 3);
                 self.ir0.erdp = (self.ir0.erdp & 0xFFFF_FFFF_0000_0000)
@@ -1051,6 +1117,7 @@ impl State {
                     | if ehb_clear { 0 } else { prev_ehb };
             }
             0x103C => {
+                self.note_erdp_write();
                 self.ir0.erdp = (self.ir0.erdp & 0x0000_0000_FFFF_FFFF) | (u64::from(val) << 32);
             }
             o if (DB_BASE..DB_BASE + ((MAX_SLOTS + 1) as u64) * 4).contains(&o) => {
@@ -1058,6 +1125,7 @@ impl State {
                 if db == 0 {
                     self.process_command_ring(ram);
                 } else {
+                    self.diag.doorbells_ep += 1;
                     let dci = (val & 0xFF) as usize;
                     self.process_endpoint_ring(ram, db, dci);
                 }
@@ -1110,6 +1178,9 @@ impl XhciMmio {
         // even if the driver does not W1C IMAN.IP between completions.
         if level && self.irq.msi_enabled() {
             st.ir0.iman &= !IMAN_IP;
+        }
+        if level && pushed {
+            st.diag.irq_triggers += 1;
         }
         (level, pushed)
     }
@@ -1296,6 +1367,204 @@ impl Xhci {
             self.mmio.deliver_irq(level, pushed);
         }
         detached
+    }
+
+    /// Multi-line, human-readable snapshot for diagnosing a stalled guest: operational and interrupter
+    /// registers, event-ring position, the diagnostic counters, and for every enabled endpoint with
+    /// DCI >= 2 its device-side ring head (the next four TRBs from the dequeue pointer) plus the
+    /// guest's output endpoint context (EP state and TR dequeue pointer read from guest RAM).
+    ///
+    /// The controller lock is held only while copying registers and ring cursors. Guest RAM is read
+    /// after it is released.
+    pub fn diag_dump(&self) -> String {
+        use std::fmt::Write as _;
+
+        struct Ep {
+            slot: usize,
+            port: Option<usize>,
+            dci: usize,
+            ring: RingCursor,
+            output_ctx: u64,
+        }
+
+        let (regs, diag, msi, eps) = {
+            let st = self.mmio.lock();
+            let mut eps = Vec::new();
+            for (slot_id, slot) in st.slots.iter().enumerate().skip(1) {
+                if !slot.enabled {
+                    continue;
+                }
+                for (dci, ep) in slot.endpoints.iter().enumerate().skip(2) {
+                    if ep.enabled {
+                        eps.push(Ep {
+                            slot: slot_id,
+                            port: slot.port_idx.map(|p| p + 1),
+                            dci,
+                            ring: ep.ring,
+                            output_ctx: slot.output_ctx,
+                        });
+                    }
+                }
+            }
+            let ir0 = &st.ir0;
+            let enqueue = ir0
+                .segments
+                .get(ir0.seg_idx)
+                .map(|&(base, _)| base + u64::from(ir0.ring_idx) * 16);
+            let regs = (
+                st.usbcmd,
+                st.usbsts,
+                ir0.iman,
+                ir0.imod,
+                ir0.erdp,
+                (ir0.seg_idx, ir0.segments.len(), ir0.ring_idx, ir0.ring_cycle, enqueue),
+            );
+            (regs, st.diag, self.mmio.irq.msi_enabled(), eps)
+        };
+        let ram: &dyn GuestRam = &*self.mmio.ram;
+        let (usbcmd, usbsts, iman, imod, erdp, (seg_idx, seg_count, ring_idx, ring_cycle, enqueue)) = regs;
+        let bit = |v: u32, mask: u32| u8::from(v & mask != 0);
+        let since = |t: Option<Instant>| {
+            t.map_or_else(|| "never".to_owned(), |t| format!("{:.1}s ago", t.elapsed().as_secs_f64()))
+        };
+
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "xhci: USBCMD={usbcmd:#010x} RS={} INTE={} HCRST={}",
+            bit(usbcmd, USBCMD_RS),
+            bit(usbcmd, USBCMD_INTE),
+            bit(usbcmd, USBCMD_HCRST),
+        );
+        let _ = writeln!(
+            out,
+            "  USBSTS={usbsts:#010x} HCH={} EINT={} PCD={}",
+            bit(usbsts, USBSTS_HCH),
+            bit(usbsts, USBSTS_EINT),
+            bit(usbsts, USBSTS_PCD),
+        );
+        let _ = writeln!(
+            out,
+            "  IMAN={iman:#010x} IP={} IE={}  IMOD={imod:#010x}",
+            bit(iman, IMAN_IP),
+            bit(iman, IMAN_IE),
+        );
+        let _ = writeln!(out, "  MSI enabled={msi} irq triggers={}", diag.irq_triggers);
+        let _ = writeln!(
+            out,
+            "  ERDP={erdp:#018x} EHB={} erdp writes={} last={}",
+            (erdp >> 3) & 1,
+            diag.erdp_writes,
+            since(diag.last_erdp_write),
+        );
+        let enqueue_txt = enqueue.map_or_else(|| "none".to_owned(), |a| format!("{a:#x}"));
+        let _ = writeln!(
+            out,
+            "  event ring: seg {seg_idx}/{seg_count} ring_idx={ring_idx} cycle={} enqueue={enqueue_txt}",
+            u8::from(ring_cycle),
+        );
+        let _ = writeln!(
+            out,
+            "  events written={} since erdp={} overruns={} transfer events={}",
+            diag.events_written, diag.events_since_erdp, diag.event_ring_overruns, diag.transfer_events,
+        );
+        let _ = writeln!(
+            out,
+            "  commands: stop_ep={} reset_ep={} set_tr_dequeue={} reset_device={} configure_ep={} disable_slot={}",
+            diag.cmd_stop_ep,
+            diag.cmd_reset_ep,
+            diag.cmd_set_tr_dequeue,
+            diag.cmd_reset_device,
+            diag.cmd_configure_ep,
+            diag.cmd_disable_slot,
+        );
+        let last_stde = diag.last_set_tr_dequeue.map_or_else(
+            || "none".to_owned(),
+            |(slot, dci, param)| format!("slot {slot} dci {dci} param={param:#x}"),
+        );
+        let _ = writeln!(out, "  last set TR dequeue: {last_stde}");
+        let _ = writeln!(
+            out,
+            "  endpoint doorbells={} pending breaks={} cycle-mismatch breaks={}",
+            diag.doorbells_ep, diag.pending_breaks, diag.cycle_mismatch_breaks,
+        );
+
+        if eps.is_empty() {
+            let _ = writeln!(out, "  no enabled endpoints with dci >= 2");
+        }
+        for ep in &eps {
+            let port_txt = ep.port.map_or_else(|| "-".to_owned(), |p| p.to_string());
+            let _ = writeln!(
+                out,
+                "  slot {} port {port_txt}: dci {} device ring dequeue={:#x} cycle={}",
+                ep.slot,
+                ep.dci,
+                ep.ring.dequeue,
+                u8::from(ep.ring.cycle),
+            );
+            let mut ctx = [0u32; 8];
+            if ep.output_ctx != 0 && read_ctx(ram, ep.output_ctx + (ep.dci as u64) * 32, &mut ctx) {
+                let tr_deq = u64::from(ctx[2]) | (u64::from(ctx[3]) << 32);
+                let _ = writeln!(
+                    out,
+                    "    output ctx: dword0={:#010x} ep_state={} ({}) tr_dequeue={:#x} dcs={}",
+                    ctx[0],
+                    ctx[0] & 0x7,
+                    ep_state_name(ctx[0] & 0x7),
+                    tr_deq & !0xF,
+                    tr_deq & 1,
+                );
+            } else {
+                let _ = writeln!(out, "    output ctx: unreadable (output_ctx={:#x})", ep.output_ctx);
+            }
+            if ep.ring.dequeue == 0 {
+                let _ = writeln!(out, "    (no ring)");
+                continue;
+            }
+            for i in 0..4u64 {
+                let addr = ep.ring.dequeue.wrapping_add(i * 16);
+                let mut raw = [0u8; 16];
+                if !ram.read(addr, &mut raw) {
+                    let _ = writeln!(out, "    [{i}] {addr:#x} unreadable");
+                    continue;
+                }
+                let trb = Trb::from_bytes(raw);
+                let _ = writeln!(
+                    out,
+                    "    [{i}] {addr:#x} type={}({}) cycle={} ioc={} param={:#x}",
+                    trb.trb_type(),
+                    trb_type_name(trb.trb_type()),
+                    u8::from(trb.cycle()),
+                    u8::from(trb.control & TRB_IOC != 0),
+                    trb.param,
+                );
+            }
+        }
+        out
+    }
+}
+
+fn trb_type_name(trb_type: u32) -> &'static str {
+    match trb_type {
+        TRB_NORMAL => "Normal",
+        TRB_SETUP => "Setup",
+        TRB_DATA => "Data",
+        TRB_STATUS => "Status",
+        TRB_LINK => "Link",
+        TRB_EVENT_DATA => "EventData",
+        TRB_NOOP => "Noop",
+        _ => "other",
+    }
+}
+
+fn ep_state_name(state: u32) -> &'static str {
+    match state {
+        0 => "disabled",
+        1 => "running",
+        2 => "halted",
+        3 => "stopped",
+        4 => "error",
+        _ => "reserved",
     }
 }
 
@@ -1651,6 +1920,13 @@ mod tests {
         // Acknowledge IMAN.IP -> IRQ deasserts.
         wr32(&bus, base + IR0_BASE, IMAN_IE | IMAN_IP);
         assert!(!irq.asserted());
+
+        // Diagnostics: the configured interrupt endpoint appears with its guest output context.
+        let dump = xhci.diag_dump();
+        assert!(dump.contains("slot 1 port 1: dci 3 device ring dequeue="), "{dump}");
+        assert!(dump.contains("output ctx: dword0=0x00000001 ep_state=1 (running)"), "{dump}");
+        assert!(dump.contains("commands: stop_ep=0"), "{dump}");
+        println!("{dump}");
     }
 
     #[test]
@@ -1927,5 +2203,60 @@ mod tests {
             "State is {} bytes on the stack; keep slot storage heap-backed so Windows 1 MiB main stacks never overflow",
             std::mem::size_of::<State>()
         );
+    }
+
+    #[test]
+    fn diag_dump_on_fresh_controller_names_registers_and_counters() {
+        let bus = Arc::new(Bus::new());
+        let root = PciRoot::new();
+        root.map_config_ports(&bus).unwrap();
+        let ram = VecRam::new(0x4000);
+        let xhci = Xhci::new(
+            Arc::clone(&bus),
+            &root,
+            DEFAULT_ADDRESS,
+            Arc::clone(&ram) as Arc<dyn GuestRam>,
+            LevelIrq::new() as Arc<dyn IrqLine>,
+            None,
+        )
+        .unwrap();
+        let dump = xhci.diag_dump();
+        assert!(!dump.is_empty());
+        assert!(dump.contains("USBCMD"), "dump should name USBCMD:\n{dump}");
+        assert!(dump.contains("events written=0"), "dump should include counters:\n{dump}");
+        println!("{dump}");
+    }
+
+    #[test]
+    fn event_ring_overrun_heuristic_counts_wrapping_onto_an_unconsumed_erdp() {
+        let ram = VecRam::new(0x4000);
+        let erstba = 0x1000u64;
+        let seg0 = 0x2000u64;
+        // One segment of 2 TRBs; the guest never moves ERDP off the segment start.
+        ram.write_bytes(erstba, &seg0.to_le_bytes());
+        ram.write_bytes(erstba + 8, &2u32.to_le_bytes());
+
+        let mut st = State::new();
+        st.ir0.erstsz = 1;
+        st.ir0.erstba = erstba;
+        st.reload_erst(&*ram);
+        st.ir0.erdp = seg0;
+
+        // Events 0 and 1 fill the ring; event 2 wraps onto ERDP while both are unconsumed.
+        for i in 0..3u64 {
+            st.push_event(&*ram, Trb { param: 0xBB00 + i, status: 0, control: TRB_EVT_CMD_COMPLETION << 10 });
+        }
+        assert_eq!(st.diag.events_written, 3);
+        assert_eq!(st.diag.event_ring_overruns, 1);
+
+        // The guest consumes everything and moves ERDP onto the current enqueue slot (seg0 + 16). The
+        // next write there is not an overrun because no event is waiting.
+        st.ir0.erdp = seg0 + 16;
+        st.note_erdp_write();
+        assert_eq!(st.diag.events_since_erdp, 0);
+        assert_eq!(st.diag.erdp_writes, 1);
+        st.push_event(&*ram, Trb { param: 0xCC00, status: 0, control: TRB_EVT_CMD_COMPLETION << 10 });
+        assert_eq!(st.diag.event_ring_overruns, 1);
+        assert_eq!(ram.read_trb(seg0 + 16).param, 0xCC00);
     }
 }

@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::{ControlResult, SetupPacket, UsbDevice, UsbSpeed};
 
@@ -176,6 +177,13 @@ struct State {
     last: TabletReport,
     queue: VecDeque<TabletReport>,
     notify: Option<Arc<dyn Fn() + Send + Sync>>,
+    // Diagnostics counters, read via `UsbTablet::diag`.
+    injected: u64,
+    consumed: u64,
+    resets: u64,
+    dropped: u64,
+    last_consumed: Option<Instant>,
+    set_config_count: u64,
 }
 
 impl State {
@@ -187,8 +195,41 @@ impl State {
             last: TabletReport { buttons: 0, x: 0, y: 0, wheel: 0, button_change: false },
             queue: VecDeque::with_capacity(MAX_REPORT_QUEUE),
             notify: None,
+            injected: 0,
+            consumed: 0,
+            resets: 0,
+            dropped: 0,
+            last_consumed: None,
+            set_config_count: 0,
         }
     }
+
+    /// Record that the guest took one queued report (interrupt IN or HID GET_REPORT).
+    fn note_consumed(&mut self) {
+        self.consumed += 1;
+        self.last_consumed = Some(Instant::now());
+    }
+}
+
+/// Point-in-time diagnostic snapshot of a [`UsbTablet`], from [`UsbTablet::diag`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabletDiag {
+    /// The guest has issued `SET_CONFIGURATION(1)` and not reset the device since.
+    pub configured: bool,
+    /// Reports currently queued and not yet taken by the guest.
+    pub queue_len: usize,
+    /// Host pointer updates accepted by `inject_abs`, including ones coalesced into the queue tail.
+    pub injected: u64,
+    /// Queued reports taken by the guest through `interrupt_in` or HID `GET_REPORT`.
+    pub consumed: u64,
+    /// Queued reports discarded because the queue was full (oldest first).
+    pub dropped: u64,
+    /// Device resets (port reset, Reset Device, or the controller's HCRST).
+    pub resets: u64,
+    /// Accepted `SET_CONFIGURATION` requests.
+    pub set_config_count: u64,
+    /// Time since the last consumed report; `None` if the guest has never taken one.
+    pub since_last_consumed: Option<Duration>,
 }
 
 /// Absolute USB HID tablet device (`0627:0001`).
@@ -210,6 +251,21 @@ impl UsbTablet {
         self.lock().configured
     }
 
+    /// Snapshot the diagnostic counters. Cheap: one short lock, no allocation.
+    pub fn diag(&self) -> TabletDiag {
+        let st = self.lock();
+        TabletDiag {
+            configured: st.configured,
+            queue_len: st.queue.len(),
+            injected: st.injected,
+            consumed: st.consumed,
+            dropped: st.dropped,
+            resets: st.resets,
+            set_config_count: st.set_config_count,
+            since_last_consumed: st.last_consumed.map(|t| t.elapsed()),
+        }
+    }
+
     /// Inject an absolute pointer update (`x`, `y` clamped to `0..=32767`,
     /// `buttons_mask` bits 0=left, 1=right, 2=middle, `wheel` relative delta).
     ///
@@ -223,6 +279,7 @@ impl UsbTablet {
 
         let notify = {
             let mut st = self.lock();
+            st.injected += 1;
             let button_change = buttons != st.last.buttons;
             let report = TabletReport { buttons, x, y, wheel, button_change };
             st.last = TabletReport { wheel: 0, button_change: false, ..report };
@@ -238,6 +295,7 @@ impl UsbTablet {
             } else {
                 if st.queue.len() >= MAX_REPORT_QUEUE {
                     st.queue.pop_front();
+                    st.dropped += 1;
                 }
                 st.queue.push_back(report);
             }
@@ -278,6 +336,7 @@ impl UsbDevice for UsbTablet {
         st.idle_rate = 0;
         st.protocol = 1;
         st.queue.clear();
+        st.resets += 1;
     }
 
     fn control_transfer(&self, setup: SetupPacket, _data_out: &[u8]) -> ControlResult {
@@ -295,6 +354,7 @@ impl UsbDevice for UsbTablet {
                 let cfg = (setup.value & 0xFF) as u8;
                 if cfg == 0 || cfg == 1 {
                     st.configured = cfg == 1;
+                    st.set_config_count += 1;
                     ControlResult::Ack
                 } else {
                     ControlResult::Stall
@@ -323,7 +383,13 @@ impl UsbDevice for UsbTablet {
             }
             // HID class requests.
             (1, HID_GET_REPORT) => {
-                let report = st.queue.pop_front().unwrap_or(st.last);
+                let report = match st.queue.pop_front() {
+                    Some(report) => {
+                        st.note_consumed();
+                        report
+                    }
+                    None => st.last,
+                };
                 truncate_to_len(report.encode().to_vec(), setup.length)
             }
             (1, HID_GET_IDLE) => truncate_to_len(vec![st.idle_rate], setup.length),
@@ -346,6 +412,7 @@ impl UsbDevice for UsbTablet {
         }
         let mut st = self.lock();
         let report = st.queue.pop_front()?;
+        st.note_consumed();
         let mut bytes = report.encode().to_vec();
         bytes.truncate(max_len);
         Some(bytes)
@@ -443,5 +510,70 @@ mod tests {
         assert_eq!(r4, [0, 0xFF, 0x7F, 0xFF, 0x7F, 0], "button up preserved");
 
         assert!(dev.interrupt_in(1, 8).is_none());
+    }
+
+    #[test]
+    fn diagnostic_counters_track_inject_consume_drop_configure_and_reset() {
+        let dev = UsbTablet::new();
+        let d = dev.diag();
+        assert_eq!(d, TabletDiag {
+            configured: false,
+            queue_len: 0,
+            injected: 0,
+            consumed: 0,
+            dropped: 0,
+            resets: 0,
+            set_config_count: 0,
+            since_last_consumed: None,
+        });
+
+        dev.control_transfer(
+            SetupPacket { request_type: 0x00, request: REQ_SET_CONFIGURATION, value: 1, index: 0, length: 0 },
+            &[],
+        );
+        let d = dev.diag();
+        assert!(d.configured);
+        assert_eq!(d.set_config_count, 1);
+
+        // Alternating button states never coalesce, so each injection queues one report.
+        dev.inject_abs(1, 1, 0, 0);
+        dev.inject_abs(2, 2, 1, 0);
+        dev.inject_abs(3, 3, 0, 0);
+        let d = dev.diag();
+        assert_eq!((d.injected, d.queue_len, d.consumed), (3, 3, 0));
+        assert_eq!(d.since_last_consumed, None, "nothing consumed yet");
+
+        // interrupt IN and HID GET_REPORT both count as consumption.
+        assert!(dev.interrupt_in(1, 8).is_some());
+        dev.control_transfer(
+            SetupPacket { request_type: 0xA1, request: HID_GET_REPORT, value: 0x0100, index: 0, length: 6 },
+            &[],
+        );
+        let d = dev.diag();
+        assert_eq!((d.queue_len, d.consumed, d.dropped), (1, 2, 0));
+        assert!(d.since_last_consumed.is_some());
+
+        // A GET_REPORT with an empty queue returns the last state without counting as consumed.
+        dev.interrupt_in(1, 8);
+        dev.control_transfer(
+            SetupPacket { request_type: 0xA1, request: HID_GET_REPORT, value: 0x0100, index: 0, length: 6 },
+            &[],
+        );
+        assert_eq!(dev.diag().consumed, 3);
+
+        // Overflow: the queue is empty here; 70 alternating button injections into a 64-entry queue drop 6.
+        for i in 0..70u16 {
+            dev.inject_abs(10 + i, 10, u8::from(i % 2 == 0), 0);
+        }
+        let d = dev.diag();
+        assert_eq!(d.injected, 73);
+        assert_eq!(d.queue_len, MAX_REPORT_QUEUE);
+        assert_eq!(d.dropped, 6);
+
+        dev.reset();
+        let d = dev.diag();
+        assert!(!d.configured);
+        assert_eq!((d.queue_len, d.resets, d.consumed), (0, 1, 3));
+        assert_eq!(d.set_config_count, 1);
     }
 }

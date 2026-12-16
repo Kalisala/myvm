@@ -11,8 +11,9 @@
 //! - `myvm usb list` / `myvm serial list`          enumerate host USB & COM devices
 //! - `myvm boot --firmware <dir> …`                boot OVMF directly on the PC platform
 //!
-//! Logging goes to stderr through `env_logger`; set `RUST_LOG` (for example
-//! `RUST_LOG=devices=trace` to see unmapped port and MMIO accesses).
+//! Logging goes to stderr through `env_logger`, at `warn` unless `RUST_LOG` is set (for example
+//! `RUST_LOG=devices=trace` to see unmapped port and MMIO accesses). Managed VMs started from the
+//! manager write their stderr to `<vm-dir>/vm.log`.
 
 mod boot;
 mod console;
@@ -45,7 +46,9 @@ const USAGE: &str = "usage:
   myvm boot --firmware <dir> [options]   (myvm boot --help)";
 
 fn main() -> ExitCode {
-    env_logger::init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+        .format_timestamp_millis()
+        .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         return run_manager_cmd(&[]);

@@ -468,16 +468,25 @@ pub fn build_boot_args(entry: &VmEntry, gui: bool) -> Vec<String> {
     args
 }
 
+/// Log file for a managed VM: `<entry.dir>/vm.log`. [`spawn_vm_process`] writes the VM's stderr here.
+pub fn vm_log_path(entry: &VmEntry) -> PathBuf {
+    entry.dir.join("vm.log")
+}
+
 /// Spawn a managed VM in its own isolated OS process (`myvm boot ...`).
+///
+/// The VM's stderr (logs and diagnostics, including mouse stall reports) goes to
+/// [`vm_log_path`], truncated on each start. If that file cannot be created, stderr is discarded.
 /// Returns the child process PID immediately without blocking the caller.
 pub fn spawn_vm_process(entry: &VmEntry, gui: bool) -> io::Result<u32> {
     let exe = std::env::current_exe()?;
     let args = build_boot_args(entry, gui);
+    let stderr = fs::File::create(vm_log_path(entry)).map_or_else(|_| Stdio::null(), Stdio::from);
     let mut cmd = Command::new(exe);
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(stderr);
     // `myvm.exe` is a console program: when the manager itself runs without a console (started
     // via `myvmw.exe`), Windows would give every VM process its own black console window.
     #[cfg(windows)]

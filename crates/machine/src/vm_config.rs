@@ -94,7 +94,9 @@ impl VmDefinition {
     /// Build a sensible default VM definition for `preset`.
     pub fn for_preset(name: impl Into<String>, preset: GuestPreset, firmware: PathBuf) -> Self {
         let (vcpus, ram_mib, tpm, hyperv) = match preset {
-            GuestPreset::Linux => (2, 2048, false, true),
+            // 4 GiB: live ISOs keep their root filesystem in RAM, and a 2 GiB live desktop
+            // thrashes to a standstill once a modern browser starts.
+            GuestPreset::Linux => (2, 4096, false, true),
             GuestPreset::Windows11 => (4, 4096, true, true),
             GuestPreset::Custom => (2, 2048, false, true),
         };

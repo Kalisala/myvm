@@ -2200,6 +2200,7 @@ dependencies = [
  "env_logger",
  "frontend",
  "hv",
+ "log",
  "machine",
  "resvg",
  "rfd",

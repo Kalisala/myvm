@@ -19,7 +19,15 @@ use crate::gui::GuiBridge;
 #[cfg(windows)]
 use crate::ipc::IpcServer;
 #[cfg(windows)]
+use devices::Xhci;
+#[cfg(windows)]
 use machine::StatsSnapshot;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
+use std::thread::JoinHandle;
+#[cfg(windows)]
+use usb::{TabletDiag, UsbTablet};
 #[cfg(windows)]
 use machine::pc::{Firmware, PcConfig, PcIo, PcMachine, PcOutcome, PcStorage, stop_channel};
 use machine::pc::{StopHandle, StopReason};
@@ -671,8 +679,19 @@ fn boot_once(
             stop_for_gui,
         );
     }
+    // Mouse stall watchdog: samples the USB tablet and logs controller state if the guest stops taking reports.
+    let mouse_stop = Arc::new(AtomicBool::new(false));
+    let mouse_watchdog = spawn_mouse_watchdog(
+        Arc::clone(pc.tablet()),
+        Arc::clone(pc.xhci()),
+        Arc::clone(&mouse_stop),
+    );
     let run_started = Instant::now();
     let run_result = pc.run(timeout);
+    mouse_stop.store(true, Ordering::SeqCst);
+    if let Some(handle) = mouse_watchdog {
+        let _ = handle.join();
+    }
     if let Some(gui) = gui {
         gui.detach();
     }
@@ -697,6 +716,89 @@ fn boot_once(
         total,
         vars,
     })
+}
+
+/// How often the mouse watchdog samples the USB tablet.
+#[cfg(windows)]
+const MOUSE_WATCH_INTERVAL: Duration = Duration::from_millis(250);
+/// Queued mouse reports that the guest has not taken for longer than this are a stall.
+#[cfg(windows)]
+const MOUSE_STALL_AFTER: Duration = Duration::from_secs(1);
+/// While a stall lasts, the full report is repeated at most this often.
+#[cfg(windows)]
+const MOUSE_STALL_REPEAT: Duration = Duration::from_secs(10);
+
+/// True when the tablet is configured, has reports queued, and the guest has not taken one recently.
+/// The watchdog arms only after the guest has read at least one report, so the window between
+/// SET_CONFIGURATION and the HID driver's first poll at boot is not reported as a stall.
+#[cfg(windows)]
+fn is_mouse_stalled(d: &TabletDiag) -> bool {
+    d.configured
+        && d.queue_len > 0
+        && match d.since_last_consumed {
+            Some(idle) => idle > MOUSE_STALL_AFTER,
+            None => false,
+        }
+}
+
+/// Text of a stall log entry: a header line, then the tablet counters, then the controller dump.
+#[cfg(windows)]
+fn mouse_stall_report(stalled_for: Option<Duration>, d: &TabletDiag, controller: &str) -> String {
+    match stalled_for {
+        None => format!("mouse stall: tablet {d:?}\n{controller}"),
+        Some(t) => format!("mouse stall still in progress after {t:?}: tablet {d:?}\n{controller}"),
+    }
+}
+
+/// Body of the `myvm-mouse-watchdog` thread. Logs once when a stall starts, again every
+/// [`MOUSE_STALL_REPEAT`] while it lasts, and once when consumption resumes.
+#[cfg(windows)]
+fn mouse_watchdog(tablet: &UsbTablet, xhci: &Xhci, stop: &AtomicBool) {
+    let mut announced_configured = false;
+    // Start of the current stall episode, and when its report was last logged.
+    let mut episode: Option<(Instant, Instant)> = None;
+    while !stop.load(Ordering::SeqCst) {
+        std::thread::sleep(MOUSE_WATCH_INTERVAL);
+        let d = tablet.diag();
+        if d.configured && !announced_configured {
+            announced_configured = true;
+            log::info!("mouse: USB tablet configured by guest");
+        }
+        let stalled = is_mouse_stalled(&d);
+        match episode {
+            None if stalled => {
+                log::warn!("{}", mouse_stall_report(None, &d, &xhci.diag_dump()));
+                let now = Instant::now();
+                episode = Some((now, now));
+            }
+            Some((start, logged)) if stalled => {
+                if logged.elapsed() >= MOUSE_STALL_REPEAT {
+                    log::warn!("{}", mouse_stall_report(Some(start.elapsed()), &d, &xhci.diag_dump()));
+                    episode = Some((start, Instant::now()));
+                }
+            }
+            Some((start, _)) => {
+                log::warn!("mouse stall recovered after {:?}", start.elapsed());
+                episode = None;
+            }
+            None => {}
+        }
+    }
+}
+
+/// Start the mouse watchdog thread. Returns `None` (with a warning) if the thread cannot be created.
+#[cfg(windows)]
+fn spawn_mouse_watchdog(tablet: Arc<UsbTablet>, xhci: Arc<Xhci>, stop: Arc<AtomicBool>) -> Option<JoinHandle<()>> {
+    match std::thread::Builder::new()
+        .name("myvm-mouse-watchdog".to_owned())
+        .spawn(move || mouse_watchdog(&tablet, &xhci, &stop))
+    {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            log::warn!("mouse watchdog not started: {e}");
+            None
+        }
+    }
 }
 
 /// Report an attempt and choose the exit code.
@@ -879,5 +981,57 @@ mod tests {
         assert!(!u.feed(b"ell v2\r\nShe"));
         assert!(u.feed(b"ll>"));
         assert!(!u.feed(b"x"), "the window moves on after the match");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod mouse_watchdog_tests {
+    use super::*;
+
+    fn diag(configured: bool, queue_len: usize, injected: u64, since: Option<Duration>) -> TabletDiag {
+        TabletDiag {
+            configured,
+            queue_len,
+            injected,
+            consumed: 0,
+            dropped: 0,
+            resets: 0,
+            set_config_count: u64::from(configured),
+            since_last_consumed: since,
+        }
+    }
+
+    #[test]
+    fn stall_needs_configured_queued_reports_and_a_long_idle_gap() {
+        // Healthy: reports queued but the guest took one a moment ago.
+        assert!(!is_mouse_stalled(&diag(true, 3, 9, Some(Duration::from_millis(40)))));
+        // Stalled: queued for more than a second without consumption.
+        assert!(is_mouse_stalled(&diag(true, 3, 9, Some(Duration::from_millis(1500)))));
+        // Never consumed yet (driver still starting at boot): not armed.
+        assert!(!is_mouse_stalled(&diag(true, 1, 1, None)));
+        // Nothing queued, or the guest has not configured the tablet: not a stall.
+        assert!(!is_mouse_stalled(&diag(true, 0, 9, Some(Duration::from_secs(60)))));
+        assert!(!is_mouse_stalled(&diag(false, 3, 9, Some(Duration::from_secs(60)))));
+        // Never injected and never consumed: nothing to stall on.
+        assert!(!is_mouse_stalled(&diag(true, 0, 0, None)));
+    }
+
+    #[test]
+    fn stall_report_has_header_then_tablet_then_controller_dump() {
+        let d = diag(true, 2, 5, Some(Duration::from_millis(1250)));
+        let dump = "xhci: USBCMD=0x00000001 RS=1 INTE=1 HCRST=0\n  IMAN=0x00000002 IP=0 IE=1";
+        let first = mouse_stall_report(None, &d, dump);
+        assert_eq!(
+            first,
+            format!(
+                "mouse stall: tablet TabletDiag {{ configured: true, queue_len: 2, injected: 5, consumed: 0, \
+                 dropped: 0, resets: 0, set_config_count: 1, since_last_consumed: Some({:?}) }}\n{dump}",
+                Duration::from_millis(1250)
+            )
+        );
+        let again = mouse_stall_report(Some(Duration::from_secs(10)), &d, dump);
+        assert!(again.starts_with("mouse stall still in progress after 10s: tablet TabletDiag {"));
+        assert!(again.ends_with(dump));
+        println!("--- example stall log block ---\n{first}\n--- end ---");
     }
 }

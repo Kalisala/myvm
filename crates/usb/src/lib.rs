@@ -7,7 +7,7 @@ pub mod tablet;
 
 pub use host::{HostUsbDevice, HostUsbInfo, UsbFilter, list_host_devices};
 pub use mass_storage::UsbMassStorage;
-pub use tablet::{HID_REPORT_DESCRIPTOR, TABLET_MAX_COORD, UsbTablet};
+pub use tablet::{HID_REPORT_DESCRIPTOR, TABLET_MAX_COORD, TabletDiag, UsbTablet};
 
 use std::sync::Arc;
 
