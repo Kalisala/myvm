@@ -291,6 +291,7 @@ impl NatEngine {
             self.smol_dev.guest_mac.copy_from_slice(src_mac);
         }
         let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+        log::debug!("net_nat: guest TX frame len={} ethertype={ethertype:#06x}", frame.len());
         let payload = &frame[ETH_HLEN..];
         match ethertype {
             ETH_TYPE_ARP => self.handle_arp(payload),
@@ -487,6 +488,7 @@ impl NatEngine {
         } else {
             GUEST_IP
         };
+        log::debug!("net_nat: DHCP reply type={reply_type} dst_ip={dst_ip} len={}", resp.len());
         self.emit_udp(GATEWAY_IP, DHCP_SERVER_PORT, dst_ip, DHCP_CLIENT_PORT, &resp);
     }
 

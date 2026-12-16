@@ -766,10 +766,18 @@ impl E1000e {
             }
             st.rx_pending.push_back(frame);
             if st.drain_rx(self.ram.as_ref()) {
+                log::debug!(
+                    "e1000e: RX delivered RDH={} RDT={} pending={} icr={:#x} ims={:#x}",
+                    st.rdh, st.rdt, st.rx_pending.len(), st.icr, st.ims
+                );
                 st.icr |= ICR_RXT0 | ICR_RXDMT0;
                 let active = (st.icr & st.ims) != 0;
                 (active, active)
             } else {
+                log::debug!(
+                    "e1000e: RX queued (not drained) RCTL={:#x} RDH={} RDT={} RDLEN={} pending={}",
+                    st.rctl, st.rdh, st.rdt, st.rdlen, st.rx_pending.len()
+                );
                 (false, (st.icr & st.ims) != 0)
             }
         };
@@ -880,8 +888,9 @@ impl E1000e {
                     if val & CTRL_RST != 0 {
                         st.soft_reset();
                     } else {
+                        let prev_slu = (st.ctrl & CTRL_SLU) != 0;
                         st.ctrl = val & !(CTRL_RST | CTRL_PHY_RST);
-                        if val & CTRL_SLU != 0 {
+                        if !prev_slu && (val & CTRL_SLU != 0) {
                             st.icr |= ICR_LSC;
                             new_cause = true;
                         }
