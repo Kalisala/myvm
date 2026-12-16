@@ -307,18 +307,21 @@ impl WhpxVcpu {
         finish_emulation("WHvEmulatorTryMmioEmulation", ctx, hr, status)
     }
 
-    /// CPUID exits are not enabled yet. The default results are returned and RIP is
-    /// advanced past the instruction.
-    fn handle_cpuid(&self) -> Result<VcpuExit> {
+    /// Completes an intercepted CPUID instruction via [`IoHandler::cpuid`].
+    /// Starts with WHPX's default host result registers so the handler can
+    /// either patch individual bits (e.g. `0x1:ECX[31]`) or replace the leaf.
+    fn handle_cpuid(&self, io: &dyn IoHandler) -> Result<VcpuExit> {
         // SAFETY: CpuidAccess is the active member for an X64Cpuid exit.
         let cpuid = unsafe { &self.exit.Anonymous.CpuidAccess };
         let leaf = cpuid.Rax as u32;
-        let (rax, rbx, rcx, rdx) = (
-            cpuid.DefaultResultRax,
-            cpuid.DefaultResultRbx,
-            cpuid.DefaultResultRcx,
-            cpuid.DefaultResultRdx,
-        );
+        let subleaf = cpuid.Rcx as u32;
+        let mut regs = [
+            cpuid.DefaultResultRax as u32,
+            cpuid.DefaultResultRbx as u32,
+            cpuid.DefaultResultRcx as u32,
+            cpuid.DefaultResultRdx as u32,
+        ];
+        io.cpuid(self.index, leaf, subleaf, &mut regs);
         let rip = self.next_rip();
         self.set_raw(
             &[
@@ -329,36 +332,49 @@ impl WhpxVcpu {
                 WHvX64RegisterRip,
             ],
             &RegValues([
-                convert::reg64(rax),
-                convert::reg64(rbx),
-                convert::reg64(rcx),
-                convert::reg64(rdx),
+                convert::reg64(u64::from(regs[0])),
+                convert::reg64(u64::from(regs[1])),
+                convert::reg64(u64::from(regs[2])),
+                convert::reg64(u64::from(regs[3])),
                 convert::reg64(rip),
             ]),
         )?;
-        debug!("cpuid leaf {leaf:#x} answered with defaults");
         Ok(VcpuExit::Cpuid(leaf))
     }
 
-    /// MSR exits are not enabled yet. Reads return 0, writes are ignored, and RIP is
-    /// advanced past the instruction.
-    fn handle_msr(&self) -> Result<VcpuExit> {
+    /// Completes an intercepted MSR read/write via [`IoHandler::msr_read`] /
+    /// [`IoHandler::msr_write`]. Unrecognized reads return 0 and unrecognized
+    /// writes are ignored, advancing RIP past the instruction.
+    fn handle_msr(&self, io: &dyn IoHandler) -> Result<VcpuExit> {
         // SAFETY: MsrAccess is the active member for an X64MsrAccess exit.
-        let (msr, is_write) = unsafe {
+        let (msr, is_write, rax, rdx) = unsafe {
             let m = &self.exit.Anonymous.MsrAccess;
-            (m.MsrNumber, m.AccessInfo.AsUINT32 & MSR_ACCESS_IS_WRITE != 0)
+            (m.MsrNumber, m.AccessInfo.AsUINT32 & MSR_ACCESS_IS_WRITE != 0, m.Rax, m.Rdx)
         };
         let rip = self.next_rip();
         if is_write {
+            let val = (rax & 0xFFFF_FFFF) | ((rdx & 0xFFFF_FFFF) << 32);
+            if !io.msr_write(self.index, msr, val) {
+                debug!("vCPU {} ignored WRMSR {msr:#x} = {val:#x}", self.index);
+            }
             // WRMSR reads RAX and RDX but does not change them, so only RIP is written.
             self.set_raw(&[WHvX64RegisterRip], &RegValues([convert::reg64(rip)]))?;
-            debug!("ignored WRMSR {msr:#x}");
         } else {
+            let val = match io.msr_read(self.index, msr) {
+                Some(v) => v,
+                None => {
+                    debug!("vCPU {} unhandled RDMSR {msr:#x} -> 0", self.index);
+                    0
+                }
+            };
             self.set_raw(
                 &[WHvX64RegisterRax, WHvX64RegisterRdx, WHvX64RegisterRip],
-                &RegValues([convert::reg64(0), convert::reg64(0), convert::reg64(rip)]),
+                &RegValues([
+                    convert::reg64(val & 0xFFFF_FFFF),
+                    convert::reg64(val >> 32),
+                    convert::reg64(rip),
+                ]),
             )?;
-            debug!("RDMSR {msr:#x} returned 0");
         }
         Ok(VcpuExit::MsrAccess(msr))
     }
@@ -412,8 +428,8 @@ impl Vcpu for WhpxVcpu {
                 warn!("vCPU {} unrecoverable exit: {:?}", self.index, self.exit.ExitReason);
                 Ok(VcpuExit::Shutdown)
             }
-            EXIT_CPUID => self.handle_cpuid(),
-            EXIT_MSR => self.handle_msr(),
+            EXIT_CPUID => self.handle_cpuid(io),
+            EXIT_MSR => self.handle_msr(io),
             other => Ok(VcpuExit::Other(other.0 as u32)),
         }
     }

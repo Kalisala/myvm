@@ -51,12 +51,22 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use log::{debug, warn};
 use windows::Win32::System::Hypervisor::{
-    WHV_INTERRUPT_CONTROL, WHV_MAP_GPA_RANGE_FLAGS, WHV_PARTITION_HANDLE,
-    WHvMapGpaRangeFlagExecute, WHvMapGpaRangeFlagRead, WHvMapGpaRangeFlagTrackDirtyPages,
-    WHvMapGpaRangeFlagWrite, WHvPartitionPropertyCodeInterruptClockFrequency,
-    WHvPartitionPropertyCodeLocalApicEmulationMode, WHvPartitionPropertyCodeProcessorCount,
+    WHV_EXTENDED_VM_EXITS, WHV_INTERRUPT_CONTROL, WHV_MAP_GPA_RANGE_FLAGS, WHV_PARTITION_HANDLE,
+    WHV_X64_MSR_EXIT_BITMAP, WHvMapGpaRangeFlagExecute, WHvMapGpaRangeFlagRead,
+    WHvMapGpaRangeFlagTrackDirtyPages, WHvMapGpaRangeFlagWrite,
+    WHvPartitionPropertyCodeCpuidExitList, WHvPartitionPropertyCodeExtendedVmExits,
+    WHvPartitionPropertyCodeInterruptClockFrequency,
+    WHvPartitionPropertyCodeLocalApicEmulationMode, WHvPartitionPropertyCodeProcessorClockFrequency,
+    WHvPartitionPropertyCodeProcessorCount, WHvPartitionPropertyCodeX64MsrExitBitmap,
     WHvX64LocalApicEmulationModeXApic,
 };
+
+/// `WHV_EXTENDED_VM_EXITS` bit 0: intercept CPUID leaves listed in `CpuidExitList`.
+const EXT_EXIT_CPUID: u64 = 1 << 0;
+/// `WHV_EXTENDED_VM_EXITS` bit 1: intercept MSR accesses per `X64MsrExitBitmap`.
+const EXT_EXIT_MSR: u64 = 1 << 1;
+/// `WHV_X64_MSR_EXIT_BITMAP` bit 0: intercept unhandled/synthetic MSRs only.
+const MSR_EXIT_UNHANDLED: u64 = 1 << 0;
 
 pub use vcpu::WhpxVcpu;
 
@@ -144,6 +154,50 @@ impl Hypervisor for Whpx {
             }) {
                 debug!("InterruptClockFrequency=1GHz not accepted by host WHPX: {e}");
             }
+        }
+        let mut ext_bits = 0u64;
+        if !config.cpuid_exits.is_empty() {
+            ext_bits |= EXT_EXIT_CPUID;
+        }
+        if config.msr_exits {
+            ext_bits |= EXT_EXIT_MSR;
+        }
+        if ext_bits != 0 {
+            let ext = WHV_EXTENDED_VM_EXITS { AsUINT64: ext_bits };
+            // SAFETY: `ext` is a valid WHV_EXTENDED_VM_EXITS and its exact size is passed.
+            check("WHvSetPartitionProperty(ExtendedVmExits)", unsafe {
+                (api.set_partition_property)(
+                    handle,
+                    WHvPartitionPropertyCodeExtendedVmExits,
+                    (&raw const ext).cast(),
+                    std::mem::size_of::<WHV_EXTENDED_VM_EXITS>() as u32,
+                )
+            })?;
+        }
+        if !config.cpuid_exits.is_empty() {
+            // SAFETY: `cpuid_exits` is a contiguous slice of u32 leaves; exact byte length is passed.
+            check("WHvSetPartitionProperty(CpuidExitList)", unsafe {
+                (api.set_partition_property)(
+                    handle,
+                    WHvPartitionPropertyCodeCpuidExitList,
+                    config.cpuid_exits.as_ptr().cast(),
+                    (config.cpuid_exits.len() * std::mem::size_of::<u32>()) as u32,
+                )
+            })?;
+        }
+        if config.msr_exits {
+            // Trap only unhandled/synthetic MSRs (like Hyper-V 0x4000_0000..=0x4000_00FF)
+            // so architectural MSRs (APIC_BASE, TSC, EFER, etc.) stay in-hypervisor.
+            let bitmap = WHV_X64_MSR_EXIT_BITMAP { AsUINT64: MSR_EXIT_UNHANDLED };
+            // SAFETY: `bitmap` is a valid WHV_X64_MSR_EXIT_BITMAP and its exact size is passed.
+            check("WHvSetPartitionProperty(X64MsrExitBitmap)", unsafe {
+                (api.set_partition_property)(
+                    handle,
+                    WHvPartitionPropertyCodeX64MsrExitBitmap,
+                    (&raw const bitmap).cast(),
+                    std::mem::size_of::<WHV_X64_MSR_EXIT_BITMAP>() as u32,
+                )
+            })?;
         }
         // SAFETY: `handle` is the partition created above.
         check("WHvSetupPartition", unsafe { (api.setup_partition)(handle) })?;
@@ -327,5 +381,26 @@ impl Vm for WhpxVm {
                 std::mem::size_of::<WHV_INTERRUPT_CONTROL>() as u32,
             )
         })
+    }
+
+    fn tsc_frequency_hz(&self) -> Option<u64> {
+        if let Some(get_prop) = self.partition.api.get_partition_property {
+            let mut freq = 0u64;
+            let mut written = 0u32;
+            // SAFETY: the partition is live, `freq` is a u64 out-buffer, `written` is valid.
+            let hr = unsafe {
+                get_prop(
+                    self.partition.handle,
+                    WHvPartitionPropertyCodeProcessorClockFrequency,
+                    (&raw mut freq).cast(),
+                    std::mem::size_of::<u64>() as u32,
+                    &raw mut written,
+                )
+            };
+            if hr.is_ok() && freq > 0 {
+                return Some(freq);
+            }
+        }
+        self.partition.api.processor_clock_frequency_hz()
     }
 }

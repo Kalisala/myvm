@@ -237,7 +237,7 @@ fn rig(hv: &Whpx, local_apic: bool, vcpus: u32, images: &[(u64, &[u8])]) -> Rig 
         ram.load(*gpa, bytes);
     }
     let vm = hv
-        .create_vm(&VmConfig { vcpu_count: vcpus, local_apic })
+        .create_vm(&VmConfig { vcpu_count: vcpus, local_apic, ..Default::default() })
         .expect("create_vm");
     // SAFETY: `ram` is page-aligned, MEM_SIZE bytes long, and is freed only after `vm` is
     // dropped (`Rig` field order).
@@ -639,13 +639,13 @@ fn request_interrupt_argument_checks() {
     };
     let hv = Whpx::new().expect("Whpx::new");
 
-    let no_apic = hv.create_vm(&VmConfig { vcpu_count: 1, local_apic: false }).expect("create_vm");
+    let no_apic = hv.create_vm(&VmConfig { vcpu_count: 1, local_apic: false, ..Default::default() }).expect("create_vm");
     assert!(
         matches!(no_apic.request_interrupt(&fixed_request(false)), Err(Error::Other(_))),
         "request_interrupt without the local APIC must fail"
     );
 
-    let apic = hv.create_vm(&VmConfig { vcpu_count: 1, local_apic: true }).expect("create_vm");
+    let apic = hv.create_vm(&VmConfig { vcpu_count: 1, local_apic: true, ..Default::default() }).expect("create_vm");
     let extint = InterruptRequest { delivery: DeliveryMode::ExtInt, ..fixed_request(false) };
     assert!(
         matches!(apic.request_interrupt(&extint), Err(Error::InvalidArgument(_))),

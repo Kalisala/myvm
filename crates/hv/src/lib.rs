@@ -59,6 +59,14 @@ pub struct VmConfig {
     /// hypervisor. Required for [`Vm::request_interrupt`]. Keeps APIC timer,
     /// EOI and IPI traffic off the VMM (PLAN.md §2).
     pub local_apic: bool,
+    /// CPUID leaves to intercept and route to [`IoHandler::cpuid`]. Leaves not
+    /// listed here execute natively in the hypervisor with zero VM exits.
+    pub cpuid_exits: Vec<u32>,
+    /// Intercept unhandled/synthetic MSR accesses (such as Hyper-V MSRs
+    /// `0x4000_0000..=0x4000_00FF`) and route them to [`IoHandler::msr_read`] /
+    /// [`IoHandler::msr_write`]. Architectural MSRs handled by the hypervisor
+    /// (`APIC_BASE`, `TSC`, `EFER`, etc.) do not exit.
+    pub msr_exits: bool,
 }
 
 /// APIC interrupt delivery mode (Intel SDM vol. 3 §10.6 / IOAPIC redirection
@@ -162,6 +170,21 @@ pub trait IoHandler: Sync {
     fn pio_write(&self, port: u16, data: &[u8]);
     fn mmio_read(&self, gpa: Gpa, data: &mut [u8]);
     fn mmio_write(&self, gpa: Gpa, data: &[u8]);
+
+    /// Handle an intercepted `CPUID` instruction on `vcpu`. `regs` enters with
+    /// the hypervisor's default `[eax, ebx, ecx, edx]` and may be patched or
+    /// replaced in place.
+    fn cpuid(&self, _vcpu: u32, _leaf: u32, _subleaf: u32, _regs: &mut [u32; 4]) {}
+
+    /// Handle an intercepted `RDMSR` on `vcpu`. Returning `None` yields `0`.
+    fn msr_read(&self, _vcpu: u32, _msr: u32) -> Option<u64> {
+        None
+    }
+
+    /// Handle an intercepted `WRMSR` on `vcpu`. Returns `true` if recognized.
+    fn msr_write(&self, _vcpu: u32, _msr: u32, _val: u64) -> bool {
+        false
+    }
 }
 
 /// Why [`Vcpu::run`] returned. Port I/O and MMIO have already been completed
@@ -262,6 +285,11 @@ pub trait Vm: Send + Sync {
     /// hypervisor; the VMM does not need to kick it.
     fn request_interrupt(&self, _req: &InterruptRequest) -> Result<()> {
         Err(Error::Other("request_interrupt not supported by this backend".into()))
+    }
+
+    /// Guest TSC frequency in Hz reported by the hypervisor, if known.
+    fn tsc_frequency_hz(&self) -> Option<u64> {
+        None
     }
 }
 

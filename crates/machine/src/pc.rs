@@ -295,7 +295,7 @@ where
         let ioapic_id = u8::try_from(cfg.vcpus)
             .map_err(|_| Error::InvalidConfig(format!("{} vCPUs: the IOAPIC ID is 8 bits", cfg.vcpus)))?;
 
-        let vm = Arc::new(hv.create_vm(&VmConfig { vcpu_count: cfg.vcpus, local_apic: true })?);
+        let vm = Arc::new(hv.create_vm(&VmConfig { vcpu_count: cfg.vcpus, local_apic: true, ..Default::default() })?);
 
         // Guest RAM: low RAM at 0, the firmware variables and code just below 4 GiB,
         // and RAM above 4 GiB if there is any.

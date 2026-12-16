@@ -20,6 +20,7 @@ use windows::Win32::System::Hypervisor::{
     WHV_PARTITION_PROPERTY_CODE, WHV_REGISTER_NAME, WHV_REGISTER_VALUE, WHV_TRANSLATE_GVA_FLAGS,
     WHV_TRANSLATE_GVA_RESULT, WHV_VP_EXIT_CONTEXT, WHV_X64_IO_PORT_ACCESS_CONTEXT,
     WHV_MEMORY_ACCESS_CONTEXT, WHvCapabilityCodeHypervisorPresent,
+    WHvCapabilityCodeProcessorClockFrequency,
 };
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -41,6 +42,13 @@ pub(super) type SetPartitionPropertyFn = unsafe extern "system" fn(
     WHV_PARTITION_PROPERTY_CODE,
     *const c_void,
     u32,
+) -> HRESULT;
+pub(super) type GetPartitionPropertyFn = unsafe extern "system" fn(
+    WHV_PARTITION_HANDLE,
+    WHV_PARTITION_PROPERTY_CODE,
+    *mut c_void,
+    u32,
+    *mut u32,
 ) -> HRESULT;
 pub(super) type MapGpaRangeFn = unsafe extern "system" fn(
     WHV_PARTITION_HANDLE,
@@ -147,6 +155,7 @@ pub(super) struct Api {
     pub(super) delete_partition: PartitionFn,
     pub(super) setup_partition: PartitionFn,
     pub(super) set_partition_property: SetPartitionPropertyFn,
+    pub(super) get_partition_property: Option<GetPartitionPropertyFn>,
     pub(super) map_gpa_range: MapGpaRangeFn,
     pub(super) unmap_gpa_range: UnmapGpaRangeFn,
     pub(super) query_gpa_range_dirty_bitmap: QueryDirtyBitmapFn,
@@ -195,6 +204,11 @@ impl Api {
                 platform,
                 "WHvSetPartitionProperty",
                 SetPartitionPropertyFn
+            ),
+            get_partition_property: proc_as_optional!(
+                platform,
+                "WHvGetPartitionProperty",
+                GetPartitionPropertyFn
             ),
             map_gpa_range: proc_as!(platform, "WHvMapGpaRange", MapGpaRangeFn),
             unmap_gpa_range: proc_as!(platform, "WHvUnmapGpaRange", UnmapGpaRangeFn),
@@ -273,6 +287,23 @@ impl Api {
         }
         // SAFETY: WHvGetCapability filled the member selected by the capability code.
         unsafe { capability.HypervisorPresent.0 != 0 }
+    }
+
+    /// `WHvGetCapability(WHvCapabilityCodeProcessorClockFrequency)`: host/guest
+    /// processor clock (TSC) frequency in Hz, or `None` if unsupported.
+    pub(super) fn processor_clock_frequency_hz(&self) -> Option<u64> {
+        let mut freq = 0u64;
+        let mut written = 0u32;
+        // SAFETY: `freq` is a valid u64 out-buffer and `written` is a valid out-pointer.
+        let hr = unsafe {
+            (self.get_capability)(
+                WHvCapabilityCodeProcessorClockFrequency,
+                (&raw mut freq).cast(),
+                std::mem::size_of::<u64>() as u32,
+                &raw mut written,
+            )
+        };
+        if hr.is_ok() && freq > 0 { Some(freq) } else { None }
     }
 }
 

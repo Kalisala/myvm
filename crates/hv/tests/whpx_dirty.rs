@@ -124,7 +124,7 @@ fn dirty_bitmap_tracks_guest_writes_and_resets_on_query() {
     let bar_gpa: u64 = 0x8000_0000;
 
     let hv = Whpx::new().expect("Whpx::new");
-    let vm = hv.create_vm(&VmConfig { vcpu_count: 1, local_apic: false }).expect("create_vm");
+    let vm = hv.create_vm(&VmConfig { vcpu_count: 1, local_apic: false, ..Default::default() }).expect("create_vm");
     // SAFETY: buffers outlive `vm`.
     unsafe {
         vm.map_memory(0, code_buf.ptr, CODE_MEM_SIZE as u64, MemFlags::RWX).expect("map code");
@@ -171,7 +171,7 @@ fn unmap_and_remap_dirty_tracked_bar_at_new_gpa() {
     let gpa2: u64 = 0x9000_0000;
 
     let hv = Whpx::new().expect("Whpx::new");
-    let vm = hv.create_vm(&VmConfig { vcpu_count: 1, local_apic: false }).expect("create_vm");
+    let vm = hv.create_vm(&VmConfig { vcpu_count: 1, local_apic: false, ..Default::default() }).expect("create_vm");
     // SAFETY: buffers outlive `vm`.
     unsafe {
         vm.map_memory(0, code_buf.ptr, CODE_MEM_SIZE as u64, MemFlags::RWX).expect("map code");
@@ -221,7 +221,7 @@ fn sixteen_mib_vram_dirty_query_is_fast() {
     let target_page: usize = 1025;
 
     let hv = Whpx::new().expect("Whpx::new");
-    let vm = hv.create_vm(&VmConfig { vcpu_count: 1, local_apic: false }).expect("create_vm");
+    let vm = hv.create_vm(&VmConfig { vcpu_count: 1, local_apic: false, ..Default::default() }).expect("create_vm");
     // SAFETY: buffers outlive `vm`.
     unsafe {
         vm.map_memory(0, code_buf.ptr, CODE_MEM_SIZE as u64, MemFlags::RWX).expect("map code");
