@@ -11,6 +11,14 @@ usb.workspace = true
 log.workspace = true
 thiserror.workspace = true
 arc-swap = "1"
+serialport = { version = "4", default-features = false }
+smoltcp = { version = "0.12", default-features = false, features = [
+    "std",
+    "medium-ethernet",
+    "proto-ipv4",
+    "socket-tcp",
+] }
+cpal = "0.15"
 
 # Waitable timers and events for the high-resolution timer thread, and the
 # host time zone for the RTC. Linked only on Windows.

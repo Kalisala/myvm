@@ -26,6 +26,7 @@ pub mod pci;
 pub mod pit;
 mod reset;
 pub mod rtc;
+mod serial_host;
 mod sink;
 mod timer_agenda;
 mod timer_thread;
@@ -59,12 +60,13 @@ pub use nvme::{BAR0_SIZE as NVME_BAR0_SIZE, DEFAULT_ADDRESS as NVME_PCI_ADDRESS,
 pub use fw_cfg::{FILE_FIRST_KEY, FW_CFG_BASE, FW_CFG_LEN, FwCfg, FwCfgBuilder, FwCfgError, KEY_FILE_DIR};
 pub use guest_ram::{GuestMemoryMapper, GuestRam};
 pub use i8042::{I8042, I8042_CMD_PORT, I8042_DATA_PORT, I8042_KBD_IRQ, I8042_MOUSE_IRQ};
+pub use serial_host::{HostSerialInfo, SerialBridge, SerialSpec, list_host_serial_ports};
 pub use sink::SharedBuffer;
 pub use timer_thread::{HostClock, TimerThread};
 pub use tpm_crb::{
     CRB_DATA_BUFFER_SIZE, SoftTpm2, TPM_CRB_BASE, TPM_CRB_CTRL_AREA, TPM_CRB_LEN, TpmBackend, TpmCrb,
 };
-pub use uart::{COM1_BASE, COM1_IRQ, COM1_LEN, Serial16550};
+pub use uart::{COM1_BASE, COM1_IRQ, COM1_LEN, COM2_BASE, COM2_IRQ, Serial16550, SerialLineConfig, SerialParity};
 pub use xhci::{BAR0_SIZE as XHCI_BAR0_SIZE, DEFAULT_ADDRESS as XHCI_PCI_ADDRESS, Xhci};
 
 /// A port-I/O device. `offset` is relative to the base port it was registered at.

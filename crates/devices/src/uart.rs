@@ -15,10 +15,33 @@ use crate::irq::{IrqLine, NullLine};
 
 /// COM1 I/O base port.
 pub const COM1_BASE: u16 = 0x3F8;
+/// COM2 I/O base port.
+pub const COM2_BASE: u16 = 0x2F8;
 /// Number of 16550 registers (ports).
 pub const COM1_LEN: u16 = 8;
 /// ISA interrupt line of COM1.
 pub const COM1_IRQ: u8 = 4;
+/// ISA interrupt line of COM2.
+pub const COM2_IRQ: u8 = 3;
+
+/// UART serial parity mode decoded from `LCR[5:3]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SerialParity {
+    None,
+    Odd,
+    Even,
+    Mark,
+    Space,
+}
+
+/// Active UART framing decoded from `DLL`/`DLM` and `LCR`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SerialLineConfig {
+    pub baud_rate: u32,
+    pub data_bits: u8,
+    pub stop_bits: u8,
+    pub parity: SerialParity,
+}
 
 // Register offsets from the base port.
 const RBR_THR_DLL: u64 = 0; // RBR (read), THR (write); DLL when DLAB=1
@@ -67,6 +90,8 @@ struct Inner {
     rx: VecDeque<u8>,
     sink: Box<dyn Write + Send>,
     sink_error_reported: bool,
+    on_line_config: Option<Box<dyn Fn(SerialLineConfig) + Send>>,
+    last_line_config: Option<SerialLineConfig>,
 }
 
 impl Serial16550 {
@@ -91,9 +116,22 @@ impl Serial16550 {
                 rx: VecDeque::new(),
                 sink,
                 sink_error_reported: false,
+                on_line_config: None,
+                last_line_config: None,
             }),
             irq,
         }
+    }
+
+    /// Register a callback invoked whenever the guest updates baud rate or
+    /// framing (word length, stop bits, parity) via `DLL`/`DLM`/`LCR`.
+    pub fn set_line_config_callback(&self, cb: Box<dyn Fn(SerialLineConfig) + Send>) {
+        self.lock().on_line_config = Some(cb);
+    }
+
+    /// Current baud rate and framing decoded from `DLL`/`DLM` and `LCR`.
+    pub fn line_config(&self) -> SerialLineConfig {
+        self.lock().line_config()
     }
 
     /// Queue incoming bytes for the guest to read from RBR and update IRQ4.
@@ -155,6 +193,38 @@ impl Inner {
         }
     }
 
+    fn line_config(&self) -> SerialLineConfig {
+        let divisor = u16::from_le_bytes([self.dll, self.dlm]);
+        let baud_rate = if divisor == 0 { 115_200 } else { 115_200 / u32::from(divisor) };
+        let data_bits = 5 + (self.lcr & 0x03);
+        let stop_bits = if self.lcr & 0x04 != 0 { 2 } else { 1 };
+        let parity = if self.lcr & 0x08 == 0 {
+            SerialParity::None
+        } else {
+            match (self.lcr >> 4) & 0x03 {
+                0 => SerialParity::Odd,
+                1 => SerialParity::Even,
+                2 => SerialParity::Mark,
+                _ => SerialParity::Space,
+            }
+        };
+        SerialLineConfig { baud_rate: baud_rate.max(1), data_bits, stop_bits, parity }
+    }
+
+    fn notify_line_config_if_changed(&mut self) {
+        if self.dlab() || self.on_line_config.is_none() {
+            return;
+        }
+        let cfg = self.line_config();
+        if self.last_line_config == Some(cfg) {
+            return;
+        }
+        self.last_line_config = Some(cfg);
+        if let Some(cb) = &self.on_line_config {
+            cb(cfg);
+        }
+    }
+
     fn write_reg(&mut self, reg: u64, value: u8) {
         match reg {
             RBR_THR_DLL if self.dlab() => self.dll = value,
@@ -178,7 +248,10 @@ impl Inner {
                     self.rx.clear();
                 }
             }
-            LCR => self.lcr = value,
+            LCR => {
+                self.lcr = value;
+                self.notify_line_config_if_changed();
+            }
             // Loopback (MCR bit 4) is not modelled: transmitted bytes still go
             // to the sink.
             MCR => self.mcr = value & MCR_MASK,
