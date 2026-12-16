@@ -1,8 +1,10 @@
 //! USB device abstraction and emulated USB devices (HID tablet in P2;
 //! passthrough and more device classes in P6).
 
+pub mod mass_storage;
 pub mod tablet;
 
+pub use mass_storage::UsbMassStorage;
 pub use tablet::{HID_REPORT_DESCRIPTOR, TABLET_MAX_COORD, UsbTablet};
 
 use std::sync::Arc;

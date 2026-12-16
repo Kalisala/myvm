@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 log.workspace = true
+storage.workspace = true
 thiserror.workspace = true
