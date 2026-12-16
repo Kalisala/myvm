@@ -25,6 +25,10 @@ struct GrabShared {
     #[cfg(windows)]
     swallow_rctrl_up: AtomicBool,
     #[cfg(windows)]
+    swallow_tab_up: AtomicBool,
+    #[cfg(windows)]
+    swallow_esc_up: AtomicBool,
+    #[cfg(windows)]
     sink: Arc<dyn InputSink>,
     #[cfg(windows)]
     on_release: Box<dyn Fn() + Send + Sync>,
@@ -57,6 +61,10 @@ impl KeyboardGrab {
             focused: AtomicBool::new(false),
             #[cfg(windows)]
             swallow_rctrl_up: AtomicBool::new(false),
+            #[cfg(windows)]
+            swallow_tab_up: AtomicBool::new(false),
+            #[cfg(windows)]
+            swallow_esc_up: AtomicBool::new(false),
             #[cfg(windows)]
             sink,
             #[cfg(windows)]
@@ -128,11 +136,14 @@ struct WinHookThread {
 impl WinHookThread {
     fn spawn(shared: Arc<GrabShared>) -> Option<Self> {
         use std::sync::mpsc;
+        use windows::Win32::Foundation::HINSTANCE;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::System::Threading::GetCurrentThreadId;
         use windows::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, GetMessageW, MSG, SetWindowsHookExW, TranslateMessage,
             UnhookWindowsHookEx, WH_KEYBOARD_LL,
         };
+        use windows::core::PCWSTR;
 
         if let Ok(mut slot) = HOOK_STATE.lock() {
             *slot = Some(shared);
@@ -142,14 +153,16 @@ impl WinHookThread {
         let join = std::thread::Builder::new()
             .name("myvm-kbd-hook".into())
             .spawn(move || {
-                // SAFETY: `GetCurrentThreadId` has no preconditions.
+                // SAFETY: `GetCurrentThreadId` and `GetModuleHandleW(NULL)` have no preconditions.
                 let tid = unsafe { GetCurrentThreadId() };
+                let hmod: Option<HINSTANCE> =
+                    unsafe { GetModuleHandleW(PCWSTR::null()) }.ok().map(HINSTANCE::from);
                 // SAFETY: `ll_keyboard_proc` matches `HOOKPROC`, and the hook
                 // is removed before this thread exits.
                 let hook =
-                    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) };
+                    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hmod, 0) };
                 let Ok(hook) = hook else {
-                    log::warn!("failed to install WH_KEYBOARD_LL hook");
+                    log::warn!("failed to install WH_KEYBOARD_LL hook: {:?}", hook.err());
                     let _ = tx.send(None);
                     return;
                 };
@@ -227,42 +240,70 @@ unsafe extern "system" fn ll_keyboard_proc(
     let alt_down = (kbd.flags.0 & LLKHF_ALTDOWN.0) != 0;
     let extended = (kbd.flags.0 & LLKHF_EXTENDED.0) != 0;
 
+    let shared = HOOK_STATE.lock().ok().and_then(|g| g.clone());
+    let Some(shared) = shared else {
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    };
+
     // Right-Ctrl releases grab immediately.
     if vk == u32::from(VK_RCONTROL.0) {
-        let shared = HOOK_STATE.lock().ok().and_then(|g| g.clone());
-        if let Some(shared) = shared {
-            if pressed {
-                shared.grabbed.store(false, Ordering::Release);
-                shared.swallow_rctrl_up.store(true, Ordering::Release);
-                shared.sync_global_active();
-                (shared.on_release)();
-                return LRESULT(1);
-            } else if shared.swallow_rctrl_up.swap(false, Ordering::AcqRel) {
-                return LRESULT(1);
-            }
-        }
-    }
-
-    let intercept = vk == u32::from(VK_LWIN.0)
-        || vk == u32::from(VK_RWIN.0)
-        || (vk == u32::from(VK_TAB.0) && alt_down)
-        || (vk == u32::from(VK_ESCAPE.0)
-            && (alt_down
-                || unsafe { (GetAsyncKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 }));
-
-    if intercept {
-        let shared = HOOK_STATE.lock().ok().and_then(|g| g.clone());
-        if let Some(shared) = shared
-            && shared.grabbed.load(Ordering::Acquire)
-            && shared.focused.load(Ordering::Acquire)
-            && let Some(key) = crate::keymap::from_windows_vk(vk, extended)
-        {
-            shared.sink.send_key(key, pressed);
-            (shared.on_input)();
+        if pressed {
+            shared.grabbed.store(false, Ordering::Release);
+            shared.swallow_rctrl_up.store(true, Ordering::Release);
+            shared.sync_global_active();
+            (shared.on_release)();
+            return LRESULT(1);
+        } else if shared.swallow_rctrl_up.swap(false, Ordering::AcqRel) {
             return LRESULT(1);
         }
     }
 
+    let is_win = vk == u32::from(VK_LWIN.0) || vk == u32::from(VK_RWIN.0);
+    let is_alt_tab = vk == u32::from(VK_TAB.0)
+        && (alt_down || (!pressed && shared.swallow_tab_up.swap(false, Ordering::AcqRel)));
+    let is_sys_esc = vk == u32::from(VK_ESCAPE.0)
+        && (alt_down
+            || unsafe { (GetAsyncKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 }
+            || (!pressed && shared.swallow_esc_up.swap(false, Ordering::AcqRel)));
+
+    if (is_win || is_alt_tab || is_sys_esc)
+        && shared.grabbed.load(Ordering::Acquire)
+        && shared.focused.load(Ordering::Acquire)
+        && let Some(key) = crate::keymap::from_windows_vk(vk, extended)
+    {
+        if pressed {
+            if vk == u32::from(VK_TAB.0) {
+                shared.swallow_tab_up.store(true, Ordering::Release);
+            } else if vk == u32::from(VK_ESCAPE.0) {
+                shared.swallow_esc_up.store(true, Ordering::Release);
+            }
+        }
+        shared.sink.send_key(key, pressed);
+        (shared.on_input)();
+        return LRESULT(1);
+    }
+
     // SAFETY: Pass unintercepted events through to the window's event loop.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+    use devices::input::{KeyCode, MouseButtons};
+
+    struct DummySink;
+    impl InputSink for DummySink {
+        fn send_key(&self, _key: KeyCode, _pressed: bool) {}
+        fn send_mouse_abs(&self, _x: u16, _y: u16, _buttons: MouseButtons, _wheel: i8) {}
+        fn send_mouse_rel(&self, _dx: i16, _dy: i16, _dz: i8, _buttons: MouseButtons) {}
+        fn last_input_at(&self) -> Option<Instant> { None }
+    }
+
+    #[test]
+    fn ll_keyboard_hook_installs_cleanly() {
+        let grab = KeyboardGrab::new(true, Arc::new(DummySink), || {}, || {});
+        assert!(grab.hook_thread.is_some(), "SetWindowsHookExW(WH_KEYBOARD_LL) failed!");
+    }
 }

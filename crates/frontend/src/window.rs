@@ -1,9 +1,10 @@
 //! Host `winit` window event loop wired to the dedicated `wgpu` render thread,
 //! immediate input routing, and Windows keyboard grab.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use devices::input::MouseButtons;
+use devices::input::{KeyCode, MouseButtons};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{
@@ -73,6 +74,7 @@ pub fn run_window(
         render: None,
         grab: None,
         buttons: MouseButtons::default(),
+        pressed_keys: HashSet::new(),
         last_tablet_pos: (16_384, 16_384),
         init_error: None,
     };
@@ -98,6 +100,7 @@ struct VmApp {
     render: Option<RenderThread>,
     grab: Option<KeyboardGrab>,
     buttons: MouseButtons,
+    pressed_keys: HashSet<KeyCode>,
     last_tablet_pos: (u16, u16),
     init_error: Option<FrontendError>,
 }
@@ -114,6 +117,12 @@ impl VmApp {
             " [Click to grab keyboard | F12: HUD]"
         };
         win.set_title(&format!("{}{}", self.config.title, suffix));
+    }
+
+    fn release_all_keys(&mut self) {
+        for key in self.pressed_keys.drain() {
+            self.input.send_key(key, false);
+        }
     }
 
     fn wake_renderer(&self) {
@@ -205,7 +214,10 @@ impl ApplicationHandler<UserEvent> for VmApp {
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::GrabReleased => self.update_title(),
+            UserEvent::GrabReleased => {
+                self.release_all_keys();
+                self.update_title();
+            }
         }
     }
 
@@ -229,8 +241,19 @@ impl ApplicationHandler<UserEvent> for VmApp {
                 }
             }
             WindowEvent::Focused(focused) => {
+                if !focused {
+                    self.release_all_keys();
+                }
                 if let Some(g) = &self.grab {
                     g.set_focused(focused);
+                    if focused {
+                        // Automatically re-grab keyboard when switching back into the VM window
+                        // so Win / Alt+Tab are never split between host and guest.
+                        g.set_grabbed(true);
+                        if let Some(r) = &self.render {
+                            r.shared().set_grabbed(true);
+                        }
+                    }
                 }
                 self.update_title();
             }
@@ -258,12 +281,26 @@ impl ApplicationHandler<UserEvent> for VmApp {
                         if let Some(r) = &self.render {
                             r.shared().set_grabbed(false);
                         }
+                        self.release_all_keys();
                         self.update_title();
                     }
                     return;
                 }
 
+                // When keyboard grab is released (after Right-Ctrl), do not also
+                // forward the Windows/Super key to the guest while the host OS handles it.
+                if matches!(winit_code, WinitKey::SuperLeft | WinitKey::SuperRight)
+                    && self.grab.as_ref().is_some_and(|g| !g.is_grabbed())
+                {
+                    return;
+                }
+
                 if let Some(key) = from_winit(winit_code) {
+                    if pressed {
+                        self.pressed_keys.insert(key);
+                    } else {
+                        self.pressed_keys.remove(&key);
+                    }
                     self.input.send_key(key, pressed);
                     self.wake_renderer();
                 }

@@ -102,7 +102,7 @@ const DEVICE_DESCRIPTOR: [u8; 18] = [
 const HID_DESCRIPTOR: [u8; 9] = [
     9,                                  // bLength
     DESC_HID,                           // bDescriptorType = HID
-    0x01, 0x00,                         // bcdHID = 1.00
+    0x00, 0x01,                         // bcdHID = 1.00 (little-endian 0x0100)
     0x00,                               // bCountryCode
     1,                                  // bNumDescriptors
     DESC_HID_REPORT,                    // bDescriptorType = Report

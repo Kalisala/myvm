@@ -200,8 +200,9 @@ struct Interrupter {
     erstsz: u32,
     erstba: u64,
     erdp: u64,
-    ring_base: u64,
-    ring_size: u32,
+    /// Loaded ERST segments `(ring_base, ring_size)` (up to 16 segments per `ERSTMax = 4`).
+    segments: Vec<(u64, u32)>,
+    seg_idx: usize,
     ring_idx: u32,
     ring_cycle: bool,
 }
@@ -214,8 +215,8 @@ impl Default for Interrupter {
             erstsz: 0,
             erstba: 0,
             erdp: 0,
-            ring_base: 0,
-            ring_size: 0,
+            segments: Vec::new(),
+            seg_idx: 0,
             ring_idx: 0,
             ring_cycle: true,
         }
@@ -284,36 +285,48 @@ impl State {
     }
 
     fn reload_erst(&mut self, ram: &dyn GuestRam) {
+        self.ir0.segments.clear();
+        self.ir0.seg_idx = 0;
+        self.ir0.ring_idx = 0;
+        self.ir0.ring_cycle = true;
         if self.ir0.erstsz == 0 || self.ir0.erstba == 0 {
-            self.ir0.ring_base = 0;
-            self.ir0.ring_size = 0;
             return;
         }
+        let base = self.ir0.erstba & !0x3F;
+        let count = (self.ir0.erstsz as usize).min(16);
         let mut entry = [0u8; 16];
-        if ram.read(self.ir0.erstba & !0x3F, &mut entry) {
-            self.ir0.ring_base = u64::from_le_bytes(entry[0..8].try_into().unwrap()) & !0x3F;
-            self.ir0.ring_size = u32::from_le_bytes(entry[8..12].try_into().unwrap()) & 0xFFFF;
-            self.ir0.ring_idx = 0;
-            self.ir0.ring_cycle = true;
+        for i in 0..count {
+            if !ram.read(base + (i as u64) * 16, &mut entry) {
+                break;
+            }
+            let seg_base = u64::from_le_bytes(entry[0..8].try_into().unwrap()) & !0x3F;
+            let seg_size = u32::from_le_bytes(entry[8..12].try_into().unwrap()) & 0xFFFF;
+            if seg_base != 0 && seg_size != 0 {
+                self.ir0.segments.push((seg_base, seg_size));
+            }
         }
     }
 
     fn push_event(&mut self, ram: &dyn GuestRam, trb: Trb) {
-        if self.ir0.ring_base == 0 || self.ir0.ring_size == 0 {
+        let Some(&(seg_base, seg_size)) = self.ir0.segments.get(self.ir0.seg_idx) else {
             return;
-        }
+        };
         let mut out = trb;
         if self.ir0.ring_cycle {
             out.control |= 1;
         } else {
             out.control &= !1;
         }
-        let addr = self.ir0.ring_base + u64::from(self.ir0.ring_idx) * 16;
+        let addr = seg_base + u64::from(self.ir0.ring_idx) * 16;
         let _ = ram.write(addr, &out.to_bytes());
         self.ir0.ring_idx += 1;
-        if self.ir0.ring_idx >= self.ir0.ring_size {
+        if self.ir0.ring_idx >= seg_size {
             self.ir0.ring_idx = 0;
-            self.ir0.ring_cycle = !self.ir0.ring_cycle;
+            self.ir0.seg_idx += 1;
+            if self.ir0.seg_idx >= self.ir0.segments.len() {
+                self.ir0.seg_idx = 0;
+                self.ir0.ring_cycle = !self.ir0.ring_cycle;
+            }
         }
         self.usbsts |= USBSTS_EINT;
         self.ir0.iman |= IMAN_IP;
@@ -1872,6 +1885,39 @@ mod tests {
         assert_eq!(p5_after & (PORTSC_CCS | PORTSC_PED), 0);
         assert_ne!(p5_after & PORTSC_CSC, 0);
         assert_eq!(ram.read_trb(evt_ring + 6 * 16).trb_type(), TRB_EVT_PORT_STATUS_CHANGE);
+    }
+
+    #[test]
+    fn xhci_event_ring_advances_across_multiple_erst_segments_and_toggles_cycle() {
+        let ram = VecRam::new(0x4000);
+        let erstba = 0x1000u64;
+        let seg0 = 0x2000u64;
+        let seg1 = 0x3000u64;
+
+        // 2 ERST segments of 2 TRBs each (mirrors Linux xhci_hcd's multi-segment ERST).
+        ram.write_bytes(erstba, &seg0.to_le_bytes());
+        ram.write_bytes(erstba + 8, &2u32.to_le_bytes());
+        ram.write_bytes(erstba + 16, &seg1.to_le_bytes());
+        ram.write_bytes(erstba + 24, &2u32.to_le_bytes());
+
+        let mut st = State::new();
+        st.ir0.erstsz = 2;
+        st.ir0.erstba = erstba;
+        st.reload_erst(&*ram);
+
+        // Push 5 events: [0, 1] -> seg0 (cyc=1), [2, 3] -> seg1 (cyc=1), [4] -> seg0[0] (cyc=0).
+        for i in 0..5u64 {
+            st.push_event(&*ram, Trb { param: 0xAA00 + i, status: 0, control: TRB_EVT_CMD_COMPLETION << 10 });
+        }
+
+        assert_eq!(ram.read_trb(seg0).param, 0xAA04);
+        assert!(!ram.read_trb(seg0).cycle(), "wrapped to seg0 with toggled cycle=false");
+        assert_eq!(ram.read_trb(seg0 + 16).param, 0xAA01);
+        assert!(ram.read_trb(seg0 + 16).cycle());
+        assert_eq!(ram.read_trb(seg1).param, 0xAA02);
+        assert!(ram.read_trb(seg1).cycle());
+        assert_eq!(ram.read_trb(seg1 + 16).param, 0xAA03);
+        assert!(ram.read_trb(seg1 + 16).cycle());
     }
 
     #[test]
