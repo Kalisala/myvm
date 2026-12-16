@@ -55,7 +55,7 @@ try {
         }
     }
 
-    foreach ($bin in @("myvm.exe", "myvm-img.exe")) {
+    foreach ($bin in @("myvm.exe", "myvmw.exe", "myvm-img.exe")) {
         $binPath = Join-Path $TargetBinDir $bin
         if (-not (Test-Path $binPath)) {
             throw "Release binary not found at '$binPath'. Run 'cargo build --release -p myvm -p myvm-img' first or pass -Build."

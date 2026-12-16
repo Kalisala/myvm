@@ -473,12 +473,20 @@ pub fn build_boot_args(entry: &VmEntry, gui: bool) -> Vec<String> {
 pub fn spawn_vm_process(entry: &VmEntry, gui: bool) -> io::Result<u32> {
     let exe = std::env::current_exe()?;
     let args = build_boot_args(entry, gui);
-    let child = Command::new(exe)
-        .args(&args)
+    let mut cmd = Command::new(exe);
+    cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    // `myvm.exe` is a console program: when the manager itself runs without a console (started
+    // via `myvmw.exe`), Windows would give every VM process its own black console window.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let child = cmd.spawn()?;
     Ok(child.id())
 }
 

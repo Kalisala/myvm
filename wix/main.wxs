@@ -42,6 +42,14 @@
                     Id="MyVmExe"
                     Name="myvm.exe"
                     Source="$(var.CargoTargetBinDir)\myvm.exe"
+                    KeyPath="yes" />
+            </Component>
+            <Component Id="LauncherExecutable" Guid="*">
+                <!-- Windowless launcher: shortcuts use it so no console window appears. -->
+                <File
+                    Id="MyVmwExe"
+                    Name="myvmw.exe"
+                    Source="$(var.CargoTargetBinDir)\myvmw.exe"
                     KeyPath="yes">
                     <Shortcut
                         Id="StartMenuShortcut"
@@ -80,7 +88,7 @@
                     Id="DesktopShortcutLink"
                     Name="MyVM"
                     Description="Virtual machine manager"
-                    Target="[APPLICATIONFOLDER]myvm.exe"
+                    Target="[APPLICATIONFOLDER]myvmw.exe"
                     WorkingDirectory="APPLICATIONFOLDER"
                     Icon="MyVM.exe" />
                 <RegistryValue
