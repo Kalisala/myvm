@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/hv", "crates/devices", "crates/machine", "crates/usb", "crates/frontend", "apps/myvm"]
+members = ["crates/hv", "crates/devices", "crates/machine", "crates/usb", "crates/frontend", "crates/storage", "apps/myvm"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,7 @@ devices = { path = "crates/devices" }
 machine = { path = "crates/machine" }
 usb = { path = "crates/usb" }
 frontend = { path = "crates/frontend" }
+storage = { path = "crates/storage" }
 thiserror = "2"
 log = "0.4"
 memmap2 = "0.9"
