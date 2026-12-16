@@ -1,8 +1,15 @@
-//! MyVM command-line entry point.
+//! MyVM command-line and desktop GUI entry point.
 //!
-//! - `myvm caps`                    report whether a hypervisor backend is usable
-//! - `myvm hello [--stats]`         boot the built-in real-mode test guest
-//! - `myvm boot --firmware <dir> …` boot OVMF on the PC platform (see `boot --help`)
+//! - `myvm` / `myvm manager [--dir <vms-dir>]`     launch the egui VM Manager & Wizard
+//! - `myvm vm list | create | delete …`            manage TOML VM definitions
+//! - `myvm run <name|vm.toml> [--gui|--headless]`  launch a managed VM (isolated process or foreground)
+//! - `myvm snapshot list|create|restore|delete …`  manage VM disk + NVRAM snapshots
+//! - `myvm ctl <vm> status|swap-iso|eject-iso|usb-attach|usb-detach|reset|stop`
+//! - `myvm caps`                                   report whether a hypervisor backend is usable
+//! - `myvm hello [--stats]`                        boot the built-in real-mode test guest
+//! - `myvm disk create <path> <size>`              create a virtual disk (.raw/.qcow2/.vhdx)
+//! - `myvm usb list` / `myvm serial list`          enumerate host USB & COM devices
+//! - `myvm boot --firmware <dir> …`                boot OVMF directly on the PC platform
 //!
 //! Logging goes to stderr through `env_logger`; set `RUST_LOG` (for example
 //! `RUST_LOG=devices=trace` to see unmapped port and MMIO accesses).
@@ -11,10 +18,24 @@ mod boot;
 mod console;
 #[cfg(windows)]
 mod gui;
+mod ipc;
+mod manager;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
+use machine::vm_config::{
+    CreateVmParams, GuestPreset, create_vm_in, default_vms_dir, delete_vm_dir, detect_firmware_dir,
+    list_vms_in, resolve_vm_entry,
+};
+use storage::{DiskFormat, create_snapshot, delete_snapshot, list_snapshots, restore_snapshot};
+
 const USAGE: &str = "usage:
+  myvm [manager [--dir <vms-dir>]]       open the desktop VM Manager & Wizard
+  myvm vm list | create | delete ...     manage VM definitions (vm.toml)
+  myvm run <name|vm.toml> [--headless]   boot a managed VM (GUI by default)
+  myvm snapshot list|create|restore|delete <vm> ...
+  myvm ctl <vm> status|swap-iso|eject-iso|usb-attach|usb-detach|reset|stop
   myvm caps
   myvm hello [--stats]
   myvm disk create <path> <size>         create a virtual disk (.raw/.qcow2/.vhdx, e.g. 4G)
@@ -25,11 +46,23 @@ const USAGE: &str = "usage:
 fn main() -> ExitCode {
     env_logger::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("boot") => boot::run(&args[1..]),
-        Some("disk") => disk_cmd(&args[1..]),
-        Some("usb") => usb_cmd(&args[1..]),
-        Some("serial") => serial_cmd(&args[1..]),
+    if args.is_empty() {
+        return run_manager_cmd(&[]);
+    }
+    match args[0].as_str() {
+        "manager" => run_manager_cmd(&args[1..]),
+        "vm" => vm_cmd(&args[1..]),
+        "run" => run_vm_cmd(&args[1..]),
+        "snapshot" => snapshot_cmd(&args[1..]),
+        "ctl" => ctl_cmd(&args[1..]),
+        "boot" => boot::run(&args[1..]),
+        "disk" => disk_cmd(&args[1..]),
+        "usb" => usb_cmd(&args[1..]),
+        "serial" => serial_cmd(&args[1..]),
+        "-h" | "--help" | "help" => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
         _ => match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
             ["caps"] => caps(),
             ["hello"] => hello(false),
@@ -39,6 +72,438 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+    }
+}
+
+fn run_manager_cmd(args: &[String]) -> ExitCode {
+    let vms_dir = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] => None,
+        ["--dir", dir] => Some(PathBuf::from(dir)),
+        _ => {
+            eprintln!("usage: myvm manager [--dir <vms-dir>]");
+            return ExitCode::from(2);
+        }
+    };
+    match manager::run_manager(vms_dir) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("{msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn vm_cmd(args: &[String]) -> ExitCode {
+    let vms_dir = default_vms_dir();
+    let strs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match strs.as_slice() {
+        ["list"] => match list_vms_in(&vms_dir) {
+            Ok(vms) => {
+                if vms.is_empty() {
+                    println!("no VMs in {} (use `myvm vm create <name>` or `myvm manager`)", vms_dir.display());
+                    return ExitCode::SUCCESS;
+                }
+                println!("{:<18} {:<10} {:<6} {:<10} PATH", "NAME", "STATE", "VCPUS", "RAM");
+                for vm in &vms {
+                    let state = if ipc::query_status(&vm.run_state_path()).is_some() {
+                        "running"
+                    } else {
+                        "stopped"
+                    };
+                    println!(
+                        "{:<18} {:<10} {:<6} {:<10} {}",
+                        vm.def.name,
+                        state,
+                        vm.def.vcpus,
+                        format!("{} MiB", vm.def.ram_mib),
+                        vm.dir.display()
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("vm list: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        ["create", name, rest @ ..] => {
+            let mut preset = GuestPreset::Linux;
+            let mut firmware = detect_firmware_dir();
+            let mut vcpus: Option<u32> = None;
+            let mut ram_mib: Option<u64> = None;
+            let mut disk_bytes: u64 = 16 << 30;
+            let mut disk_format = DiskFormat::Qcow2;
+            let mut iso: Option<PathBuf> = None;
+
+            let mut it = rest.iter();
+            while let Some(&flag) = it.next() {
+                let Some(&val) = it.next() else {
+                    eprintln!("vm create: {flag} needs a value");
+                    return ExitCode::from(2);
+                };
+                match flag {
+                    "--preset" => {
+                        preset = match val.to_ascii_lowercase().as_str() {
+                            "linux" => GuestPreset::Linux,
+                            "windows" | "windows11" | "win11" => GuestPreset::Windows11,
+                            "custom" => GuestPreset::Custom,
+                            other => {
+                                eprintln!("vm create: unknown preset '{other}' (use linux|windows11|custom)");
+                                return ExitCode::from(2);
+                            }
+                        };
+                    }
+                    "--firmware" => firmware = PathBuf::from(val),
+                    "--vcpus" => match val.parse::<u32>() {
+                        Ok(n) if (1..=255).contains(&n) => vcpus = Some(n),
+                        _ => {
+                            eprintln!("vm create: invalid --vcpus '{val}'");
+                            return ExitCode::from(2);
+                        }
+                    },
+                    "--ram" => match boot::parse_size(val) {
+                        Ok(bytes) => ram_mib = Some((bytes >> 20).max(128)),
+                        Err(e) => {
+                            eprintln!("vm create --ram: {e}");
+                            return ExitCode::from(2);
+                        }
+                    },
+                    "--disk-size" => match boot::parse_size(val) {
+                        Ok(bytes) => disk_bytes = bytes,
+                        Err(e) => {
+                            eprintln!("vm create --disk-size: {e}");
+                            return ExitCode::from(2);
+                        }
+                    },
+                    "--format" => {
+                        disk_format = match val.to_ascii_lowercase().as_str() {
+                            "qcow2" => DiskFormat::Qcow2,
+                            "vhdx" => DiskFormat::Vhdx,
+                            "raw" => DiskFormat::Raw,
+                            other => {
+                                eprintln!("vm create: unknown format '{other}' (use qcow2|vhdx|raw)");
+                                return ExitCode::from(2);
+                            }
+                        };
+                    }
+                    "--iso" => iso = Some(PathBuf::from(val)),
+                    other => {
+                        eprintln!("vm create: unknown option '{other}'");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let defaults = machine::vm_config::VmDefinition::for_preset(*name, preset, firmware.clone());
+            let params = CreateVmParams {
+                name: (*name).to_owned(),
+                preset,
+                firmware,
+                vcpus: vcpus.unwrap_or(defaults.vcpus),
+                ram_mib: ram_mib.unwrap_or(defaults.ram_mib),
+                disk_bytes,
+                disk_format,
+                iso,
+                net: true,
+                audio: true,
+                hyperv: defaults.hyperv,
+                tpm: defaults.tpm,
+            };
+            match create_vm_in(&vms_dir, &params) {
+                Ok(entry) => {
+                    println!(
+                        "created VM '{}' ({} vCPU, {} MiB RAM) at {}",
+                        entry.def.name,
+                        entry.def.vcpus,
+                        entry.def.ram_mib,
+                        entry.config_path.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("vm create: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        ["delete", name] => match resolve_vm_entry(&vms_dir, name) {
+            Ok(entry) => {
+                if ipc::query_status(&entry.run_state_path()).is_some() {
+                    eprintln!("vm delete: '{}' is currently running; stop it first", entry.def.name);
+                    return ExitCode::FAILURE;
+                }
+                match delete_vm_dir(&entry) {
+                    Ok(()) => {
+                        println!("deleted VM '{}'", entry.def.name);
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("vm delete: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("vm delete: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        _ => {
+            eprintln!(
+                "usage:
+  myvm vm list
+  myvm vm create <name> [--preset linux|windows11|custom] [--vcpus N] [--ram 2G] [--disk-size 16G] [--format qcow2|vhdx|raw] [--iso <file>] [--firmware <dir>]
+  myvm vm delete <name>"
+            );
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_vm_cmd(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        eprintln!("usage: myvm run <name|vm.toml> [--headless] [--detach] [extra boot flags...]");
+        return ExitCode::from(2);
+    }
+    let vms_dir = default_vms_dir();
+    let entry = match resolve_vm_entry(&vms_dir, &args[0]) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("run '{}': {e}", args[0]);
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut gui = true;
+    let mut detach = false;
+    let mut extra = Vec::new();
+    for arg in &args[1..] {
+        match arg.as_str() {
+            "--headless" => gui = false,
+            "--gui" => gui = true,
+            "--detach" => detach = true,
+            _ => extra.push(arg.clone()),
+        }
+    }
+    if detach {
+        match ipc::spawn_vm_process(&entry, gui) {
+            Ok(pid) => {
+                println!("started VM '{}' in background process (PID {pid})", entry.def.name);
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("run --detach: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    } else {
+        let mut boot_args = ipc::build_boot_args(&entry, gui);
+        // Strip leading `"boot"` element before calling `boot::run` directly.
+        boot_args.remove(0);
+        boot_args.extend(extra);
+        boot::run(&boot_args)
+    }
+}
+
+fn snapshot_cmd(args: &[String]) -> ExitCode {
+    let vms_dir = default_vms_dir();
+    let strs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match strs.as_slice() {
+        ["list", vm_ref] => match resolve_vm_entry(&vms_dir, vm_ref) {
+            Ok(entry) => match list_snapshots(&entry.snapshots_dir()) {
+                Ok(snaps) => {
+                    if snaps.is_empty() {
+                        println!("no snapshots for VM '{}'", entry.def.name);
+                        return ExitCode::SUCCESS;
+                    }
+                    println!("{:<20} {:<12} {:<6} DESCRIPTION", "NAME", "SIZE", "VARS");
+                    for s in &snaps {
+                        println!(
+                            "{:<20} {:<12} {:<6} {}",
+                            s.meta.name,
+                            format!("{:.2} MiB", s.meta.disk_bytes as f64 / (1024.0 * 1024.0)),
+                            if s.meta.has_vars { "yes" } else { "no" },
+                            if s.meta.description.is_empty() { "-" } else { &s.meta.description },
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("snapshot list: {e}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(e) => {
+                eprintln!("snapshot list: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        ["create", vm_ref, snap_name, rest @ ..] => {
+            let desc = match rest {
+                [] => "",
+                ["--desc", d] => d,
+                _ => {
+                    eprintln!("usage: myvm snapshot create <vm> <snap-name> [--desc <text>]");
+                    return ExitCode::from(2);
+                }
+            };
+            let entry = match resolve_vm_entry(&vms_dir, vm_ref) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("snapshot create: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if ipc::query_status(&entry.run_state_path()).is_some() {
+                eprintln!("snapshot create: stop VM '{}' first", entry.def.name);
+                return ExitCode::FAILURE;
+            }
+            let Some(disk) = entry.resolved_disk() else {
+                eprintln!("snapshot create: VM '{}' has no disk configured", entry.def.name);
+                return ExitCode::FAILURE;
+            };
+            let vars = entry.resolved_vars();
+            match create_snapshot(&entry.snapshots_dir(), snap_name, desc, &disk, vars.as_deref()) {
+                Ok(s) => {
+                    println!(
+                        "created snapshot '{}' for '{}' ({:.2} MiB)",
+                        s.meta.name,
+                        entry.def.name,
+                        s.meta.disk_bytes as f64 / (1024.0 * 1024.0)
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("snapshot create: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        ["restore", vm_ref, snap_name] => {
+            let entry = match resolve_vm_entry(&vms_dir, vm_ref) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("snapshot restore: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if ipc::query_status(&entry.run_state_path()).is_some() {
+                eprintln!("snapshot restore: stop VM '{}' first", entry.def.name);
+                return ExitCode::FAILURE;
+            }
+            let Some(disk) = entry.resolved_disk() else {
+                eprintln!("snapshot restore: VM '{}' has no disk configured", entry.def.name);
+                return ExitCode::FAILURE;
+            };
+            let vars = entry.resolved_vars();
+            match restore_snapshot(&entry.snapshots_dir(), snap_name, &disk, vars.as_deref()) {
+                Ok(meta) => {
+                    println!("restored snapshot '{}' for '{}'", meta.name, entry.def.name);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("snapshot restore: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        ["delete", vm_ref, snap_name] => match resolve_vm_entry(&vms_dir, vm_ref) {
+            Ok(entry) => match delete_snapshot(&entry.snapshots_dir(), snap_name) {
+                Ok(()) => {
+                    println!("deleted snapshot '{snap_name}' for '{}'", entry.def.name);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("snapshot delete: {e}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(e) => {
+                eprintln!("snapshot delete: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        _ => {
+            eprintln!(
+                "usage:
+  myvm snapshot list <vm>
+  myvm snapshot create <vm> <snap-name> [--desc <text>]
+  myvm snapshot restore <vm> <snap-name>
+  myvm snapshot delete <vm> <snap-name>"
+            );
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn ctl_cmd(args: &[String]) -> ExitCode {
+    let vms_dir = default_vms_dir();
+    let strs: Vec<&str> = args.iter().map(String::as_str).collect();
+    if strs.len() < 2 {
+        eprintln!(
+            "usage: myvm ctl <vm|state.json> status|swap-iso <iso>|eject-iso|usb-attach <VID:PID>|usb-detach <port>|reset|stop"
+        );
+        return ExitCode::from(2);
+    }
+    let state_path = {
+        let p = PathBuf::from(strs[0]);
+        if p.is_file() {
+            p
+        } else {
+            match resolve_vm_entry(&vms_dir, strs[0]) {
+                Ok(entry) => entry.run_state_path(),
+                Err(e) => {
+                    eprintln!("ctl '{}': {e}", strs[0]);
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    };
+    let req = match &strs[1..] {
+        ["status"] => ipc::IpcRequest::Status,
+        ["swap-iso", iso] => ipc::IpcRequest::SwapIso { path: Some((*iso).to_owned()) },
+        ["eject-iso"] => ipc::IpcRequest::SwapIso { path: None },
+        ["usb-attach", filter] => ipc::IpcRequest::AttachUsb { filter: (*filter).to_owned() },
+        ["usb-detach", port] => match port.parse::<u8>() {
+            Ok(p) => ipc::IpcRequest::DetachUsb { port: p },
+            Err(_) => {
+                eprintln!("ctl usb-detach: invalid port '{port}'");
+                return ExitCode::from(2);
+            }
+        },
+        ["reset"] => ipc::IpcRequest::Reset,
+        ["stop"] => ipc::IpcRequest::Stop,
+        _ => {
+            eprintln!("unknown ctl command: {:?}", &strs[1..]);
+            return ExitCode::from(2);
+        }
+    };
+    match ipc::send_request(&state_path, &req) {
+        Ok(ipc::IpcResponse::Status(st)) => {
+            println!(
+                "vm={} pid={} vcpus={} ram={}MiB uptime={}s exits={} ({:.0}/s) iso={} usb={:?}",
+                st.vm_name,
+                st.pid,
+                st.vcpus,
+                st.ram_bytes >> 20,
+                st.uptime_secs,
+                st.total_exits,
+                st.exits_per_sec,
+                st.iso_path.as_deref().unwrap_or("none"),
+                st.usb_devices,
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(ipc::IpcResponse::Ok { message }) => {
+            println!("{message}");
+            ExitCode::SUCCESS
+        }
+        Ok(ipc::IpcResponse::Error { message }) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("ctl: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -218,8 +683,24 @@ fn hello(show_stats: bool) -> ExitCode {
 
 #[cfg(not(windows))]
 fn caps() -> ExitCode {
-    println!("no hypervisor backend for this host yet (KVM is planned)");
-    ExitCode::FAILURE
+    #[cfg(target_os = "linux")]
+    {
+        match hv::kvm::Kvm::new() {
+            Ok(_) => {
+                println!("KVM: available (/dev/kvm)");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                println!("KVM is not usable: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        println!("no hypervisor backend for this host");
+        ExitCode::FAILURE
+    }
 }
 
 #[cfg(not(windows))]

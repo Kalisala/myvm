@@ -17,6 +17,8 @@ use crate::console::{ConsoleRawGuard, INTERACTIVE_HINT, StdinForwarder};
 #[cfg(windows)]
 use crate::gui::GuiBridge;
 #[cfg(windows)]
+use crate::ipc::IpcServer;
+#[cfg(windows)]
 use machine::StatsSnapshot;
 #[cfg(windows)]
 use machine::pc::{Firmware, PcConfig, PcIo, PcMachine, PcOutcome, PcStorage, stop_channel};
@@ -48,6 +50,8 @@ options:
   --no-large-pages      do not try large pages for guest RAM
   --no-hyperv           disable Hyper-V CPUID/MSR enlightenments
   --no-tpm              disable the TPM 2.0 CRB device and ACPI TPM2 table
+  --ipc-state <file>    enable live IPC control server and write PID/port descriptor to <file>
+  --vm-name <name>      display name shown in the GUI title bar and IPC status
   RUST_LOG=trace        device trace logs (unmapped port and MMIO accesses) on stderr";
 
 /// Serial output is flushed at least this often while the guest writes.
@@ -82,6 +86,8 @@ pub struct Options {
     pub large_pages: bool,
     pub hyperv: bool,
     pub tpm: bool,
+    pub ipc_state: Option<PathBuf>,
+    pub vm_name: Option<String>,
 }
 
 impl Options {
@@ -146,6 +152,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut large_pages = true;
     let mut hyperv = true;
     let mut tpm = true;
+    let mut ipc_state = None;
+    let mut vm_name = None;
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -199,6 +207,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--no-large-pages" => large_pages = false,
             "--no-hyperv" => hyperv = false,
             "--no-tpm" => tpm = false,
+            "--ipc-state" => ipc_state = Some(PathBuf::from(value()?)),
+            "--vm-name" => vm_name = Some(value()?),
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -248,6 +258,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         large_pages,
         hyperv,
         tpm,
+        ipc_state,
+        vm_name,
     })
 }
 
@@ -359,6 +371,7 @@ fn boot(opts: &Options) -> ExitCode {
         com2: opts.com2.clone(),
         net: opts.net,
         audio: opts.audio,
+        attach_ahci: opts.ipc_state.is_some(),
         ..PcStorage::default()
     };
     if let Some(disk_path) = &opts.disk {
@@ -414,8 +427,23 @@ fn boot(opts: &Options) -> ExitCode {
     let interactive = opts.resolve_interactive(io::stdin().is_terminal());
     let timeout = opts.resolve_timeout(interactive);
 
+    let ipc_server = match &opts.ipc_state {
+        Some(path) => {
+            let name = opts.vm_name.clone().unwrap_or_else(|| "MyVM".to_owned());
+            let initial_iso = opts.iso.as_ref().map(|p| p.display().to_string());
+            match IpcServer::start(path.clone(), name, opts.vcpus, opts.ram_bytes, initial_iso) {
+                Ok(srv) => Some(Arc::new(srv)),
+                Err(e) => {
+                    eprintln!("--ipc-state {}: {e}", path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        None => None,
+    };
+
     if opts.gui {
-        return boot_gui(hv, opts, firmware, storage, interactive, timeout);
+        return boot_gui(hv, opts, firmware, storage, interactive, timeout, ipc_server);
     }
 
     let stdin_forwarder = if interactive {
@@ -434,6 +462,7 @@ fn boot(opts: &Options) -> ExitCode {
         timeout,
         stdin_forwarder.as_ref(),
         None,
+        ipc_server.as_deref(),
     )
 }
 
@@ -445,10 +474,15 @@ fn boot_gui(
     storage: PcStorage,
     interactive: bool,
     timeout: Option<Duration>,
+    ipc_server: Option<Arc<IpcServer>>,
 ) -> ExitCode {
     let bridge = GuiBridge::new(1280, 800);
     let vm_bridge = Arc::clone(&bridge);
     let opts_owned = opts.clone();
+    let title = match &opts.vm_name {
+        Some(name) => format!("MyVM — {name}"),
+        None => "MyVM".to_string(),
+    };
 
     let vm_thread = std::thread::Builder::new()
         .name("myvm-vm".into())
@@ -468,12 +502,13 @@ fn boot_gui(
                 timeout,
                 stdin_forwarder.as_ref(),
                 Some(&vm_bridge),
+                ipc_server.as_deref(),
             )
         })
         .expect("spawn VM thread");
 
     let window_cfg = frontend::WindowConfig {
-        title: "MyVM".to_string(),
+        title,
         initial_width: 1280,
         initial_height: 800,
         start_grabbed: true,
@@ -511,13 +546,14 @@ fn run_boot_loop(
     timeout: Option<Duration>,
     stdin_forwarder: Option<&StdinForwarder>,
     gui: Option<&GuiBridge>,
+    ipc: Option<&IpcServer>,
 ) -> ExitCode {
     let mut restarts = 0u32;
     loop {
         if gui.is_some_and(GuiBridge::is_closed) {
             return ExitCode::SUCCESS;
         }
-        let attempt = match boot_once(hv, opts, firmware, storage, interactive, timeout, stdin_forwarder, gui) {
+        let attempt = match boot_once(hv, opts, firmware, storage, interactive, timeout, stdin_forwarder, gui, ipc) {
             Ok(a) => a,
             Err(msg) => {
                 eprintln!("boot failed: {msg}");
@@ -539,7 +575,7 @@ fn run_boot_loop(
             eprintln!("guest reset; booting again ({restarts} of {})", opts.max_restarts);
             continue;
         }
-        return finish(opts, interactive || gui.is_some(), &attempt);
+        return finish(opts, interactive || gui.is_some() || ipc.is_some(), &attempt);
     }
 }
 
@@ -574,6 +610,7 @@ fn boot_once(
     timeout: Option<Duration>,
     stdin: Option<&StdinForwarder>,
     gui: Option<&GuiBridge>,
+    ipc: Option<&IpcServer>,
 ) -> Result<Attempt, String> {
     let (stop, events) = stop_channel();
     let matched = Arc::new(OnceLock::new());
@@ -605,10 +642,19 @@ fn boot_once(
     };
     let stop_for_stdin = stop.clone();
     let stop_for_gui = stop.clone();
+    let stop_for_ipc = stop.clone();
     let mut pc = PcMachine::new_with_storage(hv, config, firmware, io, storage.clone(), stop, events)
         .map_err(|e| e.to_string())?;
     if let Some(stdin) = stdin {
         stdin.set_target(Arc::downgrade(pc.serial()), stop_for_stdin);
+    }
+    if let Some(ipc) = ipc {
+        ipc.attach(
+            pc.ahci().cloned(),
+            Arc::clone(pc.xhci()),
+            Arc::clone(pc.stats()),
+            stop_for_ipc,
+        );
     }
     if let Some(gui) = gui {
         gui.attach(
@@ -624,6 +670,9 @@ fn boot_once(
     let run_result = pc.run(timeout);
     if let Some(gui) = gui {
         gui.detach();
+    }
+    if let Some(ipc) = ipc {
+        ipc.detach();
     }
     if let Some(stdin) = stdin {
         stdin.clear_target();

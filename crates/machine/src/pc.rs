@@ -109,6 +109,9 @@ pub struct PcStorage {
     pub disk: Option<Arc<dyn BlockBackend>>,
     /// Optical disc / ISO image attached to the ICH9 AHCI ATAPI CD-ROM (`00:1F.2`, Port 0).
     pub cdrom: Option<Arc<dyn BlockBackend>>,
+    /// Attach the ICH9 AHCI ATAPI controller even when `cdrom` is `None`, so
+    /// an ISO can be hot-inserted later via [`PcMachine::swap_iso`].
+    pub attach_ahci: bool,
     /// Extra USB devices (host passthrough or virtual USB mass storage) attached to
     /// free xHCI root hub ports according to their speed.
     pub usb_devices: Vec<Arc<dyn usb::UsbDevice>>,
@@ -550,20 +553,19 @@ where
         };
 
         // Optional ICH9 AHCI SATA controller at 00:1F.2 (INTA -> GSI 16 + ((31 + 0) % 8) = 23, plus 64-bit MSI).
-        let ahci = match storage.cdrom {
-            Some(cdrom) => {
-                let ahci_irq: Arc<dyn IrqLine> = Arc::new(ChipLine::new(Arc::clone(&ioapic_chip), 23));
-                Some(Ahci::new(
-                    Arc::clone(&bus),
-                    &root,
-                    AHCI_PCI_ADDRESS,
-                    Arc::clone(&ram),
-                    ahci_irq,
-                    Some(Arc::clone(&msi_sink)),
-                    Some(cdrom),
-                )?)
-            }
-            None => None,
+        let ahci = if storage.cdrom.is_some() || storage.attach_ahci {
+            let ahci_irq: Arc<dyn IrqLine> = Arc::new(ChipLine::new(Arc::clone(&ioapic_chip), 23));
+            Some(Ahci::new(
+                Arc::clone(&bus),
+                &root,
+                AHCI_PCI_ADDRESS,
+                Arc::clone(&ram),
+                ahci_irq,
+                Some(Arc::clone(&msi_sink)),
+                storage.cdrom,
+            )?)
+        } else {
+            None
         };
 
         Ich9Lpc::new(Arc::clone(&bus), &root, pm)?;
