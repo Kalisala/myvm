@@ -14,7 +14,7 @@ arc-swap = "1"
 serialport = { version = "4", default-features = false }
 smoltcp = { version = "0.12", default-features = false, features = [
     "std",
-    "medium-ethernet",
+    "medium-ip",
     "proto-ipv4",
     "socket-tcp",
 ] }
