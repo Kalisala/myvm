@@ -11,8 +11,8 @@ use usb::{ControlResult, SetupPacket, UsbDevice};
 
 use crate::irq::IrqLine;
 use crate::pci::{
-    BarKind, BarSpec, ConfigSpace, Header, PciAddress, PciDevice, PciError, PciRoot, Region,
-    Type0Function,
+    BarKind, BarSpec, ConfigSpace, Header, MsiSink, PciAddress, PciDevice, PciError, PciInterrupt,
+    PciRoot, Region, Type0Function,
 };
 use crate::{Bus, GuestRam, MmioDevice};
 
@@ -905,7 +905,7 @@ fn write_ctx(ram: &dyn GuestRam, gpa: u64, ctx: &[u32; 8]) -> bool {
 struct XhciMmio {
     state: Mutex<State>,
     ram: Arc<dyn GuestRam>,
-    irq: Arc<dyn IrqLine>,
+    irq: PciInterrupt,
 }
 
 impl XhciMmio {
@@ -988,6 +988,7 @@ impl Xhci {
         addr: PciAddress,
         ram: Arc<dyn GuestRam>,
         irq: Arc<dyn IrqLine>,
+        msi_sink: Option<MsiSink>,
     ) -> Result<Arc<Self>, PciError> {
         let mut config = ConfigSpace::new(&Header {
             vendor_id: VENDOR_ID,
@@ -998,20 +999,26 @@ impl Xhci {
             subsystem_id: SUBSYSTEM_ID,
             multifunction: false,
         });
-        // Interrupt Pin (0x3D) = 1 (INTA).
-        config.define_register(0x3D, 1, 1, 0);
+        config.set_interrupt_pin(1); // INTA
         config
             .define_bar(
                 0,
                 BarSpec { kind: BarKind::Mem64, size: BAR0_SIZE, prefetchable: false },
             )
             .expect("valid xHCI BAR0 spec");
+        let msi_off = config.add_msi_capability().expect("MSI cap fits");
 
-        let mmio = Arc::new(XhciMmio { state: Mutex::new(State::new()), ram, irq });
+        let mmio = Arc::new(XhciMmio {
+            state: Mutex::new(State::new()),
+            ram,
+            irq: PciInterrupt::new(irq, msi_sink),
+        });
         let mut func = Type0Function::new(bus, config);
         func.bind_bar(0, Region::Mmio(Arc::clone(&mmio) as Arc<dyn MmioDevice>))
             .expect("bind xHCI BAR0");
-        root.attach(addr, Arc::new(func) as Arc<dyn PciDevice>)?;
+        let func = Arc::new(func);
+        mmio.irq.bind_msi(&func, msi_off);
+        root.attach(addr, func as Arc<dyn PciDevice>)?;
         Ok(Arc::new(Self { mmio }))
     }
 
@@ -1133,6 +1140,7 @@ mod tests {
             DEFAULT_ADDRESS,
             Arc::clone(&ram) as Arc<dyn GuestRam>,
             Arc::clone(&irq) as Arc<dyn IrqLine>,
+            None,
         )
         .unwrap();
         let tablet = UsbTablet::new();

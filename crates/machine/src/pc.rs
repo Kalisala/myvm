@@ -28,9 +28,10 @@ use devices::time::{Clock, TimerQueue};
 use devices::{
     AHCI_PCI_ADDRESS, AcpiPm, Ahci, BOCHS_DEFAULT_VRAM_SIZE, BOCHS_PCI_ADDRESS, BochsDisplay, Bus, COM1_BASE,
     COM1_LEN, DEBUGCON_PORT, DebugCon, FW_CFG_BASE, FW_CFG_LEN, FwCfgBuilder, GuestMemoryMapper, GuestRam,
-    HostClock, HPET_BASE, HPET_LEN, Hpet, HpetIrqs, I8042, I8042_CMD_PORT, I8042_DATA_PORT, INT_ROUTE_PINS,
-    IOAPIC_BASE, IOAPIC_MMIO_LEN, IoApic, NVME_PCI_ADDRESS, Nvme, Pic, PicPort, PioDevice, ResetControl,
-    SYSTEM_CONTROL_A_PORT, Serial16550, SleepState, TimerThread, XHCI_PCI_ADDRESS, Xhci,
+    HostClock, HPET_BASE, HPET_LEN, Hpet, HpetIrqs, HyperV, I8042, I8042_CMD_PORT, I8042_DATA_PORT,
+    INT_ROUTE_PINS, IOAPIC_BASE, IOAPIC_MMIO_LEN, IoApic, NVME_PCI_ADDRESS, Nvme, Pic, PicPort, PioDevice,
+    ResetControl, SYSTEM_CONTROL_A_PORT, Serial16550, SleepState, TPM_CRB_BASE, TPM_CRB_LEN, TimerThread,
+    TpmCrb, XHCI_PCI_ADDRESS, Xhci,
 };
 use hv::{
     Hypervisor, InterruptRequest, MemFlags, SpecialRegs, StandardRegs, Vcpu, VcpuExit, Vm, VmConfig,
@@ -83,6 +84,12 @@ pub struct PcConfig {
     pub vcpus: u32,
     /// Try large pages for guest RAM (falls back silently).
     pub large_pages: bool,
+    /// Expose Hyper-V enlightenments (CPUID `0x4000_0000..=0x4000_0005`, Reference
+    /// TSC page, SynIC/STIMERs, Relaxed Timing, Guest Crash MSRs).
+    pub hyperv: bool,
+    /// Expose the TPM 2.0 CRB device (`0xFED4_0000`), ACPI `TPM2` table, and
+    /// DSDT `\_SB_.TPM_` (`MSFT0101`).
+    pub tpm: bool,
 }
 
 /// Where the guest's byte-stream devices write.
@@ -241,6 +248,7 @@ pub struct PcMachine<H: Hypervisor> {
     ps2: Arc<I8042>,
     _xhci: Arc<Xhci>,
     tablet: Arc<UsbTablet>,
+    hyperv: Option<Arc<HyperV>>,
     /// Keeps the timer thread alive for as long as the devices use it.
     _timers: Arc<TimerThread>,
     stats: Arc<ExitStats>,
@@ -295,7 +303,13 @@ where
         let ioapic_id = u8::try_from(cfg.vcpus)
             .map_err(|_| Error::InvalidConfig(format!("{} vCPUs: the IOAPIC ID is 8 bits", cfg.vcpus)))?;
 
-        let vm = Arc::new(hv.create_vm(&VmConfig { vcpu_count: cfg.vcpus, local_apic: true, ..Default::default() })?);
+        let vm_cfg = VmConfig {
+            vcpu_count: cfg.vcpus,
+            local_apic: true,
+            cpuid_exits: if cfg.hyperv { devices::hyperv::CPUID_LEAVES.to_vec() } else { Vec::new() },
+            msr_exits: cfg.hyperv,
+        };
+        let vm = Arc::new(hv.create_vm(&vm_cfg)?);
 
         // Guest RAM: low RAM at 0, the firmware variables and code just below 4 GiB,
         // and RAM above 4 GiB if there is any.
@@ -415,11 +429,39 @@ where
             let vm_weak = Arc::downgrade(&vm);
             move |req: &InterruptRequest| deliver(&vm_weak, req)
         });
-        // PCI slot 2 INTA -> GSI 16 + ((2 + 0) % 8) = 18 (matches DSDT _PRT).
+        // PCI slot 2 INTA -> GSI 16 + ((2 + 0) % 8) = 18 (matches DSDT _PRT), plus 64-bit MSI.
         let xhci_irq: Arc<dyn IrqLine> = Arc::new(ChipLine::new(Arc::clone(&ioapic_chip), 18));
-        let xhci = Xhci::new(Arc::clone(&bus), &root, XHCI_PCI_ADDRESS, Arc::clone(&ram), xhci_irq)?;
+        let xhci = Xhci::new(
+            Arc::clone(&bus),
+            &root,
+            XHCI_PCI_ADDRESS,
+            Arc::clone(&ram),
+            xhci_irq,
+            Some(Arc::clone(&msi_sink)),
+        )?;
         let tablet = UsbTablet::new();
         xhci.attach_device(1, Arc::clone(&tablet) as Arc<dyn usb::UsbDevice>);
+
+        // Optional TPM 2.0 CRB device at 0xFED4_0000..0xFED4_5000.
+        if cfg.tpm {
+            bus.add_mmio(TPM_CRB_BASE, TPM_CRB_LEN, Arc::new(TpmCrb::with_soft_tpm()))?;
+        }
+
+        // Optional Hyper-V enlightenments (Reference TSC page, SynIC/STIMERs, Crash MSRs).
+        let hyperv = if cfg.hyperv {
+            let tsc_freq_hz = vm.tsc_frequency_hz().unwrap_or(2_500_000_000);
+            Some(HyperV::new(
+                cfg.vcpus,
+                tsc_freq_hz,
+                devices::hyperv::DEFAULT_APIC_FREQ_HZ,
+                Arc::clone(&ram),
+                Arc::clone(&clock),
+                Arc::clone(&queue),
+                Arc::clone(&msi_sink),
+            ))
+        } else {
+            None
+        };
 
         // Optional NVMe controller at 00:03.0 (INTA -> GSI 16 + ((3 + 0) % 8) = 19, plus 64-bit MSI).
         let nvme = match storage.disk {
@@ -460,7 +502,7 @@ where
         // fw_cfg: memory map, ACPI tables and CPU counts.
         let mut fw = FwCfgBuilder::new();
         fw.add_file("etc/e820", layout.e820())?;
-        AcpiTables::build(&AcpiConfig { vcpus: cfg.vcpus, layout, tpm: true })?.add_to_fw_cfg(&mut fw)?;
+        AcpiTables::build(&AcpiConfig { vcpus: cfg.vcpus, layout, tpm: cfg.tpm })?.add_to_fw_cfg(&mut fw)?;
         fw.add_bytes(FW_KEY_NB_CPUS, (cfg.vcpus as u16).to_le_bytes().to_vec())?;
         fw.add_bytes(FW_KEY_MAX_CPUS, (cfg.vcpus as u16).to_le_bytes().to_vec())?;
         fw.add_file("bootorder", Vec::new())?;
@@ -481,6 +523,7 @@ where
             ps2,
             _xhci: xhci,
             tablet,
+            hyperv,
             _timers: timers,
             stats: Arc::new(ExitStats::new(cfg.vcpus as usize)),
             layout,
@@ -572,6 +615,7 @@ where
             bus: &self.bus,
             pic: &self.pic,
             ioapic: &self.ioapic,
+            hyperv: self.hyperv.as_ref(),
             stats: &self.stats,
             stop: &stop_flag,
             handle: self.stop.clone(),
@@ -646,6 +690,7 @@ struct RunCtx<'a> {
     bus: &'a Bus,
     pic: &'a Pic,
     ioapic: &'a IoApic,
+    hyperv: Option<&'a Arc<HyperV>>,
     stats: &'a ExitStats,
     stop: &'a AtomicBool,
     handle: StopHandle,
@@ -688,7 +733,7 @@ fn run_vcpu<V: Vcpu>(index: u32, vcpu: &mut V, ctx: &RunCtx<'_>) -> std::result:
 /// or on a shutdown or error.
 fn exit_loop<V: Vcpu>(index: u32, vcpu: &mut V, ctx: &RunCtx<'_>) -> std::result::Result<VcpuExit, String> {
     let counters = ctx.stats.vcpu(index as usize);
-    let io = Timed { bus: ctx.bus, memory: ctx.memory, rom: ctx.rom.clone(), counters };
+    let io = Timed { bus: ctx.bus, memory: ctx.memory, rom: ctx.rom.clone(), hyperv: ctx.hyperv, counters };
     let mut prev_end = Instant::now();
     loop {
         let start = Instant::now();
@@ -868,7 +913,7 @@ mod tests {
 
     fn fake_pc() -> (PcMachine<FakeHv>, StopHandle) {
         let fw = Firmware { code: vec![0; 4096], vars: vec![0; 4096] };
-        let cfg = PcConfig { ram_bytes: 16 << 20, vcpus: 1, large_pages: false };
+        let cfg = PcConfig { ram_bytes: 16 << 20, vcpus: 1, large_pages: false, hyperv: true, tpm: true };
         let io = PcIo { serial: Box::new(io::sink()), debugcon: Box::new(io::sink()) };
         let (stop, events) = stop_channel();
         let pc = PcMachine::new(&FakeHv, cfg, &fw, io, stop.clone(), events).unwrap();

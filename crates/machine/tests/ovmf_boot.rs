@@ -76,7 +76,7 @@ mod ovmf {
         let marker = b"BdsDxe: Press any key to enter the Boot Manager Menu.";
         let (serial, log) = SerialWatcher::new(marker, stop.clone(), None);
         let io = PcIo { serial: Box::new(serial), debugcon: Box::new(io::sink()) };
-        let cfg = PcConfig { ram_bytes: 512 << 20, vcpus: 1, large_pages: true };
+        let cfg = PcConfig { ram_bytes: 512 << 20, vcpus: 1, large_pages: true, hyperv: true, tpm: true };
         let mut pc = PcMachine::new(&hv, cfg, &fw, io, stop, events).unwrap();
         let outcome = pc.run(Some(TIMEOUT)).unwrap();
         assert_eq!(
@@ -109,7 +109,7 @@ mod ovmf {
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let (serial, log) = SerialWatcher::new(b"Shell>", stop.clone(), Some(tx));
         let io = PcIo { serial: Box::new(serial), debugcon: Box::new(io::sink()) };
-        let cfg = PcConfig { ram_bytes: 512 << 20, vcpus: 1, large_pages: true };
+        let cfg = PcConfig { ram_bytes: 512 << 20, vcpus: 1, large_pages: true, hyperv: true, tpm: true };
         let mut pc = PcMachine::new(&hv, cfg, &fw, io, stop, events).unwrap();
 
         let uart = Arc::downgrade(pc.serial());

@@ -1,9 +1,9 @@
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, mpsc::{self, RecvTimeoutError}};
 use std::time::{Duration, Instant};
 
-use devices::Bus;
+use devices::{Bus, HyperV};
 use hv::{Hypervisor, IoHandler, MemFlags, Vcpu, VcpuExit, Vm, VmConfig};
 
 use crate::stats::{ExitStats, StatsSnapshot, VcpuCounters};
@@ -162,7 +162,7 @@ fn run_vcpu<V: Vcpu>(
     counters: &VcpuCounters,
     stop: &AtomicBool,
 ) -> hv::Result<VcpuExit> {
-    let io = Timed { bus, memory, rom: 0..0, counters };
+    let io = Timed { bus, memory, rom: 0..0, hyperv: None, counters };
     let mut prev_end = Instant::now();
     loop {
         let start = Instant::now();
@@ -206,6 +206,8 @@ pub(crate) struct Timed<'a> {
     /// Read-only part of guest memory (the firmware image). Writes are dropped,
     /// as on flash.
     pub(crate) rom: Range<hv::Gpa>,
+    /// Optional Hyper-V CPUID/MSR provider.
+    pub(crate) hyperv: Option<&'a Arc<HyperV>>,
     pub(crate) counters: &'a VcpuCounters,
 }
 
@@ -245,6 +247,32 @@ impl IoHandler for Timed<'_> {
         }
         self.counters.add_handler(t.elapsed());
     }
+
+    fn cpuid(&self, vcpu: u32, leaf: u32, subleaf: u32, regs: &mut [u32; 4]) {
+        if let Some(hv) = self.hyperv {
+            let t = Instant::now();
+            hv.cpuid(vcpu, leaf, subleaf, regs);
+            self.counters.add_handler(t.elapsed());
+        }
+    }
+
+    fn msr_read(&self, vcpu: u32, msr: u32) -> Option<u64> {
+        let hv = self.hyperv?;
+        let t = Instant::now();
+        let val = hv.msr_read(vcpu, msr);
+        self.counters.add_handler(t.elapsed());
+        val
+    }
+
+    fn msr_write(&self, vcpu: u32, msr: u32, val: u64) -> bool {
+        let Some(hv) = self.hyperv else {
+            return false;
+        };
+        let t = Instant::now();
+        let handled = hv.msr_write(vcpu, msr, val);
+        self.counters.add_handler(t.elapsed());
+        handled
+    }
 }
 
 #[cfg(test)]
@@ -261,7 +289,7 @@ mod timed_tests {
         memory.load(0x1000, &[1, 2, 3, 4]).unwrap();
         let bus = Bus::new();
         let stats = ExitStats::new(1);
-        let io = Timed { bus: &bus, memory: &memory, rom: 0x1000..0x2000, counters: stats.vcpu(0) };
+        let io = Timed { bus: &bus, memory: &memory, rom: 0x1000..0x2000, hyperv: None, counters: stats.vcpu(0) };
 
         let mut buf = [0u8; 4];
         io.mmio_read(0x1000, &mut buf);

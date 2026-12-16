@@ -140,7 +140,7 @@ mod ovmf_storage {
             disk: Some(disk.clone()),
             cdrom: Some(cdrom),
         };
-        let cfg = PcConfig { ram_bytes: 512 << 20, vcpus: 1, large_pages: true };
+        let cfg = PcConfig { ram_bytes: 512 << 20, vcpus: 1, large_pages: true, hyperv: true, tpm: true };
         let mut pc = PcMachine::new_with_storage(&hv, cfg, &fw, io, storage, stop, events).unwrap();
 
         let uart = Arc::downgrade(pc.serial());

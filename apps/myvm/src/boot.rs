@@ -41,6 +41,8 @@ options:
   --debugcon <file|->   write port 0x402 output to a file, or to stderr with '-'
   --max-restarts <n>    rebuild and boot again on guest reset, at most n times (default 3)
   --no-large-pages      do not try large pages for guest RAM
+  --no-hyperv           disable Hyper-V CPUID/MSR enlightenments
+  --no-tpm              disable the TPM 2.0 CRB device and ACPI TPM2 table
   RUST_LOG=trace        device trace logs (unmapped port and MMIO accesses) on stderr";
 
 /// Serial output is flushed at least this often while the guest writes.
@@ -68,6 +70,8 @@ pub struct Options {
     pub until: Option<String>,
     pub max_restarts: u32,
     pub large_pages: bool,
+    pub hyperv: bool,
+    pub tpm: bool,
 }
 
 impl Options {
@@ -125,6 +129,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut until = None;
     let mut max_restarts = DEFAULT_RESTARTS;
     let mut large_pages = true;
+    let mut hyperv = true;
+    let mut tpm = true;
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -161,6 +167,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 max_restarts = value()?.parse().map_err(|_| "--max-restarts needs a number".to_owned())?;
             }
             "--no-large-pages" => large_pages = false,
+            "--no-hyperv" => hyperv = false,
+            "--no-tpm" => tpm = false,
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -203,6 +211,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         until,
         max_restarts,
         large_pages,
+        hyperv,
+        tpm,
     })
 }
 
@@ -515,6 +525,8 @@ fn boot_once(
         ram_bytes: opts.ram_bytes,
         vcpus: opts.vcpus,
         large_pages: opts.large_pages,
+        hyperv: opts.hyperv,
+        tpm: opts.tpm,
     };
     let io = PcIo {
         serial: Box::new(serial),
@@ -638,6 +650,8 @@ mod tests {
         assert_eq!(o.interactive, None);
         assert_eq!(o.until.as_deref(), Some("Shell>"));
         assert!(o.large_pages);
+        assert!(o.hyperv);
+        assert!(o.tpm);
         assert_eq!(o.max_restarts, DEFAULT_RESTARTS);
     }
 
@@ -646,7 +660,7 @@ mod tests {
         let o = parse(&args(&[
             "--firmware", "fw", "--vars", "vm.vars", "--disk", "vm.raw", "--iso", "linux.iso",
             "--ram", "512M", "--vcpus", "4", "--timeout", "2.5", "--stats",
-            "--debugcon", "-", "--max-restarts", "0", "--no-large-pages", "-i",
+            "--debugcon", "-", "--max-restarts", "0", "--no-large-pages", "--no-hyperv", "--no-tpm", "-i",
         ]))
         .unwrap();
         assert_eq!(o.vars, Some(PathBuf::from("vm.vars")));
@@ -660,6 +674,8 @@ mod tests {
         assert_eq!(o.debugcon.as_deref(), Some("-"));
         assert_eq!(o.max_restarts, 0);
         assert!(!o.large_pages);
+        assert!(!o.hyperv);
+        assert!(!o.tpm);
     }
 
     #[test]

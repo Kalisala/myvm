@@ -61,7 +61,7 @@ mod ovmf_display {
             serial: Box::new(SerialTap { log: Arc::clone(&log), tx }),
             debugcon: Box::new(io::sink()),
         };
-        let cfg = PcConfig { ram_bytes: 512 << 20, vcpus: 1, large_pages: true };
+        let cfg = PcConfig { ram_bytes: 512 << 20, vcpus: 1, large_pages: true, hyperv: true, tpm: true };
         let mut pc = PcMachine::new(&hv, cfg, &fw, io, stop.clone(), events).unwrap();
 
         let display_w = Arc::downgrade(pc.display());
