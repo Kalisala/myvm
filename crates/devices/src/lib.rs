@@ -17,6 +17,7 @@ mod hpet;
 pub mod hyperv;
 mod fw_cfg;
 mod guest_ram;
+mod hda;
 mod i8042;
 pub mod input;
 pub mod irq;
@@ -65,6 +66,10 @@ pub use net_nat::{
 pub use nvme::{BAR0_SIZE as NVME_BAR0_SIZE, DEFAULT_ADDRESS as NVME_PCI_ADDRESS, Nvme};
 pub use fw_cfg::{FILE_FIRST_KEY, FW_CFG_BASE, FW_CFG_LEN, FwCfg, FwCfgBuilder, FwCfgError, KEY_FILE_DIR};
 pub use guest_ram::{GuestMemoryMapper, GuestRam};
+pub use hda::{
+    AudioSink, BAR0_SIZE as HDA_BAR0_SIZE, CpalAudioSink, DEFAULT_ADDRESS as HDA_PCI_ADDRESS, IntelHda,
+    NullAudioSink,
+};
 pub use i8042::{I8042, I8042_CMD_PORT, I8042_DATA_PORT, I8042_KBD_IRQ, I8042_MOUSE_IRQ};
 pub use serial_host::{HostSerialInfo, SerialBridge, SerialSpec, list_host_serial_ports};
 pub use sink::SharedBuffer;
