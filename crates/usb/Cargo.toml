@@ -6,5 +6,6 @@ license.workspace = true
 
 [dependencies]
 log.workspace = true
+nusb = "0.2"
 storage.workspace = true
 thiserror.workspace = true
