@@ -2,12 +2,13 @@
 //!
 //! Each VM runs in its own isolated child process (`myvm boot --gui --ipc-state ...`).
 //! Live status polling runs on a dedicated background thread so the manager UI
-//! never blocks even if a guest hangs (`PLAN.md` §2).
+//! never blocks even if a guest hangs (`PLAN.md` §2). Native file dialogs are
+//! likewise blocking, so each one runs on its own thread and is polled per frame.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use machine::vm_config::{
 };
 use storage::{DiskFormat, SnapshotEntry, create_snapshot, delete_snapshot, list_snapshots, restore_snapshot};
 
+use crate::icons::{self, Icon, palette};
 use crate::ipc::{IpcRequest, IpcResponse, VmLiveStatus, query_status, send_request, spawn_vm_process};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,6 +27,76 @@ enum DetailTab {
     Overview,
     Settings,
     Snapshots,
+}
+
+/// Which control a native file dialog result is delivered to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialogTarget {
+    OverviewIso,
+    WizardIso,
+    WizardFirmware,
+}
+
+impl DialogTarget {
+    fn picks_folder(self) -> bool {
+        self == Self::WizardFirmware
+    }
+}
+
+/// A native file dialog running on its own thread.
+///
+/// The dialog blocks until the user answers, so it runs off the UI thread and the
+/// UI polls `rx` every frame until the answer arrives.
+struct PendingDialog {
+    target: DialogTarget,
+    rx: mpsc::Receiver<Option<PathBuf>>,
+}
+
+impl PendingDialog {
+    fn spawn(target: DialogTarget, start_dir: Option<PathBuf>) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("myvm-dialog".into())
+            .spawn(move || {
+                let mut dialog = rfd::FileDialog::new();
+                if let Some(dir) = start_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                let picked = if target.picks_folder() {
+                    dialog.pick_folder()
+                } else {
+                    dialog
+                        .add_filter("Disc images", &["iso"])
+                        .add_filter("All files", &["*"])
+                        .pick_file()
+                };
+                // The receiver is gone only if the manager has closed; nothing to report then.
+                let _ = tx.send(picked);
+            })
+            .map(|_| Self { target, rx })
+    }
+}
+
+/// The user's Downloads folder, if it exists.
+fn downloads_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .map(|home| PathBuf::from(home).join("Downloads"))
+        .filter(|dir| dir.is_dir())
+}
+
+/// Start folder for an ISO picker: the folder of the current ISO path, else Downloads.
+fn iso_start_dir(current: &str) -> Option<PathBuf> {
+    Path::new(current.trim())
+        .parent()
+        .filter(|dir| dir.is_dir())
+        .map(Path::to_path_buf)
+        .or_else(downloads_dir)
+}
+
+/// Start folder for the firmware picker: the current value, if it is an existing folder.
+fn firmware_start_dir(current: &str) -> Option<PathBuf> {
+    let path = Path::new(current.trim());
+    path.is_dir().then(|| path.to_path_buf())
 }
 
 struct WizardState {
@@ -37,6 +109,8 @@ struct WizardState {
     disk_format: DiskFormat,
     iso: String,
     firmware: String,
+    /// Set when the folder picked for firmware has no `code.fd`.
+    firmware_missing: bool,
     net: bool,
     audio: bool,
     hyperv: bool,
@@ -56,6 +130,7 @@ impl WizardState {
             disk_format: DiskFormat::Qcow2,
             iso: String::new(),
             firmware: detect_firmware_dir().display().to_string(),
+            firmware_missing: false,
             net: true,
             audio: true,
             hyperv: true,
@@ -112,6 +187,8 @@ struct ManagerApp {
     com2_input: String,
 
     wizard: WizardState,
+    /// The file dialog currently open, if any. Only one runs at a time.
+    dialog: Option<PendingDialog>,
 }
 
 impl ManagerApp {
@@ -168,6 +245,7 @@ impl ManagerApp {
             snapshots: Vec::new(),
             com2_input: String::new(),
             wizard: WizardState::new(),
+            dialog: None,
         };
         if !app.vms.is_empty() {
             app.select_vm(0);
@@ -222,6 +300,55 @@ impl ManagerApp {
             .get(&entry.run_state_path())
             .cloned()
     }
+
+    /// Open a native file dialog for `target`, unless one is already open.
+    fn open_dialog(&mut self, target: DialogTarget) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let start = match target {
+            DialogTarget::OverviewIso => iso_start_dir(&self.iso_input),
+            DialogTarget::WizardIso => iso_start_dir(&self.wizard.iso),
+            DialogTarget::WizardFirmware => firmware_start_dir(&self.wizard.firmware),
+        };
+        match PendingDialog::spawn(target, start) {
+            Ok(dialog) => self.dialog = Some(dialog),
+            Err(e) => self.set_err(format!("Could not open file dialog: {e}")),
+        }
+    }
+
+    /// Deliver a finished dialog's pick to the control it was opened from.
+    fn apply_dialog_pick(&mut self, target: DialogTarget, path: PathBuf) {
+        let text = path.display().to_string();
+        match target {
+            DialogTarget::OverviewIso => self.iso_input = text,
+            DialogTarget::WizardIso => self.wizard.iso = text,
+            DialogTarget::WizardFirmware => {
+                self.wizard.firmware_missing = !path.join("code.fd").is_file();
+                self.wizard.firmware = text;
+            }
+        }
+    }
+
+    /// Check for a finished file dialog without blocking the frame.
+    fn poll_dialog(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.dialog.as_ref() else {
+            return;
+        };
+        match pending.rx.try_recv() {
+            Ok(picked) => {
+                let target = pending.target;
+                self.dialog = None;
+                if let Some(path) = picked {
+                    self.apply_dialog_pick(target, path);
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => self.dialog = None,
+        }
+    }
 }
 
 impl Drop for ManagerApp {
@@ -233,23 +360,33 @@ impl Drop for ManagerApp {
     }
 }
 
+/// A grid label with a small muted icon in front of it.
+fn icon_label(ui: &mut egui::Ui, icon: Icon, text: &str) {
+    ui.horizontal(|ui| {
+        icons::inline(ui, icon, 14.0, palette::MUTED);
+        ui.label(text);
+    });
+}
+
 impl eframe::App for ManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Refresh every second so live telemetry stays crisp even when idle.
         ctx.request_repaint_after(Duration::from_secs(1));
+        self.poll_dialog(ctx);
 
         egui::SidePanel::left("vm_sidebar")
             .resizable(true)
-            .default_width(230.0)
+            .default_width(260.0)
             .show(ctx, |ui| {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.heading("MyVM");
+                    icons::logo(ui, 28.0);
+                    ui.label(egui::RichText::new("MyVM").strong().size(20.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("↻").on_hover_text("Refresh VMs").clicked() {
+                        if icons::ghost_button(ui, Icon::Refresh, 16.0, "Refresh VMs").clicked() {
                             self.reload_vms();
                         }
-                        if ui.button("+ New VM").clicked() {
+                        if icons::icon_button(ui, Icon::Plus, "New VM", palette::ACCENT).clicked() {
                             self.wizard = WizardState::new();
                             self.wizard.open = true;
                         }
@@ -266,23 +403,32 @@ impl eframe::App for ManagerApp {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if self.vms.is_empty() {
                         ui.add_space(16.0);
-                        ui.label("No VMs yet. Click '+ New VM' to create one.");
+                        ui.label("No VMs yet. Click 'New VM' to create one.");
                     }
                     for (idx, entry) in self.vms.iter().enumerate() {
                         let running = self.live_status_for(entry).is_some();
-                        let dot_color = if running {
-                            egui::Color32::from_rgb(72, 209, 114)
-                        } else {
-                            egui::Color32::from_gray(120)
-                        };
                         let is_selected = self.selected == Some(idx);
-                        let label = format!(
-                            "{}\n{} vCPU · {} MiB",
-                            entry.def.name, entry.def.vcpus, entry.def.ram_mib
-                        );
                         ui.horizontal(|ui| {
-                            ui.colored_label(dot_color, "●");
-                            if ui.selectable_label(is_selected, label).clicked() {
+                            icons::status_dot(ui, running);
+                            icons::inline(ui, Icon::Monitor, 16.0, palette::ACCENT);
+                            let mut job = egui::text::LayoutJob::default();
+                            job.append(
+                                &entry.def.name,
+                                0.0,
+                                egui::TextFormat::simple(
+                                    egui::FontId::proportional(14.0),
+                                    ui.visuals().strong_text_color(),
+                                ),
+                            );
+                            job.append(
+                                &format!("\n{} vCPU · {} MiB", entry.def.vcpus, entry.def.ram_mib),
+                                0.0,
+                                egui::TextFormat::simple(
+                                    egui::FontId::proportional(11.0),
+                                    palette::MUTED,
+                                ),
+                            );
+                            if ui.selectable_label(is_selected, job).clicked() {
                                 clicked = Some(idx);
                             }
                         });
@@ -295,16 +441,19 @@ impl eframe::App for ManagerApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             if let Some((ok, msg)) = self.status_banner.clone() {
-                let color = if ok {
-                    egui::Color32::from_rgb(72, 209, 114)
+                let (icon, color) = if ok {
+                    (Icon::Check, palette::GREEN)
                 } else {
-                    egui::Color32::from_rgb(235, 87, 87)
+                    (Icon::Warning, palette::RED)
                 };
                 ui.horizontal(|ui| {
+                    icons::inline(ui, icon, 16.0, color);
                     ui.colored_label(color, &msg);
-                    if ui.small_button("×").clicked() {
-                        self.status_banner = None;
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icons::ghost_button(ui, Icon::Close, 12.0, "Close").clicked() {
+                            self.status_banner = None;
+                        }
+                    });
                 });
                 ui.separator();
             }
@@ -312,11 +461,13 @@ impl eframe::App for ManagerApp {
             let Some(sel) = self.selected else {
                 ui.centered_and_justified(|ui| {
                     ui.vertical_centered(|ui| {
+                        icons::logo(ui, 96.0);
+                        ui.add_space(12.0);
                         ui.heading("Welcome to MyVM");
                         ui.add_space(8.0);
                         ui.label("Create a virtual machine or select one from the sidebar.");
                         ui.add_space(12.0);
-                        if ui.button("+ Create New VM").clicked() {
+                        if icons::icon_button(ui, Icon::Plus, "Create New VM", palette::ACCENT).clicked() {
                             self.wizard = WizardState::new();
                             self.wizard.open = true;
                         }
@@ -335,15 +486,17 @@ impl eframe::App for ManagerApp {
             let running = live.is_some();
 
             // Header bar with lifecycle actions.
+            let text_color = ui.visuals().text_color();
             ui.horizontal(|ui| {
                 ui.heading(&entry.def.name);
+                icons::status_dot(ui, running);
                 if running {
-                    ui.colored_label(egui::Color32::from_rgb(72, 209, 114), "● Running");
+                    ui.colored_label(palette::GREEN, "Running");
                 } else {
-                    ui.colored_label(egui::Color32::from_gray(140), "○ Stopped");
+                    ui.colored_label(palette::MUTED, "Stopped");
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !running && ui.button("Delete").clicked() {
+                    if !running && icons::icon_button(ui, Icon::Trash, "Delete", palette::RED).clicked() {
                         match delete_vm_dir(&entry) {
                             Ok(()) => {
                                 self.set_ok(format!("Deleted VM '{}'", entry.def.name));
@@ -354,7 +507,7 @@ impl eframe::App for ManagerApp {
                         }
                     }
                     if running {
-                        if ui.button("Stop").clicked() {
+                        if icons::icon_button(ui, Icon::Stop, "Stop", palette::RED).clicked() {
                             match send_request(&entry.run_state_path(), &IpcRequest::Stop) {
                                 Ok(IpcResponse::Ok { message }) => self.set_ok(message),
                                 Ok(IpcResponse::Error { message }) => self.set_err(message),
@@ -362,7 +515,7 @@ impl eframe::App for ManagerApp {
                                 _ => {}
                             }
                         }
-                        if ui.button("Reset").clicked() {
+                        if icons::icon_button(ui, Icon::Reset, "Reset", text_color).clicked() {
                             match send_request(&entry.run_state_path(), &IpcRequest::Reset) {
                                 Ok(IpcResponse::Ok { message }) => self.set_ok(message),
                                 Ok(IpcResponse::Error { message }) => self.set_err(message),
@@ -370,7 +523,7 @@ impl eframe::App for ManagerApp {
                                 _ => {}
                             }
                         }
-                    } else if ui.button("▶ Start (GUI)").clicked() {
+                    } else if icons::icon_button(ui, Icon::Play, "Start (GUI)", palette::GREEN).clicked() {
                         match spawn_vm_process(&entry, true) {
                             Ok(pid) => self.set_ok(format!("Started '{}' (PID {pid})", entry.def.name)),
                             Err(e) => self.set_err(format!("Failed to start VM: {e}")),
@@ -398,9 +551,15 @@ impl eframe::App for ManagerApp {
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, DetailTab::Overview, "Overview & Devices");
-                ui.selectable_value(&mut self.tab, DetailTab::Settings, "Hardware & Ports");
-                ui.selectable_value(&mut self.tab, DetailTab::Snapshots, "Snapshots");
+                if icons::tab_button(ui, Icon::Info, "Overview & Devices", self.tab == DetailTab::Overview).clicked() {
+                    self.tab = DetailTab::Overview;
+                }
+                if icons::tab_button(ui, Icon::Sliders, "Hardware & Ports", self.tab == DetailTab::Settings).clicked() {
+                    self.tab = DetailTab::Settings;
+                }
+                if icons::tab_button(ui, Icon::Layers, "Snapshots", self.tab == DetailTab::Snapshots).clicked() {
+                    self.tab = DetailTab::Snapshots;
+                }
             });
             ui.separator();
 
@@ -423,16 +582,17 @@ impl ManagerApp {
         entry: &VmEntry,
         live: Option<&VmLiveStatus>,
     ) {
+        let text_color = ui.visuals().text_color();
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.strong("Configuration");
             egui::Grid::new("vm_summary_grid").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
-                ui.label("Config file:");
+                icon_label(ui, Icon::File, "Config file:");
                 ui.label(entry.config_path.display().to_string());
                 ui.end_row();
-                ui.label("CPU / RAM:");
+                icon_label(ui, Icon::Cpu, "CPU / RAM:");
                 ui.label(format!("{} vCPU(s), {} MiB", entry.def.vcpus, entry.def.ram_mib));
                 ui.end_row();
-                ui.label("Disk (NVMe):");
+                icon_label(ui, Icon::Disk, "Disk (NVMe):");
                 ui.label(
                     entry
                         .resolved_disk()
@@ -440,14 +600,14 @@ impl ManagerApp {
                         .unwrap_or_else(|| "(none)".to_owned()),
                 );
                 ui.end_row();
-                ui.label("Network / Audio:");
+                icon_label(ui, Icon::Network, "Network / Audio:");
                 ui.label(format!(
                     "e1000e NAT: {}  |  Intel HDA: {}",
                     if entry.def.net { "On (10.0.2.15/24)" } else { "Off" },
                     if entry.def.audio { "On" } else { "Off" }
                 ));
                 ui.end_row();
-                ui.label("Platform:");
+                icon_label(ui, Icon::Shield, "Platform:");
                 ui.label(format!(
                     "TPM 2.0: {}  |  Hyper-V: {}  |  COM2: {}",
                     if entry.def.tpm { "On" } else { "Off" },
@@ -458,18 +618,37 @@ impl ManagerApp {
             });
 
             ui.add_space(12.0);
-            ui.strong(if live.is_some() {
-                "Optical Disc (Live AHCI ATAPI Hot-Swap)"
-            } else {
-                "Optical Disc (ISO)"
-            });
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.iso_input)
-                        .hint_text("Path to .iso file")
-                        .desired_width(360.0),
-                );
-                if ui.button(if live.is_some() { "Insert / Swap" } else { "Set ISO" }).clicked() {
+            icons::section_header(
+                ui,
+                Icon::Disc,
+                if live.is_some() {
+                    "Optical Disc (Live AHCI ATAPI Hot-Swap)"
+                } else {
+                    "Optical Disc (ISO)"
+                },
+            );
+            // Right-to-left: the buttons take their natural width and the path field fills the rest.
+            // Bound the row height: a bare `with_layout` here claims all remaining height and
+            // pushes everything below (the USB list) out of view.
+            let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y + 6.0);
+            ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::icon_button(ui, Icon::Eject, "Eject", text_color).clicked() {
+                    self.iso_input.clear();
+                    if live.is_some() {
+                        match send_request(&entry.run_state_path(), &IpcRequest::SwapIso { path: None }) {
+                            Ok(IpcResponse::Ok { message }) => self.set_ok(message),
+                            Ok(IpcResponse::Error { message }) => self.set_err(message),
+                            Err(e) => self.set_err(e),
+                            _ => {}
+                        }
+                    } else {
+                        self.vms[sel].def.iso = None;
+                        let _ = self.vms[sel].def.save(&self.vms[sel].config_path);
+                        self.set_ok("Cleared ISO in vm.toml");
+                    }
+                }
+                let set_label = if live.is_some() { "Insert / Swap" } else { "Set ISO" };
+                if icons::icon_button(ui, Icon::Disc, set_label, text_color).clicked() {
                     let trimmed = self.iso_input.trim().to_owned();
                     let opt = (!trimmed.is_empty()).then_some(trimmed);
                     if live.is_some() {
@@ -487,27 +666,28 @@ impl ManagerApp {
                         }
                     }
                 }
-                if ui.button("Eject").clicked() {
-                    self.iso_input.clear();
-                    if live.is_some() {
-                        match send_request(&entry.run_state_path(), &IpcRequest::SwapIso { path: None }) {
-                            Ok(IpcResponse::Ok { message }) => self.set_ok(message),
-                            Ok(IpcResponse::Error { message }) => self.set_err(message),
-                            Err(e) => self.set_err(e),
-                            _ => {}
-                        }
-                    } else {
-                        self.vms[sel].def.iso = None;
-                        let _ = self.vms[sel].def.save(&self.vms[sel].config_path);
-                        self.set_ok("Cleared ISO in vm.toml");
-                    }
+                let dialog_idle = self.dialog.is_none();
+                if ui
+                    .add_enabled_ui(dialog_idle, |ui| {
+                        icons::icon_button(ui, Icon::FolderOpen, "Browse…", text_color)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    self.open_dialog(DialogTarget::OverviewIso);
                 }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.iso_input)
+                        .hint_text("Path to .iso file")
+                        .desired_width(ui.available_width()),
+                );
             });
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
+                icons::inline(ui, Icon::Usb, 16.0, palette::ACCENT);
                 ui.strong("Host USB Devices (xHCI Passthrough)");
-                if ui.small_button("Refresh USB").clicked() {
+                if icons::small_icon_button(ui, Icon::Refresh, "Refresh USB", text_color).clicked() {
                     self.host_usb = usb::list_host_devices().unwrap_or_default();
                 }
             });
@@ -518,7 +698,7 @@ impl ManagerApp {
                 for (port, label) in &st.usb_devices {
                     ui.horizontal(|ui| {
                         ui.label(format!("Port {port}: {label}"));
-                        if ui.small_button("Detach").clicked() {
+                        if icons::small_icon_button(ui, Icon::Unplug, "Detach", text_color).clicked() {
                             match send_request(&entry.run_state_path(), &IpcRequest::DetachUsb { port: *port }) {
                                 Ok(IpcResponse::Ok { message }) => self.set_ok(message),
                                 Ok(IpcResponse::Error { message }) => self.set_err(message),
@@ -529,57 +709,67 @@ impl ManagerApp {
                     });
                 }
             }
-            for dev in self.host_usb.clone() {
-                let id = format!("{:04x}:{:04x}", dev.vendor_id, dev.product_id);
-                let name = dev.product.as_deref().unwrap_or("USB Device");
-                let driver = dev.driver.as_deref().unwrap_or("-");
-                ui.horizontal(|ui| {
-                    ui.monospace(&id);
-                    ui.label(format!("{name} [{:?}, {driver}]", dev.speed));
-                    if live.is_some() {
-                        if ui.small_button("Hot-Plug").clicked() {
-                            match send_request(&entry.run_state_path(), &IpcRequest::AttachUsb { filter: id }) {
-                                Ok(IpcResponse::Ok { message }) => self.set_ok(message),
-                                Ok(IpcResponse::Error { message }) => self.set_err(message),
-                                Err(e) => self.set_err(e),
-                                _ => {}
+            egui::Grid::new("host_usb_grid")
+                .num_columns(3)
+                .spacing([16.0, 6.0])
+                .show(ui, |ui| {
+                    for dev in self.host_usb.clone() {
+                        let id = format!("{:04x}:{:04x}", dev.vendor_id, dev.product_id);
+                        let name = dev.product.as_deref().unwrap_or("USB Device");
+                        let driver = dev.driver.as_deref().unwrap_or("-");
+                        ui.monospace(&id);
+                        ui.label(format!("{name} [{:?}, {driver}]", dev.speed));
+                        if live.is_some() {
+                            if icons::small_icon_button(ui, Icon::Plug, "Hot-Plug", text_color).clicked() {
+                                match send_request(&entry.run_state_path(), &IpcRequest::AttachUsb { filter: id }) {
+                                    Ok(IpcResponse::Ok { message }) => self.set_ok(message),
+                                    Ok(IpcResponse::Error { message }) => self.set_err(message),
+                                    Err(e) => self.set_err(e),
+                                    _ => {}
+                                }
                             }
-                        }
-                    } else {
-                        let pinned = self.vms[sel].def.usb.contains(&id);
-                        if ui.small_button(if pinned { "Remove" } else { "Pin to VM" }).clicked() {
-                            if pinned {
-                                self.vms[sel].def.usb.retain(|x| x != &id);
+                        } else {
+                            let pinned = self.vms[sel].def.usb.contains(&id);
+                            let (icon, label) = if pinned {
+                                (Icon::Unpin, "Remove")
                             } else {
-                                self.vms[sel].def.usb.push(id);
+                                (Icon::Pin, "Pin to VM")
+                            };
+                            if icons::small_icon_button(ui, icon, label, text_color).clicked() {
+                                if pinned {
+                                    self.vms[sel].def.usb.retain(|x| x != &id);
+                                } else {
+                                    self.vms[sel].def.usb.push(id);
+                                }
+                                let _ = self.vms[sel].def.save(&self.vms[sel].config_path);
                             }
-                            let _ = self.vms[sel].def.save(&self.vms[sel].config_path);
                         }
+                        ui.end_row();
                     }
                 });
-            }
         });
     }
 
     fn show_settings_tab(&mut self, ui: &mut egui::Ui, sel: usize, running: bool) {
+        let text_color = ui.visuals().text_color();
         if running {
             ui.colored_label(
-                egui::Color32::from_rgb(242, 201, 76),
+                palette::AMBER,
                 "VM is running. Saved settings take effect on next start.",
             );
             ui.add_space(4.0);
         }
         let def = &mut self.vms[sel].def;
         egui::Grid::new("vm_settings_grid").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-            ui.label("vCPUs:");
+            icon_label(ui, Icon::Cpu, "vCPUs:");
             ui.add(egui::Slider::new(&mut def.vcpus, 1..=16));
             ui.end_row();
 
-            ui.label("RAM (MiB):");
+            icon_label(ui, Icon::Memory, "RAM (MiB):");
             ui.add(egui::Slider::new(&mut def.ram_mib, 256..=16384).step_by(256.0));
             ui.end_row();
 
-            ui.label("COM2 Passthrough:");
+            icon_label(ui, Icon::Serial, "COM2 Passthrough:");
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.com2_input)
@@ -617,7 +807,7 @@ impl ManagerApp {
         });
 
         ui.add_space(10.0);
-        if ui.button("Save Settings").clicked() {
+        if icons::icon_button(ui, Icon::Save, "Save Settings", text_color).clicked() {
             let trimmed = self.com2_input.trim();
             self.vms[sel].def.com2 = (!trimmed.is_empty()).then(|| trimmed.to_owned());
             match self.vms[sel].def.save(&self.vms[sel].config_path) {
@@ -628,9 +818,10 @@ impl ManagerApp {
     }
 
     fn show_snapshots_tab(&mut self, ui: &mut egui::Ui, entry: &VmEntry, running: bool) {
+        let text_color = ui.visuals().text_color();
         if running {
             ui.colored_label(
-                egui::Color32::from_rgb(242, 201, 76),
+                palette::AMBER,
                 "Stop the VM before creating or restoring disk snapshots.",
             );
             ui.add_space(6.0);
@@ -647,8 +838,12 @@ impl ManagerApp {
                     .hint_text("Optional description")
                     .desired_width(220.0),
             );
+            let can_create = !running && !self.snap_name.trim().is_empty();
             if ui
-                .add_enabled(!running && !self.snap_name.trim().is_empty(), egui::Button::new("Create Snapshot"))
+                .add_enabled_ui(can_create, |ui| {
+                    icons::icon_button(ui, Icon::Camera, "Create Snapshot", text_color)
+                })
+                .inner
                 .clicked()
             {
                 match entry.resolved_disk() {
@@ -686,13 +881,20 @@ impl ManagerApp {
         egui::ScrollArea::vertical().show(ui, |ui| {
             for snap in snaps {
                 ui.horizontal(|ui| {
+                    icons::inline(ui, Icon::Layers, 16.0, palette::ACCENT);
                     ui.strong(&snap.meta.name);
                     ui.label(format!("{:.2} MiB", snap.meta.disk_bytes as f64 / (1024.0 * 1024.0)));
                     if !snap.meta.description.is_empty() {
                         ui.label(format!("— {}", snap.meta.description));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(!running, egui::Button::new("Delete")).clicked() {
+                        if ui
+                            .add_enabled_ui(!running, |ui| {
+                                icons::icon_button(ui, Icon::Trash, "Delete", palette::RED)
+                            })
+                            .inner
+                            .clicked()
+                        {
                             match delete_snapshot(&entry.snapshots_dir(), &snap.meta.name) {
                                 Ok(()) => {
                                     self.set_ok(format!("Deleted snapshot '{}'", snap.meta.name));
@@ -701,7 +903,12 @@ impl ManagerApp {
                                 Err(e) => self.set_err(format!("Delete failed: {e}")),
                             }
                         }
-                        if ui.add_enabled(!running, egui::Button::new("Restore")).clicked()
+                        if ui
+                            .add_enabled_ui(!running, |ui| {
+                                icons::icon_button(ui, Icon::Restore, "Restore", text_color)
+                            })
+                            .inner
+                            .clicked()
                             && let Some(disk) = entry.resolved_disk()
                         {
                             let vars = entry.resolved_vars();
@@ -724,15 +931,20 @@ impl ManagerApp {
         let mut open = self.wizard.open;
         let mut create_clicked = false;
         let mut cancel_clicked = false;
+        // Browse clicks are recorded here and handled after the window closure, which
+        // borrows the wizard fields.
+        let mut browse: Option<DialogTarget> = None;
+        let dialog_idle = self.dialog.is_none();
+        let text_color = ctx.style().visuals.text_color();
 
         egui::Window::new("New Virtual Machine Wizard")
             .open(&mut open)
             .resizable(false)
-            .default_width(460.0)
+            .default_width(540.0)
             .show(ctx, |ui| {
                 egui::Grid::new("wizard_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                     ui.label("VM Name:");
-                    ui.text_edit_singleline(&mut self.wizard.name);
+                    ui.add(egui::TextEdit::singleline(&mut self.wizard.name).desired_width(300.0));
                     ui.end_row();
 
                     ui.label("OS Preset:");
@@ -770,11 +982,44 @@ impl ManagerApp {
                     ui.end_row();
 
                     ui.label("Installer ISO:");
-                    ui.add(egui::TextEdit::singleline(&mut self.wizard.iso).hint_text("(optional) path to .iso"));
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.wizard.iso)
+                                .hint_text("(optional) path to .iso")
+                                .desired_width(300.0),
+                        );
+                        if ui
+                            .add_enabled_ui(dialog_idle, |ui| {
+                                icons::icon_button(ui, Icon::FolderOpen, "Browse…", text_color)
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            browse = Some(DialogTarget::WizardIso);
+                        }
+                    });
                     ui.end_row();
 
                     ui.label("OVMF Firmware:");
-                    ui.text_edit_singleline(&mut self.wizard.firmware);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.wizard.firmware).desired_width(300.0),
+                            );
+                            if ui
+                                .add_enabled_ui(dialog_idle, |ui| {
+                                    icons::icon_button(ui, Icon::FolderOpen, "Browse…", text_color)
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                browse = Some(DialogTarget::WizardFirmware);
+                            }
+                        });
+                        if self.wizard.firmware_missing {
+                            ui.colored_label(palette::RED, "code.fd not found in this folder");
+                        }
+                    });
                     ui.end_row();
 
                     ui.label("Features:");
@@ -789,15 +1034,15 @@ impl ManagerApp {
 
                 if let Some(err) = &self.wizard.error {
                     ui.add_space(4.0);
-                    ui.colored_label(egui::Color32::from_rgb(235, 87, 87), err);
+                    ui.colored_label(palette::RED, err);
                 }
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Create VM").clicked() {
+                    if icons::icon_button(ui, Icon::Check, "Create VM", palette::GREEN).clicked() {
                         create_clicked = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if icons::icon_button(ui, Icon::Close, "Cancel", text_color).clicked() {
                         cancel_clicked = true;
                     }
                 });
@@ -805,6 +1050,10 @@ impl ManagerApp {
 
         if cancel_clicked {
             open = false;
+        }
+
+        if let Some(target) = browse {
+            self.open_dialog(target);
         }
 
         if create_clicked {
@@ -847,7 +1096,8 @@ pub fn run_manager(vms_dir: Option<PathBuf>) -> Result<(), String> {
         viewport: egui::ViewportBuilder::default()
             .with_title("MyVM Manager")
             .with_inner_size([960.0, 640.0])
-            .with_min_inner_size([720.0, 480.0]),
+            .with_min_inner_size([720.0, 480.0])
+            .with_icon(std::sync::Arc::new(icons::app_icon_data(64))),
         ..Default::default()
     };
     eframe::run_native(

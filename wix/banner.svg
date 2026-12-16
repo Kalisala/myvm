@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="493" height="58" viewBox="0 0 493 58">
+  <defs>
+    <linearGradient id="banPanel" x1="418" y1="0" x2="493" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1e2230"/>
+      <stop offset="100%" stop-color="#11131c"/>
+    </linearGradient>
+    <linearGradient id="banLine" x1="0" y1="57" x2="493" y2="57" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e5e7eb"/>
+      <stop offset="72%" stop-color="#cbd5e1"/>
+      <stop offset="86%" stop-color="#7aa2f7"/>
+      <stop offset="100%" stop-color="#9ece6a"/>
+    </linearGradient>
+    <linearGradient id="banIconBg" x1="14" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22283a"/>
+      <stop offset="100%" stop-color="#11131c"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0" y="0" width="493" height="58" fill="#ffffff"/>
+  <polygon points="424,0 493,0 493,58 408,58" fill="url(#banPanel)"/>
+  <line x1="424" y1="0" x2="408" y2="58" stroke="#7aa2f7" stroke-width="2"/>
+
+  <g transform="translate(438, 10) scale(0.296875)">
+    <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#banIconBg)" stroke="#444e6e" stroke-width="3.2"/>
+    <path d="M38 24 H96 A10 10 0 0 1 106 34 V72" fill="none" stroke="#5c6a99" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="22" y="36" width="74" height="56" rx="11" fill="#151926" stroke="#7aa2f7" stroke-width="7.5"/>
+      <path d="M42 78 V52 L59 68 L76 52 V78" fill="none" stroke="#edf2f7" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M46 106 H72" fill="none" stroke="#9ece6a" stroke-width="8" stroke-linecap="round"/>
+  </g>
+
+  <rect x="0" y="56" width="493" height="2" fill="url(#banLine)"/>
+</svg>

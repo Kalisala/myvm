@@ -1,0 +1,149 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+    <Package
+        Name="MyVM"
+        Manufacturer="MyVM"
+        Version="$(var.Version)"
+        UpgradeCode="C60BA717-8DA7-4890-B27C-4C3E9145F588"
+        Scope="perMachine"
+        Language="1033">
+
+        <SummaryInformation
+            Keywords="Installer,Virtual,Machine,Hypervisor,WHPX,MyVM"
+            Description="Pure-Rust virtual machine manager for Windows (WHPX)"
+            Manufacturer="MyVM" />
+
+        <MajorUpgrade
+            Schedule="afterInstallInitialize"
+            DowngradeErrorMessage="A newer version of [ProductName] is already installed. Setup will now exit." />
+
+        <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+        <Icon Id="MyVM.exe" SourceFile="assets\icon.ico" />
+        <Property Id="ARPPRODUCTICON" Value="MyVM.exe" />
+        <SetProperty Id="ARPINSTALLLOCATION" Value="[APPLICATIONFOLDER]" After="CostFinalize" />
+
+        <StandardDirectory Id="ProgramFiles6432Folder">
+            <Directory Id="APPLICATIONFOLDER" Name="MyVM">
+                <!-- OVMF firmware: the app looks for <exe folder>\firmware\ovmf\code.fd -->
+                <Directory Id="FIRMWAREDIR" Name="firmware">
+                    <Directory Id="OVMFDIR" Name="ovmf" />
+                </Directory>
+            </Directory>
+        </StandardDirectory>
+        <StandardDirectory Id="ProgramMenuFolder" />
+        <StandardDirectory Id="DesktopFolder" />
+
+        <ComponentGroup Id="ProductComponents" Directory="APPLICATIONFOLDER">
+            <Component Id="MainExecutable" Guid="*">
+                <File
+                    Id="MyVmExe"
+                    Name="myvm.exe"
+                    Source="$(var.CargoTargetBinDir)\myvm.exe"
+                    KeyPath="yes">
+                    <Shortcut
+                        Id="StartMenuShortcut"
+                        Directory="ProgramMenuFolder"
+                        Name="MyVM"
+                        Description="Virtual machine manager"
+                        WorkingDirectory="APPLICATIONFOLDER"
+                        Icon="MyVM.exe"
+                        Advertise="yes" />
+                </File>
+            </Component>
+            <Component Id="ImageToolExecutable" Guid="*">
+                <File
+                    Id="MyVmImgExe"
+                    Name="myvm-img.exe"
+                    Source="$(var.CargoTargetBinDir)\myvm-img.exe"
+                    KeyPath="yes" />
+            </Component>
+        </ComponentGroup>
+
+        <ComponentGroup Id="FirmwareComponents" Directory="OVMFDIR">
+            <Component Id="OvmfCode" Guid="*">
+                <File Id="OvmfCodeFd" Name="code.fd" Source="$(var.FirmwareDir)\code.fd" KeyPath="yes" />
+            </Component>
+            <Component Id="OvmfVars" Guid="*">
+                <File Id="OvmfVarsFd" Name="vars.fd" Source="$(var.FirmwareDir)\vars.fd" KeyPath="yes" />
+            </Component>
+            <Component Id="OvmfShell" Guid="*">
+                <File Id="OvmfShellEfi" Name="shell.efi" Source="$(var.FirmwareDir)\shell.efi" KeyPath="yes" />
+            </Component>
+        </ComponentGroup>
+
+        <ComponentGroup Id="DesktopShortcutComponents" Directory="DesktopFolder">
+            <Component Id="DesktopShortcut" Guid="73237A0D-832E-452D-91B0-64751BBF21FC">
+                <Shortcut
+                    Id="DesktopShortcutLink"
+                    Name="MyVM"
+                    Description="Virtual machine manager"
+                    Target="[APPLICATIONFOLDER]myvm.exe"
+                    WorkingDirectory="APPLICATIONFOLDER"
+                    Icon="MyVM.exe" />
+                <RegistryValue
+                    Root="HKCU"
+                    Key="Software\MyVM\Installer"
+                    Name="DesktopShortcut"
+                    Type="integer"
+                    Value="1"
+                    KeyPath="yes" />
+            </Component>
+        </ComponentGroup>
+
+        <ComponentGroup Id="PathComponents" Directory="APPLICATIONFOLDER">
+            <Component Id="PathEnv" Guid="2CB909D9-9595-440A-8278-640D330EC942" KeyPath="yes">
+                <Environment
+                    Id="PATH"
+                    Name="PATH"
+                    Value="[APPLICATIONFOLDER]"
+                    Permanent="no"
+                    Part="last"
+                    Action="set"
+                    System="yes" />
+            </Component>
+        </ComponentGroup>
+
+        <Feature
+            Id="Application"
+            Title="MyVM"
+            Description="Installs the MyVM manager, the myvm-img disk tool, and the OVMF firmware, with a Start Menu shortcut."
+            Level="1"
+            ConfigurableDirectory="APPLICATIONFOLDER"
+            AllowAdvertise="no"
+            Display="expand"
+            AllowAbsent="no">
+            <ComponentGroupRef Id="ProductComponents" />
+            <ComponentGroupRef Id="FirmwareComponents" />
+
+            <Feature
+                Id="DesktopShortcutFeature"
+                Title="Desktop Shortcut"
+                Description="Creates a MyVM shortcut on the Desktop."
+                Level="1"
+                AllowAdvertise="no"
+                AllowAbsent="yes">
+                <ComponentGroupRef Id="DesktopShortcutComponents" />
+            </Feature>
+
+            <Feature
+                Id="Environment"
+                Title="Add to PATH"
+                Description="Adds the MyVM install folder to the system PATH so you can launch 'myvm' from any terminal."
+                Level="1"
+                AllowAdvertise="no"
+                AllowAbsent="yes">
+                <ComponentGroupRef Id="PathComponents" />
+            </Feature>
+        </Feature>
+
+        <WixVariable Id="WixUILicenseRtf" Value="wix\License.rtf" />
+        <WixVariable Id="WixUIBannerBmp" Value="wix\banner.bmp" />
+        <WixVariable Id="WixUIDialogBmp" Value="wix\dialog.bmp" />
+        <ui:WixUI Id="WixUI_FeatureTree" />
+
+
+    </Package>
+</Wix>

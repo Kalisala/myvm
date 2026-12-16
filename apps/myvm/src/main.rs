@@ -18,6 +18,7 @@ mod boot;
 mod console;
 #[cfg(windows)]
 mod gui;
+mod icons;
 mod ipc;
 mod manager;
 

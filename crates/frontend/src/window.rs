@@ -12,7 +12,7 @@ use winit::event::{
 };
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode as WinitKey, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Icon, Window, WindowId};
 
 use crate::grab::KeyboardGrab;
 use crate::keymap::from_winit;
@@ -28,6 +28,8 @@ pub struct WindowConfig {
     pub initial_height: u32,
     pub start_grabbed: bool,
     pub show_hud: bool,
+    /// Optional window icon as `(unpremultiplied RGBA pixels, width, height)`.
+    pub window_icon: Option<(Vec<u8>, u32, u32)>,
 }
 
 impl Default for WindowConfig {
@@ -38,6 +40,7 @@ impl Default for WindowConfig {
             initial_height: 800,
             start_grabbed: true,
             show_hud: false,
+            window_icon: None,
         }
     }
 }
@@ -147,12 +150,18 @@ impl ApplicationHandler<UserEvent> for VmApp {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title(&self.config.title)
             .with_inner_size(LogicalSize::new(
                 f64::from(self.config.initial_width),
                 f64::from(self.config.initial_height),
             ));
+        if let Some((rgba, width, height)) = &self.config.window_icon {
+            match Icon::from_rgba(rgba.clone(), *width, *height) {
+                Ok(icon) => attrs = attrs.with_window_icon(Some(icon)),
+                Err(e) => log::warn!("ignoring invalid window icon: {e}"),
+            }
+        }
 
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),

@@ -507,12 +507,17 @@ fn boot_gui(
         })
         .expect("spawn VM thread");
 
+    let window_icon = {
+        let icon = crate::icons::app_icon_data(64);
+        Some((icon.rgba, icon.width, icon.height))
+    };
     let window_cfg = frontend::WindowConfig {
         title,
         initial_width: 1280,
         initial_height: 800,
         start_grabbed: true,
         show_hud: opts.hud,
+        window_icon,
     };
     let close_bridge = Arc::clone(&bridge);
     let display: Arc<dyn frontend::DisplaySource> = Arc::clone(&bridge) as Arc<dyn frontend::DisplaySource>;

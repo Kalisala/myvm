@@ -1,4 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#ea580c"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">M</text>
+<svg width="256" height="256" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="14" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1e2230"/>
+      <stop offset="100%" stop-color="#11131c"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="20" y1="34" x2="100" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7aa2f7" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#7aa2f7" stop-opacity="0.02"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)" stroke="#343b52" stroke-width="2.5"/>
+  <!-- Host window behind (the machine the guest runs on) -->
+  <path d="M38 24 H96 A10 10 0 0 1 106 34 V72" stroke="#5c6a99" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Guest screen -->
+  <rect x="22" y="36" width="74" height="56" rx="11" fill="url(#bg)"/>
+  <rect x="22" y="36" width="74" height="56" rx="11" fill="url(#screen)" stroke="#7aa2f7" stroke-width="7.5"/>
+  <!-- Center crisp M -->
+  <path d="M42 78 V52 L59 68 L76 52 V78" stroke="#edf2f7" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Stand: green "running" bar -->
+  <path d="M46 106 H72" stroke="#9ece6a" stroke-width="8" stroke-linecap="round"/>
 </svg>
