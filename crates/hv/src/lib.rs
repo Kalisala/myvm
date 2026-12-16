@@ -16,6 +16,7 @@ use std::fmt;
 
 #[cfg(windows)]
 pub mod whpx;
+pub mod kvm;
 
 /// Guest physical address.
 pub type Gpa = u64;
