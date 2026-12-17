@@ -19,12 +19,16 @@ use eframe::egui::{self, Align2, Color32, RichText};
 use machine::vm_config::VmEntry;
 
 use crate::docker::api::{self, ContainerAction, ContainerSummary};
-use crate::docker::state::{self, EngineView, STEP_LABELS, SetupForm, SetupTracker, StepState, ViewInputs, Work};
+use crate::docker::hub;
+use crate::docker::state::{self, EngineView, SetupForm, SetupTracker, StepState, ViewInputs, Work};
 use crate::docker::{self, DEFAULT_VM_NAME, DockerProgress};
-use crate::icons::{self, Icon, palette};
+use crate::docker_apps_ui::{self, AppsRequest, AppsUi};
+use crate::i18n::{self, Locale};
+use crate::icons::{self, Icon};
 use crate::ipc;
-use crate::manager::{open_in_explorer, open_url};
+use crate::manager::open_in_explorer;
 use crate::manager_settings::{self, ManagerSettings};
+use crate::theme::{self, Palette};
 
 /// How often the containers table is refreshed while the engine's VM runs.
 const WATCH_INTERVAL: Duration = Duration::from_secs(2);
@@ -37,10 +41,7 @@ const TAIL_INTERVAL: Duration = Duration::from_secs(1);
 const TAIL_LINES: usize = 30;
 /// The Docker context MyVM creates for the Windows CLI.
 const CONTEXT_NAME: &str = "myvm";
-/// A first container to try, shown when the engine has none.
-const FIRST_CONTAINER: &str = "docker run -d -p 8080:80 nginx";
 
-/// What a background job does. Used to route its progress and result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum JobKind {
     Work(Work),
@@ -48,21 +49,17 @@ enum JobKind {
     SetDefaultContext,
 }
 
-/// One message from a background job.
 enum JobEvent {
     Progress(DockerProgress),
     Done(Result<String, String>),
 }
 
-/// A background task in flight: its channel and when it started.
 struct Job {
     kind: JobKind,
     started: Instant,
     rx: mpsc::Receiver<JobEvent>,
 }
 
-/// Run `work` on its own thread. Each progress event and the final result come back through the
-/// job's channel, and each one asks egui to repaint, so the panel updates without polling.
 fn spawn_job<F>(ctx: &egui::Context, kind: JobKind, work: F) -> Result<Job, String>
 where
     F: FnOnce(&mut dyn FnMut(DockerProgress)) -> Result<String, String> + Send + 'static,
@@ -73,7 +70,6 @@ where
         .name("myvm-docker-job".into())
         .spawn(move || {
             let emit = |event: JobEvent| {
-                // The receiver is gone only if the manager has closed; nothing to report then.
                 let _ = tx.send(event);
                 ctx.request_repaint();
             };
@@ -86,14 +82,10 @@ where
 
 #[derive(Default)]
 struct WatchSnapshot {
-    /// The engine's version while it answers.
     version: Option<String>,
-    /// The latest container list, or why it could not be read.
     containers: Option<Result<Vec<ContainerSummary>, String>>,
 }
 
-/// Polls the engine's containers every [`WATCH_INTERVAL`] while the engine's VM runs. Dropping it
-/// asks the thread to stop; the thread exits within a tenth of a second and nothing waits for it.
 struct ContainerWatch {
     snapshot: Arc<Mutex<WatchSnapshot>>,
     stop: Arc<AtomicBool>,
@@ -139,57 +131,51 @@ fn sleep_unless_stopped(stop: &AtomicBool, total: Duration) {
     }
 }
 
+struct PendingRemove {
+    id: String,
+    name: String,
+    volumes: Vec<String>,
+    delete_data: bool,
+}
+
 /// The Docker panel's state. Owned by the manager window and redrawn every frame.
 pub struct DockerPanel {
     vms_dir: PathBuf,
     settings_path: PathBuf,
-    settings: ManagerSettings,
-    /// The engine VM, when one exists (a VM whose `vm.toml` has a `[docker]` table).
+    start_docker_on_open: bool,
     engine: Option<VmEntry>,
-    /// The engine's first boot reported Docker ready.
     provisioned: bool,
-    /// The engine's VM process is running (live status, or a start that just succeeded).
     vm_running: bool,
     start_grace_until: Option<Instant>,
     jobs: Vec<Job>,
-    /// Progress of the current or last setup run.
     setup: SetupTracker,
-    /// Latest status line of a start or stop.
     activity: Option<String>,
-    /// Result of the last action, shown at the top of the panel.
     notice: Option<(bool, String)>,
-    /// Inline error on the setup card (port in use, a folder conflict).
     setup_error: Option<String>,
-    /// Inline error next to Start.
     start_error: Option<String>,
-    /// Result of "Set as default for docker".
     context_notice: Option<(bool, String)>,
     form: SetupForm,
     details_open: bool,
-    /// Setup has just finished, so the Stopped view keeps the completed stepper.
     just_set_up: bool,
-    /// Set when setup finishes: the engine is started on the next frame, so setup flows straight into Running.
     start_after_setup: bool,
-    /// `docker` is on the PATH, so the Windows CLI can be pointed at the engine.
     docker_cli: bool,
     watch: Option<ContainerWatch>,
-    /// A container waiting for confirmation before it is removed: (id, name).
-    pending_remove: Option<(String, String)>,
+    pending_remove: Option<PendingRemove>,
     provision_tail: String,
     tail_read_at: Option<Instant>,
+    apps: AppsUi,
 }
 
 impl DockerPanel {
-    /// A panel for the VM folder `vms_dir`. Reads the manager settings file; the engine itself is
-    /// supplied later through [`set_engine`](Self::set_engine).
     pub fn new(vms_dir: PathBuf) -> Self {
         let settings_path = manager_settings::settings_path(&vms_dir);
         let settings = ManagerSettings::load(&settings_path);
         let docker_cli = std::env::var_os("PATH").is_some_and(|path| find_in_path("docker", &path));
+        let apps = AppsUi::with_cache_path(hub::cache_path(&vms_dir));
         Self {
             vms_dir,
             settings_path,
-            settings,
+            start_docker_on_open: settings.start_docker_on_open,
             engine: None,
             provisioned: false,
             vm_running: false,
@@ -210,35 +196,31 @@ impl DockerPanel {
             pending_remove: None,
             provision_tail: String::new(),
             tail_read_at: None,
+            apps,
         }
     }
 
-    /// Give the panel the engine VM as the manager last read it (`None` when there is none).
     pub fn set_engine(&mut self, engine: Option<VmEntry>) {
         self.provisioned = engine.as_ref().is_some_and(|e| docker::is_provisioned(&e.dir));
         self.engine = engine;
     }
 
-    /// Start the engine when the manager opens, if the user asked for that and it is set up.
     pub fn start_on_open(&mut self, ctx: &egui::Context) {
-        if self.settings.start_docker_on_open && self.provisioned && !self.vm_running {
+        if self.start_docker_on_open && self.provisioned && !self.vm_running {
             self.request_start(ctx);
         }
     }
 
     /// Caption and colour for the sidebar's Docker entry.
-    pub fn sidebar_status(&self) -> (Color32, &'static str) {
+    pub fn sidebar_status(&self, pal: Palette, l: Locale) -> (Color32, &'static str) {
         let view = self.view();
-        (view_color(view), state::status_label(view))
+        (view_color(view, pal), i18n::engine_status_label(l, view))
     }
 
-    /// Once per frame, whether or not the panel is visible. Finishes background work, keeps the
-    /// container watch in step with the VM, and reads `provision.log` while setup runs. Returns
-    /// `true` when the VM list must be reloaded (setup created or replaced the engine).
     pub fn tick(&mut self, ctx: &egui::Context, live_running: bool) -> bool {
-        let reload = self.poll_jobs();
+        let l = i18n::locale_ctx(ctx);
+        let reload = self.poll_jobs(l);
         if !self.jobs.is_empty() {
-            // Elapsed times and spinners move while work is in flight; the idle repaint is 1 s.
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         let now = Instant::now();
@@ -255,6 +237,11 @@ impl DockerPanel {
             self.watch = ContainerWatch::spawn(ctx.clone(), port);
         }
 
+        self.run_deferred_apps(ctx);
+        let port = if self.engine_ready() { self.api_port() } else { None };
+        let engine = self.engine_name();
+        self.apps.tick(ctx, port, &engine);
+
         if matches!(self.view(), EngineView::SettingUp | EngineView::SetupFailed)
             && self.tail_read_at.is_none_or(|t| now.duration_since(t) >= TAIL_INTERVAL)
         {
@@ -265,7 +252,6 @@ impl DockerPanel {
         reload
     }
 
-    /// Draw the panel. Called inside the central area when the Docker entry is selected.
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let view = self.view();
@@ -281,6 +267,9 @@ impl DockerPanel {
             }
         });
         self.remove_window(&ctx);
+        let requests =
+            self.apps.show_window(&ctx, self.engine_ready(), self.vm_running || self.work() == Some(Work::Start));
+        self.handle_apps(&ctx, requests);
     }
 
     // ----- state -------------------------------------------------------------------------
@@ -295,7 +284,10 @@ impl DockerPanel {
         })
     }
 
-    /// The background work in progress (start, stop or setup), if any.
+    fn engine_ready(&self) -> bool {
+        self.vm_running && self.work().is_none() && matches!(self.watch_snapshot_clone().1, Some(Ok(_)))
+    }
+
     fn work(&self) -> Option<Work> {
         self.jobs.iter().find_map(|job| match job.kind {
             JobKind::Work(work) => Some(work),
@@ -314,7 +306,6 @@ impl DockerPanel {
         self.engine.as_ref().and_then(|e| e.def.docker.as_ref()).map(|d| d.api_port)
     }
 
-    /// Where the engine VM lives, or where setup will create it.
     fn setup_dir(&self) -> PathBuf {
         self.engine
             .as_ref()
@@ -330,8 +321,7 @@ impl DockerPanel {
 
     // ----- background jobs ---------------------------------------------------------------
 
-    /// Drain every job's channel. Returns `true` when setup finished, so the VM list must reload.
-    fn poll_jobs(&mut self) -> bool {
+    fn poll_jobs(&mut self, l: Locale) -> bool {
         let mut reload = false;
         for job in std::mem::take(&mut self.jobs) {
             let mut outcome = None;
@@ -344,13 +334,15 @@ impl DockerPanel {
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        outcome = Some(Err("the background task stopped unexpectedly".to_owned()));
+                        outcome = Some(Err(l
+                            .pick("the background task stopped unexpectedly", "背景作業意外中止")
+                            .to_owned()));
                         break;
                     }
                 }
             }
             match outcome {
-                Some(result) => reload |= self.on_finished(&job.kind, result),
+                Some(result) => reload |= self.on_finished(&job.kind, result, l),
                 None => self.jobs.push(job),
             }
         }
@@ -369,14 +361,14 @@ impl DockerPanel {
         }
     }
 
-    /// Record a finished job's result. Returns `true` when the VM list must reload.
-    fn on_finished(&mut self, kind: &JobKind, result: Result<String, String>) -> bool {
+    fn on_finished(&mut self, kind: &JobKind, result: Result<String, String>, l: Locale) -> bool {
         match (kind, result) {
             (JobKind::Work(Work::Setup), Ok(_)) => {
                 self.just_set_up = true;
                 self.start_after_setup = true;
                 self.details_open = false;
-                self.notice = Some((true, "Docker is set up. Starting it now…".to_owned()));
+                self.notice =
+                    Some((true, l.pick("Docker is set up. Starting it now…", "Docker 已完成設定，正在啟動…").to_owned()));
                 true
             }
             (JobKind::Work(Work::Setup), Err(reason)) => {
@@ -387,18 +379,19 @@ impl DockerPanel {
             (JobKind::Work(Work::Start), Ok(_)) => {
                 self.activity = None;
                 self.start_grace_until = Some(Instant::now() + START_GRACE);
-                self.notice = Some((true, "Docker engine is running.".to_owned()));
+                self.notice = Some((true, l.pick("Docker engine is running.", "Docker 引擎正在執行。").to_owned()));
                 false
             }
             (JobKind::Work(Work::Start), Err(e)) => {
                 self.activity = None;
+                self.apps.fail_deferred(&e, l);
                 self.notice = Some((false, e));
                 false
             }
             (JobKind::Work(Work::Stop), Ok(_)) => {
                 self.activity = None;
                 self.start_grace_until = None;
-                self.notice = Some((true, "Docker engine stopped.".to_owned()));
+                self.notice = Some((true, l.pick("Docker engine stopped.", "Docker 引擎已停止。").to_owned()));
                 false
             }
             (JobKind::Work(Work::Stop), Err(e)) => {
@@ -437,8 +430,6 @@ impl DockerPanel {
 
     // ----- actions -----------------------------------------------------------------------
 
-    /// "Set up Docker" and "Try again". Checks the port and the VM folder on the UI thread, since
-    /// both are instant, so their errors appear next to the button.
     fn request_setup(&mut self, ctx: &egui::Context) {
         self.setup_error = None;
         self.notice = None;
@@ -466,13 +457,14 @@ impl DockerPanel {
 
     fn request_start(&mut self, ctx: &egui::Context) {
         let Some(engine) = self.engine.clone() else { return };
+        let l = i18n::locale_ctx(ctx);
         self.start_error = None;
         self.notice = None;
         self.just_set_up = false;
         if !self.vm_running {
-            // A busy port would let the wait succeed against some other engine (Docker Desktop, say).
             let port = engine.def.docker.as_ref().map_or(docker::DEFAULT_API_PORT, |d| d.api_port);
             if let Err(e) = docker::check_api_port(port) {
+                self.apps.fail_deferred(&e, l);
                 self.start_error = Some(e);
                 return;
             }
@@ -492,11 +484,15 @@ impl DockerPanel {
 
     fn request_container(&mut self, ctx: &egui::Context, id: String, name: String, action: ContainerAction) {
         let Some(port) = self.api_port() else { return };
+        let l = i18n::locale_ctx(ctx);
         self.notice = None;
-        let message = match action {
-            ContainerAction::Start => format!("Started '{name}'."),
-            ContainerAction::Stop => format!("Stopped '{name}'."),
-            ContainerAction::Remove => format!("Removed '{name}'."),
+        let message = match (l, action) {
+            (Locale::EnUs, ContainerAction::Start) => format!("Started '{name}'."),
+            (Locale::EnUs, ContainerAction::Stop) => format!("Stopped '{name}'."),
+            (Locale::EnUs, ContainerAction::Remove) => format!("Removed '{name}'."),
+            (Locale::ZhTw, ContainerAction::Start) => format!("已啟動「{name}」。"),
+            (Locale::ZhTw, ContainerAction::Stop) => format!("已停止「{name}」。"),
+            (Locale::ZhTw, ContainerAction::Remove) => format!("已移除「{name}」。"),
         };
         let job_id = id.clone();
         self.spawn(ctx, JobKind::Container { id: job_id, action }, move |_| {
@@ -504,84 +500,185 @@ impl DockerPanel {
         });
     }
 
-    fn request_default_context(&mut self, ctx: &egui::Context) {
+    fn request_remove(&mut self, ctx: &egui::Context, remove: PendingRemove) {
+        if !remove.delete_data {
+            return self.request_container(ctx, remove.id, remove.name, ContainerAction::Remove);
+        }
         let Some(port) = self.api_port() else { return };
-        self.context_notice = None;
-        self.spawn(ctx, JobKind::SetDefaultContext, move |_| set_default_context(port));
+        let l = i18n::locale_ctx(ctx);
+        self.notice = None;
+        let kind = JobKind::Container { id: remove.id.clone(), action: ContainerAction::Remove };
+        self.spawn(ctx, kind, move |_| {
+            let name = &remove.name;
+            api::container_action(port, &remove.id, ContainerAction::Remove)?;
+            for volume in &remove.volumes {
+                api::remove_volume(port, volume).map_err(|e| match l {
+                    Locale::EnUs => format!("Removed '{name}', but its saved data '{volume}' is still there: {e}"),
+                    Locale::ZhTw => format!("已移除「{name}」，但保存資料「{volume}」未能刪除：{e}"),
+                })?;
+            }
+            Ok(match l {
+                Locale::EnUs => format!("Removed '{name}' and its saved data."),
+                Locale::ZhTw => format!("已移除「{name}」及其保存資料。"),
+            })
+        });
     }
 
-    fn set_autostart(&mut self, enabled: bool) {
-        self.settings.start_docker_on_open = enabled;
-        if let Err(e) = self.settings.save(&self.settings_path) {
-            self.notice = Some((false, format!("Could not save the setting: {e}")));
+    fn request_default_context(&mut self, ctx: &egui::Context) {
+        let Some(port) = self.api_port() else { return };
+        let l = i18n::locale_ctx(ctx);
+        self.context_notice = None;
+        self.spawn(ctx, JobKind::SetDefaultContext, move |_| set_default_context(port, l));
+    }
+
+    fn engine_name(&self) -> String {
+        self.engine
+            .as_ref()
+            .and_then(|e| e.dir.file_name())
+            .map_or_else(|| DEFAULT_VM_NAME.to_owned(), |name| name.to_string_lossy().into_owned())
+    }
+
+    fn handle_apps(&mut self, ctx: &egui::Context, requests: Vec<AppsRequest>) {
+        for request in requests {
+            match request {
+                AppsRequest::ContainerAction { id, name, action } => self.request_container(ctx, id, name, action),
+                AppsRequest::AskRemove { id, name, volumes } => {
+                    self.pending_remove = Some(PendingRemove { id, name, volumes, delete_data: false });
+                }
+                other => self.apps_dispatch(ctx, other),
+            }
+        }
+    }
+
+    fn apps_dispatch(&mut self, ctx: &egui::Context, request: AppsRequest) {
+        match self.api_port() {
+            Some(port) if self.engine_ready() => {
+                let engine = self.engine_name();
+                if let Some(rest) = self.apps.dispatch(ctx, port, &engine, request) {
+                    self.handle_apps(ctx, vec![rest]);
+                }
+            }
+            _ => {
+                self.apps.defer(request);
+                self.run_deferred_apps(ctx);
+            }
+        }
+    }
+
+    fn run_deferred_apps(&mut self, ctx: &egui::Context) {
+        if !self.apps.has_deferred() {
+            return;
+        }
+        let l = i18n::locale_ctx(ctx);
+        if self.vm_running {
+            if self.engine_ready() && self.api_port().is_some() {
+                for request in self.apps.take_deferred() {
+                    self.apps_dispatch(ctx, request);
+                }
+            }
+        } else if let Some(error) = self.start_error.clone() {
+            self.apps.fail_deferred(&error, l);
+        } else if self.work().is_none() && self.provisioned && self.engine.is_some() {
+            self.request_start(ctx);
+        }
+    }
+
+    fn set_autostart(&mut self, enabled: bool, l: Locale) {
+        self.start_docker_on_open = enabled;
+        // Reload before saving so theme/locale updated by the manager are preserved.
+        let mut settings = ManagerSettings::load(&self.settings_path);
+        settings.start_docker_on_open = enabled;
+        if let Err(e) = settings.save(&self.settings_path) {
+            let msg = match l {
+                Locale::EnUs => format!("Could not save the setting: {e}"),
+                Locale::ZhTw => format!("無法儲存設定：{e}"),
+            };
+            self.notice = Some((false, msg));
         }
     }
 
     // ----- views -------------------------------------------------------------------------
 
     fn show_welcome(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = theme::palette(ui);
+        let l = i18n::locale(ui);
         ui.add_space(20.0);
         ui.vertical_centered(|ui| {
-            icons::inline(ui, Icon::Container, 56.0, palette::ACCENT);
+            icons::inline(ui, Icon::Container, 56.0, pal.accent);
             ui.add_space(8.0);
-            ui.heading("Run containers with Docker");
+            ui.heading(l.pick("Run containers with Docker", "使用 Docker 執行容器"));
             ui.add_space(4.0);
-            ui.label("MyVM runs a small Linux VM with the Docker engine, so docker commands on Windows just work.");
+            ui.label(
+                RichText::new(l.pick(
+                    "MyVM runs a small Linux VM with the Docker engine, so docker commands on Windows just work.",
+                    "MyVM 會執行內建 Docker 引擎的輕量 Linux 虛擬機，讓 Windows 上的 docker 指令與一鍵應用隨開即用。",
+                ))
+                .color(pal.secondary),
+            );
             ui.add_space(14.0);
             let setup = egui::Button::new(
-                RichText::new("Set up Docker").size(18.0).strong().color(Color32::from_rgb(0x1a, 0x1b, 0x26)),
+                RichText::new(l.pick("Set up Docker", "設定 Docker")).size(17.0).strong().color(pal.on_accent),
             )
-            .fill(palette::ACCENT)
+            .fill(pal.accent)
             .min_size(egui::vec2(170.0, 40.0));
             if ui.add(setup).clicked() {
                 self.request_setup(ctx);
             }
             if let Some(err) = &self.setup_error {
                 ui.add_space(8.0);
-                ui.colored_label(palette::RED, err);
+                ui.colored_label(pal.red, err);
             }
             ui.add_space(20.0);
         });
-        egui::CollapsingHeader::new("Advanced").default_open(false).show(ui, |ui| {
+        egui::CollapsingHeader::new(l.pick("Advanced", "進階設定")).default_open(false).show(ui, |ui| {
             egui::Grid::new("docker_setup_form").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-                ui.label("Disk size");
+                ui.label(l.pick("Disk size", "磁碟大小"));
                 ui.add(egui::DragValue::new(&mut self.form.disk_gib).range(8..=256).suffix(" GiB"));
                 ui.end_row();
-                ui.label("Memory");
+                ui.label(l.pick("Memory", "記憶體"));
                 ui.add(egui::DragValue::new(&mut self.form.ram_gib).range(1..=16).suffix(" GiB"));
                 ui.end_row();
-                ui.label("CPUs");
+                ui.label(l.pick("CPUs", "CPU 核心數"));
                 ui.add(egui::DragValue::new(&mut self.form.vcpus).range(1..=16));
                 ui.end_row();
-                ui.label("API port");
+                ui.label(l.pick("API port", "API 連接埠"));
                 ui.add(egui::DragValue::new(&mut self.form.api_port).range(1..=65535));
                 ui.end_row();
             });
-            ui.weak("The Docker API is reached at 127.0.0.1 on this port. Docker Desktop also uses 2375 by default.");
+            ui.label(
+                RichText::new(l.pick(
+                    "The Docker API is reached at 127.0.0.1 on this port. Docker Desktop also uses 2375 by default.",
+                    "Docker API 會透過 127.0.0.1 的此連接埠提供服務（Docker Desktop 預設也使用 2375）。",
+                ))
+                .small()
+                .color(pal.secondary),
+            );
         });
     }
 
     fn show_setup(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, view: EngineView) {
+        let pal = theme::palette(ui);
+        let l = i18n::locale(ui);
         ui.horizontal(|ui| {
-            icons::dot(ui, view_color(view));
+            icons::dot(ui, view_color(view, pal));
             let title = if view == EngineView::SetupFailed {
-                "Docker engine — Setup failed"
+                l.pick("Docker engine — Setup failed", "Docker 引擎 — 設定失敗")
             } else {
-                "Docker engine — Setting up"
+                l.pick("Docker engine — Setting up", "Docker 引擎 — 設定中")
             };
             ui.heading(title);
         });
         ui.add_space(8.0);
 
         if let Some(reason) = self.setup.failed.clone() {
-            let first = reason.lines().next().unwrap_or("Setup did not finish.");
+            let first = reason.lines().next().unwrap_or_else(|| l.pick("Setup did not finish.", "設定未能完成。"));
             notice_line(ui, false, first);
             ui.add_space(4.0);
-            if icons::icon_button(ui, Icon::Reset, "Try again", palette::ACCENT).clicked() {
+            if icons::icon_button(ui, Icon::Reset, l.pick("Try again", "重試"), pal.accent).clicked() {
                 self.request_setup(ctx);
             }
             if let Some(err) = &self.setup_error {
-                ui.colored_label(palette::RED, err);
+                ui.colored_label(pal.red, err);
             }
             ui.add_space(8.0);
         }
@@ -591,7 +688,11 @@ impl DockerPanel {
         ui.add(egui::ProgressBar::new(self.setup.fraction()).show_percentage().desired_width(420.0));
         ui.add_space(6.0);
 
-        let label = if self.details_open { "Hide details" } else { "Show details" };
+        let label = if self.details_open {
+            l.pick("Hide details", "隱藏詳細資訊")
+        } else {
+            l.pick("Show details", "顯示詳細資訊")
+        };
         if ui.small_button(label).clicked() {
             self.details_open = !self.details_open;
         }
@@ -601,14 +702,17 @@ impl DockerPanel {
     }
 
     fn stepper(&self, ui: &mut egui::Ui, steps: [StepState; 4], elapsed: Option<Duration>) {
-        for (i, (state, label)) in steps.into_iter().zip(STEP_LABELS).enumerate() {
+        let pal = theme::palette(ui);
+        let l = i18n::locale(ui);
+        for (i, state) in steps.into_iter().enumerate() {
+            let label = i18n::setup_step_label(l, i);
             ui.horizontal(|ui| {
                 match state {
                     StepState::Done => {
-                        icons::inline(ui, Icon::Check, 16.0, palette::GREEN);
+                        icons::inline(ui, Icon::Check, 16.0, pal.green);
                     }
                     StepState::Failed => {
-                        icons::inline(ui, Icon::Close, 16.0, palette::RED);
+                        icons::inline(ui, Icon::Close, 16.0, pal.red);
                     }
                     StepState::Active => {
                         ui.add(egui::Spinner::new().size(16.0));
@@ -619,32 +723,38 @@ impl DockerPanel {
                 }
                 let caption = match state {
                     StepState::Active => RichText::new(format!("{}. {label}", i + 1)).strong(),
-                    StepState::Pending => RichText::new(format!("{}. {label}", i + 1)).weak(),
+                    StepState::Pending => RichText::new(format!("{}. {label}", i + 1)).color(pal.muted),
                     _ => RichText::new(format!("{}. {label}", i + 1)),
                 };
                 ui.label(caption);
-                if let Some(detail) = self.step_detail(i, state, elapsed) {
-                    ui.weak(detail);
+                if let Some(detail) = self.step_detail(i, state, elapsed, l) {
+                    ui.label(RichText::new(detail).color(pal.secondary));
                 }
             });
         }
     }
 
-    fn step_detail(&self, index: usize, state: StepState, elapsed: Option<Duration>) -> Option<String> {
+    fn step_detail(&self, index: usize, state: StepState, elapsed: Option<Duration>, l: Locale) -> Option<String> {
         if state != StepState::Active {
             return None;
         }
         match (index, self.setup.download, elapsed) {
-            (0, Some((done, Some(total))), _) if total > 0 => {
-                Some(format!("{}%  ({} of {} MiB)", done * 100 / total, done >> 20, total >> 20))
-            }
+            (0, Some((done, Some(total))), _) if total > 0 => Some(format!(
+                "{}%  ({})",
+                done * 100 / total,
+                i18n::size_progress(l, done, total)
+            )),
             (0, Some((done, None)), _) => Some(format!("{} MiB", done >> 20)),
-            (2, _, Some(elapsed)) => Some(format!("about 1–2 minutes · {}s", elapsed.as_secs())),
+            (2, _, Some(elapsed)) => Some(match l {
+                Locale::EnUs => format!("about 1–2 minutes · {}s", elapsed.as_secs()),
+                Locale::ZhTw => format!("約需 1–2 分鐘 · {} 秒", elapsed.as_secs()),
+            }),
             _ => None,
         }
     }
 
     fn log_view(&self, ui: &mut egui::Ui) {
+        let l = i18n::locale(ui);
         let mut text = self.setup.lines.join("\n");
         match &self.setup.failed {
             Some(reason) => {
@@ -658,7 +768,7 @@ impl DockerPanel {
             None => {}
         }
         if text.trim().is_empty() {
-            text = "No output yet.".to_owned();
+            text = l.pick("No output yet.", "尚無輸出。").to_owned();
         }
         egui::Frame::group(ui.style()).show(ui, |ui| {
             egui::ScrollArea::vertical()
@@ -673,26 +783,30 @@ impl DockerPanel {
     }
 
     fn show_engine(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, view: EngineView) {
+        let pal = theme::palette(ui);
+        let l = i18n::locale(ui);
         if self.start_after_setup && view == EngineView::Stopped {
             self.start_after_setup = false;
             self.request_start(ctx);
         }
         let version = self.watch_snapshot_clone().0;
         ui.horizontal(|ui| {
-            icons::dot(ui, view_color(view));
-            ui.heading(header_title(view, version.as_deref()));
+            icons::dot(ui, view_color(view, pal));
+            ui.heading(i18n::engine_header_title(l, view, version.as_deref()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if view == EngineView::Stopped {
                     let start = egui::Button::new(
-                        RichText::new("Start").size(18.0).strong().color(Color32::from_rgb(0x1a, 0x1b, 0x26)),
+                        RichText::new(l.pick("Start", "啟動")).size(16.0).strong().color(pal.on_green),
                     )
-                    .fill(palette::GREEN)
-                    .min_size(egui::vec2(120.0, 40.0));
+                    .fill(pal.green)
+                    .min_size(egui::vec2(110.0, 36.0));
                     if ui.add(start).clicked() {
                         self.request_start(ctx);
                     }
                 }
-                if view == EngineView::Running && icons::icon_button(ui, Icon::Stop, "Stop", palette::RED).clicked() {
+                if view == EngineView::Running
+                    && icons::icon_button(ui, Icon::Stop, l.pick("Stop", "停止"), pal.red).clicked()
+                {
                     self.request_stop(ctx);
                 }
             });
@@ -702,30 +816,54 @@ impl DockerPanel {
         match view {
             EngineView::Stopped => {
                 if self.just_set_up {
-                    self.stepper(ui, SetupTracker { stage: Some(docker::Stage::Ready), ..Default::default() }.steps(), None);
+                    self.stepper(
+                        ui,
+                        SetupTracker { stage: Some(docker::Stage::Ready), ..Default::default() }.steps(),
+                        None,
+                    );
                     ui.add_space(6.0);
-                    ui.label("Press Start to run it.");
+                    ui.label(l.pick("Press Start to run it.", "請按下「啟動」開始執行。"));
                 } else {
-                    ui.label("The engine is stopped. Press Start to run containers.");
+                    ui.label(
+                        RichText::new(l.pick(
+                            "The engine is stopped. Press Start to run containers.",
+                            "引擎已停止。請按下「啟動」或直接執行容器。",
+                        ))
+                        .color(pal.secondary),
+                    );
                 }
                 if let Some(err) = &self.start_error {
                     ui.add_space(6.0);
-                    ui.colored_label(palette::RED, err);
+                    ui.colored_label(pal.red, err);
+                }
+                ui.add_space(10.0);
+                if docker_apps_ui::run_button(ui) {
+                    self.apps.open_window();
+                    if self.work().is_none() {
+                        self.request_start(ctx);
+                    }
                 }
             }
             EngineView::Starting | EngineView::Stopping => {
                 let (work, text) = if view == EngineView::Starting {
-                    (Work::Start, "Starting the engine. This usually takes about 30 seconds.")
+                    (
+                        Work::Start,
+                        l.pick("Starting the engine. This usually takes about 30 seconds.", "正在啟動引擎，通常約需 30 秒。"),
+                    )
                 } else {
-                    (Work::Stop, "Shutting the engine down cleanly.")
+                    (Work::Stop, l.pick("Shutting the engine down cleanly.", "正在安全關閉引擎。"))
                 };
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new());
                     let secs = self.work_elapsed(work).map_or(0, |d| d.as_secs());
-                    ui.label(format!("{text}  {secs}s"));
+                    let suffix = match l {
+                        Locale::EnUs => format!("{secs}s"),
+                        Locale::ZhTw => format!("{secs} 秒"),
+                    };
+                    ui.label(format!("{text}  {suffix}"));
                 });
                 if let Some(activity) = &self.activity {
-                    ui.weak(activity);
+                    ui.label(RichText::new(activity).color(pal.secondary));
                 }
             }
             EngineView::Running => {
@@ -733,6 +871,9 @@ impl DockerPanel {
                     self.show_connect(ui, ctx, port);
                     ui.add_space(12.0);
                     self.show_containers(ui, ctx);
+                    ui.add_space(12.0);
+                    let requests = self.apps.show_images(ui, true);
+                    self.handle_apps(ctx, requests);
                 }
             }
             _ => {}
@@ -740,16 +881,31 @@ impl DockerPanel {
 
         ui.add_space(14.0);
         ui.separator();
-        let mut autostart = self.settings.start_docker_on_open;
-        if ui.checkbox(&mut autostart, "Start automatically when MyVM opens").changed() {
-            self.set_autostart(autostart);
+        let mut autostart = self.start_docker_on_open;
+        if ui
+            .checkbox(
+                &mut autostart,
+                l.pick("Start automatically when MyVM opens", "開啟 MyVM 時自動啟動 Docker"),
+            )
+            .changed()
+        {
+            self.set_autostart(autostart, l);
         }
         self.show_footer(ui);
     }
 
     fn show_connect(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, port: u16) {
-        icons::section_header(ui, Icon::Network, "Connect from Windows");
-        ui.label("Point the Windows docker command at this engine:");
+        let l = i18n::locale(ui);
+        egui::CollapsingHeader::new(l.pick("Connect from Windows (for terminal users)", "從 Windows 終端機連線"))
+            .id_salt("docker_connect")
+            .default_open(false)
+            .show(ui, |ui| self.connect_body(ui, ctx, port));
+    }
+
+    fn connect_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, port: u16) {
+        let pal = theme::palette(ui);
+        let l = i18n::locale(ui);
+        ui.label(l.pick("Point the Windows docker command at this engine:", "將 Windows 的 docker 指令指向此引擎："));
         copy_row(ui, ctx, "PowerShell", &format!("$env:DOCKER_HOST=\"tcp://127.0.0.1:{port}\""));
         copy_row(ui, ctx, "cmd", &format!("set DOCKER_HOST=tcp://127.0.0.1:{port}"));
         ui.add_space(4.0);
@@ -757,14 +913,27 @@ impl DockerPanel {
             let enabled = self.docker_cli;
             let clicked = ui
                 .add_enabled_ui(enabled, |ui| {
-                    icons::icon_button(ui, Icon::Check, "Set as default for docker", palette::ACCENT).clicked()
+                    icons::icon_button(
+                        ui,
+                        Icon::Check,
+                        l.pick("Set as default for docker", "設為 docker 預設環境"),
+                        pal.accent,
+                    )
+                    .clicked()
                 })
                 .inner;
             if clicked {
                 self.request_default_context(ctx);
             }
             if !enabled {
-                ui.weak("The docker command is not on this PC's PATH, so MyVM cannot set it up.");
+                ui.label(
+                    RichText::new(l.pick(
+                        "The docker command is not on this PC's PATH, so MyVM cannot set it up.",
+                        "系統 PATH 中找不到 docker 指令，因此無法自動設定。",
+                    ))
+                    .small()
+                    .color(pal.secondary),
+                );
             }
         });
         if let Some((ok, text)) = self.context_notice.clone() {
@@ -773,153 +942,115 @@ impl DockerPanel {
     }
 
     fn show_containers(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        icons::section_header(ui, Icon::Layers, "Containers");
+        let pal = theme::palette(ui);
+        let l = i18n::locale(ui);
+        icons::section_header(ui, Icon::Layers, l.pick("Containers", "容器"));
+        self.apps.show_containers_top(ui);
         match self.watch_snapshot_clone().1 {
             None => {
-                ui.weak("Checking the engine…");
+                ui.label(RichText::new(l.pick("Checking the engine…", "正在檢查引擎狀態…")).color(pal.secondary));
             }
             Some(Err(e)) => {
-                ui.colored_label(palette::AMBER, "The engine is not answering yet.");
-                ui.weak(e);
-            }
-            Some(Ok(list)) if list.is_empty() => {
-                ui.label("No containers yet. Try:");
-                ui.horizontal(|ui| {
-                    ui.monospace(FIRST_CONTAINER);
-                    if ui.small_button("Copy").clicked() {
-                        ctx.copy_text(FIRST_CONTAINER.to_owned());
-                    }
-                });
+                ui.colored_label(
+                    pal.amber,
+                    l.pick("The engine is not answering yet.", "引擎尚未回應。"),
+                );
+                ui.label(RichText::new(e).small().color(pal.secondary));
             }
             Some(Ok(mut list)) => {
                 state::sort_for_table(&mut list);
-                self.container_table(ui, ctx, &list);
+                let busy: Vec<String> = self
+                    .jobs
+                    .iter()
+                    .filter_map(|job| match &job.kind {
+                        JobKind::Container { id, .. } => Some(id.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let requests = self.apps.show_container_list(ui, &list, &busy);
+                self.handle_apps(ctx, requests);
             }
         }
     }
 
-    fn container_table(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, list: &[ContainerSummary]) {
-        let busy: Vec<String> = self
-            .jobs
-            .iter()
-            .filter_map(|job| match &job.kind {
-                JobKind::Container { id, .. } => Some(id.clone()),
-                _ => None,
-            })
-            .collect();
-        let mut actions: Vec<(String, String, ContainerAction)> = Vec::new();
-        let mut removes: Vec<(String, String)> = Vec::new();
-        let mut links: Vec<u16> = Vec::new();
-
-        egui::Grid::new("docker_containers")
-            .num_columns(6)
-            .spacing([14.0, 8.0])
-            .striped(true)
-            .show(ui, |ui| {
-                ui.label("");
-                ui.strong("Name");
-                ui.strong("Image");
-                ui.strong("Status");
-                ui.strong("Ports");
-                ui.label("");
-                ui.end_row();
-
-                for container in list {
-                    let running = state::is_running(container);
-                    let name = state::display_name(container);
-                    let is_busy = busy.contains(&container.id);
-                    icons::status_dot(ui, running);
-                    ui.strong(&name);
-                    ui.label(&container.image);
-                    ui.label(&container.status);
-                    ui.horizontal(|ui| {
-                        let ports = state::published_tcp_ports(container);
-                        if ports.is_empty() {
-                            ui.weak("—");
-                        }
-                        for p in ports {
-                            if ui.link(format!("localhost:{p}")).clicked() {
-                                links.push(p);
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add_enabled_ui(!is_busy, |ui| {
-                            if running {
-                                if icons::small_icon_button(ui, Icon::Stop, "Stop", palette::RED).clicked() {
-                                    actions.push((container.id.clone(), name.clone(), ContainerAction::Stop));
-                                }
-                            } else if icons::small_icon_button(ui, Icon::Play, "Start", palette::GREEN).clicked() {
-                                actions.push((container.id.clone(), name.clone(), ContainerAction::Start));
-                            }
-                            if icons::small_icon_button(ui, Icon::Trash, "Remove", palette::RED).clicked() {
-                                removes.push((container.id.clone(), name.clone()));
-                            }
-                        });
-                        if is_busy {
-                            ui.spinner();
-                        }
-                    });
-                    ui.end_row();
-                }
-            });
-
-        for (id, name, action) in actions {
-            self.request_container(ctx, id, name, action);
-        }
-        for (id, name) in removes {
-            self.pending_remove = Some((id, name));
-        }
-        for p in links {
-            open_url(&format!("http://localhost:{p}"));
-        }
-    }
-
-    /// Confirmation before a container is removed.
     fn remove_window(&mut self, ctx: &egui::Context) {
-        let Some((id, name)) = self.pending_remove.clone() else { return };
+        let Some(mut pending) = self.pending_remove.take() else { return };
         let mut confirm = false;
         let mut cancel = false;
+        let pal = theme::palette_ctx(ctx);
+        let l = i18n::locale_ctx(ctx);
         let text_color = ctx.style().visuals.text_color();
-        let _ = egui::Window::new("Remove container?")
+        let _ = egui::Window::new(l.pick("Remove container?", "確定移除容器？"))
+            .id(egui::Id::new("myvm_remove_container_dialog"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label(format!(
-                    "Remove '{name}'? A running container is stopped first, and anything it kept only inside \
-                     the container is lost."
-                ));
+                let prompt = match l {
+                    Locale::EnUs => format!(
+                        "Remove '{}'? A running container is stopped first, and anything it kept only inside \
+                         the container is lost.",
+                        pending.name
+                    ),
+                    Locale::ZhTw => format!(
+                        "確定要移除「{}」嗎？執行中的容器會先停止，僅存在容器內部的資料將會遺失。",
+                        pending.name
+                    ),
+                };
+                ui.label(prompt);
+                if !pending.volumes.is_empty() {
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut pending.delete_data, l.pick("Also delete its saved data", "同時刪除保存的資料"));
+                    ui.label(
+                        RichText::new(if pending.delete_data {
+                            l.pick(
+                                "Databases and files it saved are deleted for good.",
+                                "此容器保存的資料庫與檔案將永久刪除。",
+                            )
+                        } else {
+                            l.pick(
+                                "Its saved data is kept, and is used again the next time you run this app.",
+                                "保存的資料將會保留，下次執行此應用時可繼續使用。",
+                            )
+                        })
+                        .small()
+                        .color(pal.secondary),
+                    );
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if icons::icon_button(ui, Icon::Trash, "Remove", palette::RED).clicked() {
+                    if icons::icon_button(ui, Icon::Trash, l.pick("Remove", "移除"), pal.red).clicked() {
                         confirm = true;
                     }
-                    if icons::icon_button(ui, Icon::Close, "Cancel", text_color).clicked() {
+                    if icons::icon_button(ui, Icon::Close, l.pick("Cancel", "取消"), text_color).clicked() {
                         cancel = true;
                     }
                 });
             });
         if confirm {
-            self.pending_remove = None;
-            self.request_container(ctx, id, name, ContainerAction::Remove);
-        } else if cancel {
-            self.pending_remove = None;
+            self.request_remove(ctx, pending);
+        } else if !cancel {
+            self.pending_remove = Some(pending);
         }
     }
 
     fn show_footer(&mut self, ui: &mut egui::Ui) {
         let Some(engine) = self.engine.clone() else { return };
+        let l = i18n::locale(ui);
         let text_color = ui.visuals().text_color();
         let log = ipc::vm_log_path(&engine);
         let has_log = log.exists();
         ui.horizontal(|ui| {
             ui.add_enabled_ui(has_log, |ui| {
-                if icons::small_icon_button(ui, Icon::File, "Open VM log", text_color).clicked() {
+                if icons::small_icon_button(ui, Icon::File, l.pick("Open VM log", "開啟 VM 紀錄"), text_color)
+                    .clicked()
+                {
                     open_in_explorer(&log);
                 }
             });
-            if icons::small_icon_button(ui, Icon::FolderOpen, "Open VM folder", text_color).clicked() {
+            if icons::small_icon_button(ui, Icon::FolderOpen, l.pick("Open VM folder", "開啟 VM 資料夾"), text_color)
+                .clicked()
+            {
                 open_in_explorer(&engine.dir);
             }
         });
@@ -927,11 +1058,12 @@ impl DockerPanel {
 }
 
 /// A status line: a green tick for success, a red warning for a failure.
-fn notice_line(ui: &mut egui::Ui, ok: bool, text: &str) {
+pub(crate) fn notice_line(ui: &mut egui::Ui, ok: bool, text: &str) {
+    let pal = theme::palette(ui);
     let (icon, color) = if ok {
-        (Icon::Check, palette::GREEN)
+        (Icon::Check, pal.green)
     } else {
-        (Icon::Warning, palette::RED)
+        (Icon::Warning, pal.red)
     };
     ui.horizontal_wrapped(|ui| {
         icons::inline(ui, icon, 16.0, color);
@@ -939,55 +1071,39 @@ fn notice_line(ui: &mut egui::Ui, ok: bool, text: &str) {
     });
 }
 
-/// One labelled, read-only command with a Copy button.
 fn copy_row(ui: &mut egui::Ui, ctx: &egui::Context, label: &str, text: &str) {
+    let pal = theme::palette(ui);
+    let l = i18n::locale(ui);
     ui.horizontal(|ui| {
-        ui.add_sized([72.0, 18.0], egui::Label::new(RichText::new(label).weak()));
+        ui.add_sized([72.0, 18.0], egui::Label::new(RichText::new(label).color(pal.secondary)));
         ui.monospace(text);
-        if ui.small_button("Copy").clicked() {
+        if ui.small_button(l.pick("Copy", "複製")).clicked() {
             ctx.copy_text(text.to_owned());
         }
     });
 }
 
-fn view_color(view: EngineView) -> Color32 {
+fn view_color(view: EngineView, pal: Palette) -> Color32 {
     match view {
-        EngineView::Running => palette::GREEN,
-        EngineView::SettingUp | EngineView::Starting | EngineView::Stopping => palette::AMBER,
-        EngineView::SetupFailed => palette::RED,
-        EngineView::NotSetUp | EngineView::Stopped => palette::MUTED,
+        EngineView::Running => pal.green,
+        EngineView::SettingUp | EngineView::Starting | EngineView::Stopping => pal.amber,
+        EngineView::SetupFailed => pal.red,
+        EngineView::NotSetUp | EngineView::Stopped => pal.muted,
     }
 }
 
-fn header_title(view: EngineView, version: Option<&str>) -> String {
-    match (view, version) {
-        (EngineView::Running, Some(v)) => format!("Docker engine — Running · Docker {v}"),
-        (EngineView::Running, None) => "Docker engine — Running".to_owned(),
-        (EngineView::Starting, _) => "Docker engine — Starting…".to_owned(),
-        (EngineView::Stopping, _) => "Docker engine — Stopping…".to_owned(),
-        (EngineView::SetupFailed, _) => "Docker engine — Setup failed".to_owned(),
-        (EngineView::SettingUp, _) => "Docker engine — Setting up".to_owned(),
-        (EngineView::NotSetUp, _) => "Docker engine — Not set up".to_owned(),
-        (EngineView::Stopped, _) => "Docker engine — Stopped".to_owned(),
-    }
-}
-
-/// The last `n` lines of `text`.
 fn last_lines(text: &str, n: usize) -> String {
     let mut lines: Vec<&str> = text.lines().rev().take(n).collect();
     lines.reverse();
     lines.join("\n")
 }
 
-/// Remove ANSI/VT escape sequences (colours, cursor moves) and other control characters
-/// that the guest's serial console writes, keeping newlines and tabs.
-fn strip_terminal_codes(text: &str) -> String {
+pub(crate) fn strip_terminal_codes(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\u{1b}' => match chars.peek() {
-                // CSI: ESC [ params... final byte in 0x40..=0x7E.
                 Some('[') => {
                     chars.next();
                     for d in chars.by_ref() {
@@ -996,7 +1112,6 @@ fn strip_terminal_codes(text: &str) -> String {
                         }
                     }
                 }
-                // Two-byte escapes such as ESC 7 / ESC 8 (save/restore cursor).
                 Some(_) => {
                     chars.next();
                 }
@@ -1010,17 +1125,14 @@ fn strip_terminal_codes(text: &str) -> String {
     out
 }
 
-/// Whether `name` exists in one of the folders listed in `path_var` (with `.exe` on Windows).
 fn find_in_path(name: &str, path_var: &OsStr) -> bool {
     std::env::split_paths(path_var).any(|dir| dir.join(name).is_file() || dir.join(format!("{name}.exe")).is_file())
 }
 
-/// Make a console program started by the manager run without opening a console window.
 fn no_window(cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        /// `CREATE_NO_WINDOW`.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
@@ -1028,7 +1140,6 @@ fn no_window(cmd: &mut Command) {
     let _ = cmd;
 }
 
-/// Run the Windows `docker` CLI with `args`, capturing its output.
 fn docker_cli(args: &[&str]) -> Result<Output, String> {
     let mut cmd = Command::new("docker");
     cmd.args(args);
@@ -1044,9 +1155,7 @@ fn check_output(output: &Output, what: &str) -> Result<(), String> {
     }
 }
 
-/// Create the `myvm` Docker context pointing at `port` (or repoint it if it exists), then make it
-/// the default. Runs the Windows `docker` CLI, so it is called from a background thread.
-fn set_default_context(port: u16) -> Result<String, String> {
+fn set_default_context(port: u16, l: Locale) -> Result<String, String> {
     let host = format!("host=tcp://127.0.0.1:{port}");
     let created = docker_cli(&["context", "create", CONTEXT_NAME, "--docker", host.as_str()])?;
     if !created.status.success() {
@@ -1054,12 +1163,14 @@ fn set_default_context(port: u16) -> Result<String, String> {
         if !stderr.contains("already exists") {
             return Err(format!("docker context create: {}", stderr.trim()));
         }
-        // Left over from an earlier engine, possibly on another port: point it at this one.
         let updated = docker_cli(&["context", "update", CONTEXT_NAME, "--docker", host.as_str()])?;
         check_output(&updated, "docker context update")?;
     }
     check_output(&docker_cli(&["context", "use", CONTEXT_NAME])?, "docker context use")?;
-    Ok(format!("Docker commands now use the '{CONTEXT_NAME}' context (tcp://127.0.0.1:{port})."))
+    Ok(match l {
+        Locale::EnUs => format!("Docker commands now use the '{CONTEXT_NAME}' context (tcp://127.0.0.1:{port})."),
+        Locale::ZhTw => format!("docker 指令已切換至「{CONTEXT_NAME}」環境（tcp://127.0.0.1:{port}）。"),
+    })
 }
 
 #[cfg(test)]
@@ -1101,13 +1212,19 @@ mod tests {
     }
 
     #[test]
-    fn header_titles_follow_the_view() {
-        assert_eq!(header_title(EngineView::Stopped, None), "Docker engine — Stopped");
-        assert_eq!(header_title(EngineView::Running, Some("29.10.2")), "Docker engine — Running · Docker 29.10.2");
-        assert_eq!(header_title(EngineView::Running, None), "Docker engine — Running");
-        assert_eq!(view_color(EngineView::Running), palette::GREEN);
-        assert_eq!(view_color(EngineView::Starting), palette::AMBER);
-        assert_eq!(view_color(EngineView::SetupFailed), palette::RED);
-        assert_eq!(view_color(EngineView::Stopped), palette::MUTED);
+    fn header_titles_and_colors_follow_the_view_and_theme() {
+        assert_eq!(i18n::engine_header_title(Locale::EnUs, EngineView::Stopped, None), "Docker engine — Stopped");
+        assert_eq!(
+            i18n::engine_header_title(Locale::EnUs, EngineView::Running, Some("29.10.2")),
+            "Docker engine — Running · Docker 29.10.2"
+        );
+        assert_eq!(
+            i18n::engine_header_title(Locale::ZhTw, EngineView::Running, None),
+            "Docker 引擎 — 執行中"
+        );
+        assert_eq!(view_color(EngineView::Running, theme::DARK), theme::DARK.green);
+        assert_eq!(view_color(EngineView::Starting, theme::LIGHT), theme::LIGHT.amber);
+        assert_eq!(view_color(EngineView::SetupFailed, theme::DARK), theme::DARK.red);
+        assert_eq!(view_color(EngineView::Stopped, theme::LIGHT), theme::LIGHT.muted);
     }
 }

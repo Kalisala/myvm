@@ -257,6 +257,18 @@ pub fn is_running(container: &ContainerSummary) -> bool {
     container.state == "running"
 }
 
+/// The volumes MyVM made for this container, which outlive it. Volumes made by anything else are left
+/// out, so MyVM never offers to delete them.
+pub fn data_volumes(c: &ContainerSummary) -> Vec<String> {
+    let own = format!("{}-", display_name(c));
+    let made_here = c.labels.contains_key("io.myvm.app");
+    c.mounts
+        .iter()
+        .filter(|m| made_here && m.kind == "volume" && m.name.starts_with(&own))
+        .map(|m| m.name.clone())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::api::PortEntry;
@@ -284,11 +296,23 @@ mod tests {
             state: state.to_owned(),
             status: "Up 3 minutes".to_owned(),
             ports,
+            labels: std::collections::BTreeMap::new(),
+            mounts: Vec::new(),
         }
     }
 
+    #[test]
+    fn only_volumes_myvm_made_for_the_container_are_offered_for_deletion() {
+        let mount = |kind: &str, name: &str| crate::docker::api::MountEntry { kind: kind.into(), name: name.into() };
+        let mut c = container("1", "myvm-postgres", "running", vec![]);
+        c.mounts = vec![mount("volume", "myvm-postgres-data"), mount("volume", "shared"), mount("bind", "")];
+        assert!(data_volumes(&c).is_empty(), "not started by MyVM");
+        c.labels.insert("io.myvm.app".into(), "postgres".into());
+        assert_eq!(data_volumes(&c), vec!["myvm-postgres-data"]);
+    }
+
     fn tcp(public: u16) -> PortEntry {
-        PortEntry { public_port: Some(public), kind: "tcp".to_owned() }
+        PortEntry { public_port: Some(public), private_port: None, kind: "tcp".to_owned() }
     }
 
     #[test]
@@ -451,9 +475,9 @@ mod tests {
             "running",
             vec![
                 tcp(8080),
-                PortEntry { public_port: Some(8080), kind: "tcp".into() }, // IPv6 twin
-                PortEntry { public_port: Some(5353), kind: "udp".into() },
-                PortEntry { public_port: None, kind: "tcp".into() },
+                PortEntry { public_port: Some(8080), private_port: None, kind: "tcp".into() }, // IPv6 twin
+                PortEntry { public_port: Some(5353), private_port: None, kind: "udp".into() },
+                PortEntry { public_port: None, private_port: None, kind: "tcp".into() },
                 tcp(3000),
             ],
         );

@@ -11,7 +11,12 @@ use eframe::egui::{
 };
 use resvg::{tiny_skia, usvg};
 
-/// Colors shared by the logo and the UI chrome.
+use crate::i18n;
+use crate::theme;
+
+/// Colors shared by the logo and the UI chrome (dark defaults; prefer `theme::palette(ui)` for
+/// theme-adaptive colors).
+#[allow(dead_code)]
 pub mod palette {
     use eframe::egui::Color32;
 
@@ -44,6 +49,7 @@ pub enum Icon {
     Layers,
     Memory,
     Monitor,
+    Moon,
     Network,
     Pin,
     Play,
@@ -58,11 +64,21 @@ pub enum Icon {
     Shield,
     Sliders,
     Stop,
+    Sun,
     Trash,
     Unpin,
     Unplug,
     Usb,
     Warning,
+    Code,
+    Database,
+    Download,
+    External,
+    Globe,
+    Image,
+    Search,
+    Terminal,
+    Wrench,
 }
 
 impl Icon {
@@ -85,6 +101,7 @@ impl Icon {
         Icon::Layers,
         Icon::Memory,
         Icon::Monitor,
+        Icon::Moon,
         Icon::Network,
         Icon::Pin,
         Icon::Play,
@@ -99,11 +116,21 @@ impl Icon {
         Icon::Shield,
         Icon::Sliders,
         Icon::Stop,
+        Icon::Sun,
         Icon::Trash,
         Icon::Unpin,
         Icon::Unplug,
         Icon::Usb,
         Icon::Warning,
+        Icon::Code,
+        Icon::Database,
+        Icon::Download,
+        Icon::External,
+        Icon::Globe,
+        Icon::Image,
+        Icon::Search,
+        Icon::Terminal,
+        Icon::Wrench,
     ];
 
     fn svg(self) -> &'static str {
@@ -124,6 +151,7 @@ impl Icon {
             Icon::Layers => include_str!("../../../assets/icons/layers.svg"),
             Icon::Memory => include_str!("../../../assets/icons/memory.svg"),
             Icon::Monitor => include_str!("../../../assets/icons/monitor.svg"),
+            Icon::Moon => include_str!("../../../assets/icons/moon.svg"),
             Icon::Network => include_str!("../../../assets/icons/network.svg"),
             Icon::Pin => include_str!("../../../assets/icons/pin.svg"),
             Icon::Play => include_str!("../../../assets/icons/play.svg"),
@@ -138,11 +166,21 @@ impl Icon {
             Icon::Shield => include_str!("../../../assets/icons/shield.svg"),
             Icon::Sliders => include_str!("../../../assets/icons/sliders.svg"),
             Icon::Stop => include_str!("../../../assets/icons/stop.svg"),
+            Icon::Sun => include_str!("../../../assets/icons/sun.svg"),
             Icon::Trash => include_str!("../../../assets/icons/trash.svg"),
             Icon::Unpin => include_str!("../../../assets/icons/unpin.svg"),
             Icon::Unplug => include_str!("../../../assets/icons/unplug.svg"),
             Icon::Usb => include_str!("../../../assets/icons/usb.svg"),
             Icon::Warning => include_str!("../../../assets/icons/warning.svg"),
+            Icon::Code => include_str!("../../../assets/icons/code.svg"),
+            Icon::Database => include_str!("../../../assets/icons/database.svg"),
+            Icon::Download => include_str!("../../../assets/icons/download.svg"),
+            Icon::External => include_str!("../../../assets/icons/external.svg"),
+            Icon::Globe => include_str!("../../../assets/icons/globe.svg"),
+            Icon::Image => include_str!("../../../assets/icons/image.svg"),
+            Icon::Search => include_str!("../../../assets/icons/search.svg"),
+            Icon::Terminal => include_str!("../../../assets/icons/terminal.svg"),
+            Icon::Wrench => include_str!("../../../assets/icons/wrench.svg"),
         }
     }
 }
@@ -313,14 +351,15 @@ fn labelled(
     }
 
     let style = ui.style().clone();
+    let pal = theme::palette(ui);
     let (fill, stroke, text_color, icon_tint, rounding) = match look {
         Look::Tab { selected } => {
             let hovered = enabled && response.hovered();
             let (fill, stroke, text) = if selected {
                 (
-                    Color32::from_rgba_unmultiplied(0x7a, 0xa2, 0xf7, 46),
-                    Stroke::new(1.0_f32, palette::ACCENT.gamma_multiply(0.5)),
-                    palette::ACCENT,
+                    pal.accent_wash,
+                    Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.55)),
+                    pal.accent,
                 )
             } else if hovered {
                 (
@@ -329,7 +368,7 @@ fn labelled(
                     style.visuals.text_color(),
                 )
             } else {
-                (Color32::TRANSPARENT, Stroke::NONE, palette::MUTED)
+                (Color32::TRANSPARENT, Stroke::NONE, pal.secondary)
             };
             (fill, stroke, text, text, egui::CornerRadius::same(6))
         }
@@ -414,11 +453,12 @@ pub fn small_icon_button(ui: &mut Ui, icon: Icon, text: &str, tint: Color32) -> 
 
 /// A selectable tab with an icon and text. The selected tab gets an accent wash.
 pub fn tab_button(ui: &mut Ui, icon: Icon, text: &str, selected: bool) -> Response {
+    let muted = theme::palette(ui).muted;
     labelled(
         ui,
         text,
         icon,
-        palette::MUTED,
+        muted,
         Metrics {
             icon: 16.0,
             small: false,
@@ -439,11 +479,12 @@ pub fn ghost_button(ui: &mut Ui, icon: Icon, size: f32, tooltip: &str) -> Respon
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(hit), sense);
     if ui.is_rect_visible(rect) {
         let style = ui.style().clone();
+        let pal = theme::palette(ui);
         let (fill, stroke, tint) = if !enabled {
             (
                 Color32::TRANSPARENT,
                 Stroke::NONE,
-                palette::MUTED.gamma_multiply(0.45),
+                pal.muted.gamma_multiply(0.45),
             )
         } else if response.is_pointer_button_down_on() {
             (
@@ -458,7 +499,7 @@ pub fn ghost_button(ui: &mut Ui, icon: Icon, size: f32, tooltip: &str) -> Respon
                 style.visuals.text_color(),
             )
         } else {
-            (Color32::TRANSPARENT, Stroke::NONE, palette::MUTED)
+            (Color32::TRANSPARENT, Stroke::NONE, pal.muted)
         };
         if fill != Color32::TRANSPARENT || stroke != Stroke::NONE {
             ui.painter()
@@ -475,18 +516,24 @@ pub fn status_dot(ui: &mut Ui, running: bool) -> Response {
     if ui.is_rect_visible(rect) {
         let center = rect.center();
         let painter = ui.painter();
+        let pal = theme::palette(ui);
         if running {
-            painter.circle_filled(center, 6.0, palette::GREEN.gamma_multiply(0.22));
-            painter.circle_filled(center, 4.0, palette::GREEN);
+            painter.circle_filled(center, 6.0, pal.green.gamma_multiply(0.22));
+            painter.circle_filled(center, 4.0, pal.green);
         } else {
             painter.circle_stroke(
                 center,
                 3.5,
-                Stroke::new(1.5_f32, palette::MUTED.gamma_multiply(0.6)),
+                Stroke::new(1.5_f32, pal.muted.gamma_multiply(0.65)),
             );
         }
     }
-    response.on_hover_text(if running { "Running" } else { "Stopped" })
+    let l = i18n::locale(ui);
+    response.on_hover_text(if running {
+        l.pick("Running", "執行中")
+    } else {
+        l.pick("Stopped", "已停止")
+    })
 }
 
 /// A filled dot of `color` with a soft halo, for state indicators (sidebar entries, the Docker
@@ -503,8 +550,9 @@ pub fn dot(ui: &mut Ui, color: Color32) -> Response {
 
 /// A row with an accent icon followed by bold `text`.
 pub fn section_header(ui: &mut Ui, icon: Icon, text: &str) {
+    let accent = theme::palette(ui).accent;
     ui.horizontal(|ui| {
-        inline(ui, icon, 16.0, palette::ACCENT);
+        inline(ui, icon, 16.0, accent);
         ui.strong(text);
     });
 }

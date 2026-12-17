@@ -21,8 +21,11 @@ use storage::{DiskFormat, SnapshotEntry, create_snapshot, delete_snapshot, list_
 
 use crate::docker::state::{find_engine, normal_vm_indices};
 use crate::docker_panel::DockerPanel;
-use crate::icons::{self, Icon, palette};
+use crate::i18n::{self, Locale};
+use crate::icons::{self, Icon};
 use crate::ipc::{IpcRequest, IpcResponse, VmLiveStatus, query_status, send_request, spawn_vm_process, vm_log_path};
+use crate::manager_settings::{self, ManagerSettings};
+use crate::theme::{self, Theme};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DetailTab {
@@ -31,7 +34,6 @@ enum DetailTab {
     Snapshots,
 }
 
-/// Which control a native file dialog result is delivered to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DialogTarget {
     OverviewIso,
@@ -45,18 +47,16 @@ impl DialogTarget {
     }
 }
 
-/// A native file dialog running on its own thread.
-///
-/// The dialog blocks until the user answers, so it runs off the UI thread and the
-/// UI polls `rx` every frame until the answer arrives.
 struct PendingDialog {
     target: DialogTarget,
     rx: mpsc::Receiver<Option<PathBuf>>,
 }
 
 impl PendingDialog {
-    fn spawn(target: DialogTarget, start_dir: Option<PathBuf>) -> std::io::Result<Self> {
+    fn spawn(target: DialogTarget, start_dir: Option<PathBuf>, l: Locale) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel();
+        let disc_filter = l.pick("Disc images", "光碟映像檔");
+        let all_filter = l.pick("All files", "所有檔案");
         thread::Builder::new()
             .name("myvm-dialog".into())
             .spawn(move || {
@@ -68,25 +68,22 @@ impl PendingDialog {
                     dialog.pick_folder()
                 } else {
                     dialog
-                        .add_filter("Disc images", &["iso"])
-                        .add_filter("All files", &["*"])
+                        .add_filter(disc_filter, &["iso"])
+                        .add_filter(all_filter, &["*"])
                         .pick_file()
                 };
-                // The receiver is gone only if the manager has closed; nothing to report then.
                 let _ = tx.send(picked);
             })
             .map(|_| Self { target, rx })
     }
 }
 
-/// The user's Downloads folder, if it exists.
 fn downloads_dir() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .map(|home| PathBuf::from(home).join("Downloads"))
         .filter(|dir| dir.is_dir())
 }
 
-/// Start folder for an ISO picker: the folder of the current ISO path, else Downloads.
 fn iso_start_dir(current: &str) -> Option<PathBuf> {
     Path::new(current.trim())
         .parent()
@@ -95,7 +92,6 @@ fn iso_start_dir(current: &str) -> Option<PathBuf> {
         .or_else(downloads_dir)
 }
 
-/// Start folder for the firmware picker: the current value, if it is an existing folder.
 fn firmware_start_dir(current: &str) -> Option<PathBuf> {
     let path = Path::new(current.trim());
     path.is_dir().then(|| path.to_path_buf())
@@ -111,7 +107,6 @@ struct WizardState {
     disk_format: DiskFormat,
     iso: String,
     firmware: String,
-    /// Set when the folder picked for firmware has no `code.fd`.
     firmware_missing: bool,
     net: bool,
     audio: bool,
@@ -166,44 +161,41 @@ impl WizardState {
 
 struct ManagerApp {
     vms_dir: PathBuf,
+    settings_path: PathBuf,
+    theme: Theme,
+    locale: Locale,
     vms: Vec<VmEntry>,
     selected: Option<usize>,
     tab: DetailTab,
     status_banner: Option<(bool, String)>,
 
-    // Live IPC status map populated asynchronously by the poller thread.
     live_states: Arc<Mutex<HashMap<PathBuf, VmLiveStatus>>>,
     poll_paths: Arc<Mutex<Vec<PathBuf>>>,
     poll_stop: Arc<AtomicBool>,
     poll_thread: Option<JoinHandle<()>>,
 
-    // Cached host hardware lists for one-click pickers.
     host_usb: Vec<usb::HostUsbInfo>,
     host_serial: Vec<devices::HostSerialInfo>,
 
-    // Per-VM transient UI fields.
     iso_input: String,
     snap_name: String,
     snap_desc: String,
     snapshots: Vec<SnapshotEntry>,
     com2_input: String,
-    /// One editable `forwards` row per port forward (saved to vm.toml on Save).
     forward_inputs: Vec<String>,
 
     wizard: WizardState,
-    /// The file dialog currently open, if any. Only one runs at a time.
     dialog: Option<PendingDialog>,
 
-    /// The Docker panel, which manages the engine VM (the VM whose `vm.toml` has `[docker]`).
     docker: DockerPanel,
-    /// The Docker panel is the central view. It is the default, and a VM is selected by clicking it.
     docker_selected: bool,
-    /// The "start Docker when MyVM opens" setting has been applied (it runs once, on the first frame).
     docker_autostart_checked: bool,
 }
 
 impl ManagerApp {
     fn new(vms_dir: PathBuf) -> Self {
+        let settings_path = manager_settings::settings_path(&vms_dir);
+        let settings = ManagerSettings::load(&settings_path);
         let vms = list_vms_in(&vms_dir).unwrap_or_default();
         let mut docker = DockerPanel::new(vms_dir.clone());
         docker.set_engine(find_engine(&vms).map(|i| vms[i].clone()));
@@ -242,6 +234,9 @@ impl ManagerApp {
 
         let mut app = Self {
             vms_dir,
+            settings_path,
+            theme: settings.theme,
+            locale: settings.locale,
             vms,
             selected: None,
             tab: DetailTab::Overview,
@@ -264,12 +259,24 @@ impl ManagerApp {
             docker_selected: true,
             docker_autostart_checked: false,
         };
-        // Keep the first ordinary VM selected behind the Docker panel, so switching back is instant.
         if let Some(first) = normal_vm_indices(&app.vms).first().copied() {
             app.select_vm(first);
         }
         app.docker_selected = true;
         app
+    }
+
+    fn save_appearance(&mut self) {
+        let mut settings = ManagerSettings::load(&self.settings_path);
+        settings.theme = self.theme;
+        settings.locale = self.locale;
+        if let Err(e) = settings.save(&self.settings_path) {
+            let msg = match self.locale {
+                Locale::EnUs => format!("Could not save preferences: {e}"),
+                Locale::ZhTw => format!("無法儲存偏好設定：{e}"),
+            };
+            self.set_err(msg);
+        }
     }
 
     fn reload_vms(&mut self) {
@@ -281,7 +288,6 @@ impl ManagerApp {
         *self.poll_paths.lock().unwrap() = self.vms.iter().map(VmEntry::run_state_path).collect();
         self.docker.set_engine(find_engine(&self.vms).map(|i| self.vms[i].clone()));
         if self.docker_selected {
-            // The Docker panel stays in view; a VM selection is re-resolved when a VM is shown again.
             return;
         }
         let normal = normal_vm_indices(&self.vms);
@@ -330,7 +336,6 @@ impl ManagerApp {
             .cloned()
     }
 
-    /// Open a native file dialog for `target`, unless one is already open.
     fn open_dialog(&mut self, target: DialogTarget) {
         if self.dialog.is_some() {
             return;
@@ -340,13 +345,18 @@ impl ManagerApp {
             DialogTarget::WizardIso => iso_start_dir(&self.wizard.iso),
             DialogTarget::WizardFirmware => firmware_start_dir(&self.wizard.firmware),
         };
-        match PendingDialog::spawn(target, start) {
+        match PendingDialog::spawn(target, start, self.locale) {
             Ok(dialog) => self.dialog = Some(dialog),
-            Err(e) => self.set_err(format!("Could not open file dialog: {e}")),
+            Err(e) => {
+                let msg = match self.locale {
+                    Locale::EnUs => format!("Could not open file dialog: {e}"),
+                    Locale::ZhTw => format!("無法開啟檔案對話框：{e}"),
+                };
+                self.set_err(msg);
+            }
         }
     }
 
-    /// Deliver a finished dialog's pick to the control it was opened from.
     fn apply_dialog_pick(&mut self, target: DialogTarget, path: PathBuf) {
         let text = path.display().to_string();
         match target {
@@ -359,7 +369,6 @@ impl ManagerApp {
         }
     }
 
-    /// Check for a finished file dialog without blocking the frame.
     fn poll_dialog(&mut self, ctx: &egui::Context) {
         let Some(pending) = self.dialog.as_ref() else {
             return;
@@ -389,8 +398,6 @@ impl Drop for ManagerApp {
     }
 }
 
-/// A grid label with a small muted icon in front of it.
-/// Open `path` with Windows Explorer, which launches the file's associated program. Errors are ignored.
 pub(crate) fn open_in_explorer(path: &Path) {
     #[cfg(windows)]
     {
@@ -400,7 +407,6 @@ pub(crate) fn open_in_explorer(path: &Path) {
     let _ = path;
 }
 
-/// Open `url` in the default browser, through Windows Explorer. Errors are ignored.
 pub(crate) fn open_url(url: &str) {
     #[cfg(windows)]
     {
@@ -411,17 +417,21 @@ pub(crate) fn open_url(url: &str) {
 }
 
 fn icon_label(ui: &mut egui::Ui, icon: Icon, text: &str) {
+    let muted = theme::palette(ui).muted;
     ui.horizontal(|ui| {
-        icons::inline(ui, icon, 14.0, palette::MUTED);
+        icons::inline(ui, icon, 14.0, muted);
         ui.label(text);
     });
 }
 
 impl eframe::App for ManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Refresh every second so live telemetry stays crisp even when idle.
         ctx.request_repaint_after(Duration::from_secs(1));
+        i18n::set_locale(ctx, self.locale);
         self.poll_dialog(ctx);
+
+        let l = self.locale;
+        let pal = theme::palette_for(self.theme);
 
         let engine_running = find_engine(&self.vms).is_some_and(|i| self.live_status_for(&self.vms[i]).is_some());
         if self.docker.tick(ctx, engine_running) {
@@ -436,15 +446,56 @@ impl eframe::App for ManagerApp {
             .resizable(true)
             .default_width(260.0)
             .show(ctx, |ui| {
+                // Pinned bottom bar for Theme (Light/Dark) and Language (en-US / zh-TW).
+                egui::TopBottomPanel::bottom("sidebar_appearance_footer")
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 4)))
+                    .show_inside(ui, |ui| {
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let (theme_icon, theme_label, theme_tint) = if self.theme.is_dark() {
+                                (Icon::Sun, l.pick("Light", "淺色"), pal.amber)
+                            } else {
+                                (Icon::Moon, l.pick("Dark", "深色"), pal.accent)
+                            };
+                            let theme_tip = l.pick("Switch Light / Dark theme", "切換淺色 / 深色主題");
+                            if icons::small_icon_button(ui, theme_icon, theme_label, theme_tint)
+                                .on_hover_text(theme_tip)
+                                .clicked()
+                            {
+                                self.theme = self.theme.toggle();
+                                theme::apply(ctx, self.theme);
+                                self.save_appearance();
+                            }
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let lang_tip = match l {
+                                    Locale::EnUs => format!("Language: {} (click to switch to zh-TW)", l.code()),
+                                    Locale::ZhTw => format!("目前語言：{}（點選切換至 en-US）", l.code()),
+                                };
+                                if icons::small_icon_button(ui, Icon::Globe, self.locale.native_name(), pal.accent)
+                                    .on_hover_text(lang_tip)
+                                    .clicked()
+                                {
+                                    self.locale = self.locale.toggle();
+                                    i18n::set_locale(ctx, self.locale);
+                                    self.save_appearance();
+                                }
+                            });
+                        });
+                    });
+
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     icons::logo(ui, 28.0);
                     ui.label(egui::RichText::new("MyVM").strong().size(20.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icons::ghost_button(ui, Icon::Refresh, 16.0, "Refresh VMs").clicked() {
+                        if icons::ghost_button(ui, Icon::Refresh, 16.0, l.pick("Refresh VMs", "重新整理虛擬機"))
+                            .clicked()
+                        {
                             self.reload_vms();
                         }
-                        if icons::icon_button(ui, Icon::Plus, "New VM", palette::ACCENT).clicked() {
+                        if icons::icon_button(ui, Icon::Plus, l.pick("New VM", "新增 VM"), pal.accent).clicked() {
                             self.wizard = WizardState::new();
                             self.wizard.open = true;
                         }
@@ -453,16 +504,15 @@ impl eframe::App for ManagerApp {
                 ui.label(
                     egui::RichText::new(self.vms_dir.display().to_string())
                         .small()
-                        .weak(),
+                        .color(pal.muted),
                 );
                 ui.separator();
 
-                // The Docker entry is pinned above the VM list. Its engine VM is not listed again.
-                let (docker_color, docker_caption) = self.docker.sidebar_status();
+                let (docker_color, docker_caption) = self.docker.sidebar_status(pal, l);
                 let mut docker_clicked = false;
                 ui.horizontal(|ui| {
                     icons::dot(ui, docker_color);
-                    icons::inline(ui, Icon::Container, 16.0, palette::ACCENT);
+                    icons::inline(ui, Icon::Container, 16.0, pal.accent);
                     let mut job = egui::text::LayoutJob::default();
                     job.append(
                         "Docker",
@@ -475,7 +525,7 @@ impl eframe::App for ManagerApp {
                     job.append(
                         &format!("\n{docker_caption}"),
                         0.0,
-                        egui::TextFormat::simple(egui::FontId::proportional(11.0), palette::MUTED),
+                        egui::TextFormat::simple(egui::FontId::proportional(11.0), pal.muted),
                     );
                     if ui.selectable_label(self.docker_selected, job).clicked() {
                         docker_clicked = true;
@@ -491,7 +541,13 @@ impl eframe::App for ManagerApp {
                     let normal = normal_vm_indices(&self.vms);
                     if normal.is_empty() {
                         ui.add_space(16.0);
-                        ui.label("No VMs yet. Click 'New VM' to create one.");
+                        ui.label(
+                            egui::RichText::new(l.pick(
+                                "No VMs yet. Click 'New VM' to create one.",
+                                "尚無虛擬機。點選「新增 VM」建立一台。",
+                            ))
+                            .color(pal.secondary),
+                        );
                     }
                     for idx in normal {
                         let entry = &self.vms[idx];
@@ -499,7 +555,7 @@ impl eframe::App for ManagerApp {
                         let is_selected = !self.docker_selected && self.selected == Some(idx);
                         ui.horizontal(|ui| {
                             icons::status_dot(ui, running);
-                            icons::inline(ui, Icon::Monitor, 16.0, palette::ACCENT);
+                            icons::inline(ui, Icon::Monitor, 16.0, pal.accent);
                             let mut job = egui::text::LayoutJob::default();
                             job.append(
                                 &entry.def.name,
@@ -514,7 +570,7 @@ impl eframe::App for ManagerApp {
                                 0.0,
                                 egui::TextFormat::simple(
                                     egui::FontId::proportional(11.0),
-                                    palette::MUTED,
+                                    pal.muted,
                                 ),
                             );
                             if ui.selectable_label(is_selected, job).clicked() {
@@ -531,15 +587,15 @@ impl eframe::App for ManagerApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             if let Some((ok, msg)) = self.status_banner.clone() {
                 let (icon, color) = if ok {
-                    (Icon::Check, palette::GREEN)
+                    (Icon::Check, pal.green)
                 } else {
-                    (Icon::Warning, palette::RED)
+                    (Icon::Warning, pal.red)
                 };
                 ui.horizontal(|ui| {
                     icons::inline(ui, icon, 16.0, color);
                     ui.colored_label(color, &msg);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icons::ghost_button(ui, Icon::Close, 12.0, "Close").clicked() {
+                        if icons::ghost_button(ui, Icon::Close, 12.0, l.pick("Close", "關閉")).clicked() {
                             self.status_banner = None;
                         }
                     });
@@ -557,11 +613,19 @@ impl eframe::App for ManagerApp {
                     ui.vertical_centered(|ui| {
                         icons::logo(ui, 96.0);
                         ui.add_space(12.0);
-                        ui.heading("Welcome to MyVM");
+                        ui.heading(l.pick("Welcome to MyVM", "歡迎使用 MyVM"));
                         ui.add_space(8.0);
-                        ui.label("Create a virtual machine or select one from the sidebar.");
+                        ui.label(
+                            egui::RichText::new(l.pick(
+                                "Create a virtual machine or select one from the sidebar.",
+                                "請建立新的虛擬機，或從左側欄選擇一台。",
+                            ))
+                            .color(pal.secondary),
+                        );
                         ui.add_space(12.0);
-                        if icons::icon_button(ui, Icon::Plus, "Create New VM", palette::ACCENT).clicked() {
+                        if icons::icon_button(ui, Icon::Plus, l.pick("Create New VM", "建立新虛擬機"), pal.accent)
+                            .clicked()
+                        {
                             self.wizard = WizardState::new();
                             self.wizard.open = true;
                         }
@@ -579,29 +643,40 @@ impl eframe::App for ManagerApp {
             let live = self.live_status_for(&entry);
             let running = live.is_some();
 
-            // Header bar with lifecycle actions.
             let text_color = ui.visuals().text_color();
             ui.horizontal(|ui| {
                 ui.heading(&entry.def.name);
                 icons::status_dot(ui, running);
                 if running {
-                    ui.colored_label(palette::GREEN, "Running");
+                    ui.colored_label(pal.green, l.pick("Running", "執行中"));
                 } else {
-                    ui.colored_label(palette::MUTED, "Stopped");
+                    ui.colored_label(pal.muted, l.pick("Stopped", "已停止"));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !running && icons::icon_button(ui, Icon::Trash, "Delete", palette::RED).clicked() {
+                    if !running
+                        && icons::icon_button(ui, Icon::Trash, l.pick("Delete", "刪除"), pal.red).clicked()
+                    {
                         match delete_vm_dir(&entry) {
                             Ok(()) => {
-                                self.set_ok(format!("Deleted VM '{}'", entry.def.name));
+                                let msg = match l {
+                                    Locale::EnUs => format!("Deleted VM '{}'", entry.def.name),
+                                    Locale::ZhTw => format!("已刪除虛擬機「{}」", entry.def.name),
+                                };
+                                self.set_ok(msg);
                                 self.reload_vms();
                                 return;
                             }
-                            Err(e) => self.set_err(format!("Delete failed: {e}")),
+                            Err(e) => {
+                                let msg = match l {
+                                    Locale::EnUs => format!("Delete failed: {e}"),
+                                    Locale::ZhTw => format!("刪除失敗：{e}"),
+                                };
+                                self.set_err(msg);
+                            }
                         }
                     }
                     if running {
-                        if icons::icon_button(ui, Icon::Stop, "Stop", palette::RED).clicked() {
+                        if icons::icon_button(ui, Icon::Stop, l.pick("Stop", "停止"), pal.red).clicked() {
                             match send_request(&entry.run_state_path(), &IpcRequest::Stop) {
                                 Ok(IpcResponse::Ok { message }) => self.set_ok(message),
                                 Ok(IpcResponse::Error { message }) => self.set_err(message),
@@ -609,7 +684,7 @@ impl eframe::App for ManagerApp {
                                 _ => {}
                             }
                         }
-                        if icons::icon_button(ui, Icon::Reset, "Reset", text_color).clicked() {
+                        if icons::icon_button(ui, Icon::Reset, l.pick("Reset", "重新啟動"), text_color).clicked() {
                             match send_request(&entry.run_state_path(), &IpcRequest::Reset) {
                                 Ok(IpcResponse::Ok { message }) => self.set_ok(message),
                                 Ok(IpcResponse::Error { message }) => self.set_err(message),
@@ -617,10 +692,24 @@ impl eframe::App for ManagerApp {
                                 _ => {}
                             }
                         }
-                    } else if icons::icon_button(ui, Icon::Play, "Start (GUI)", palette::GREEN).clicked() {
+                    } else if icons::icon_button(ui, Icon::Play, l.pick("Start (GUI)", "啟動 (GUI)"), pal.green)
+                        .clicked()
+                    {
                         match spawn_vm_process(&entry, true) {
-                            Ok(pid) => self.set_ok(format!("Started '{}' (PID {pid})", entry.def.name)),
-                            Err(e) => self.set_err(format!("Failed to start VM: {e}")),
+                            Ok(pid) => {
+                                let msg = match l {
+                                    Locale::EnUs => format!("Started '{}' (PID {pid})", entry.def.name),
+                                    Locale::ZhTw => format!("已啟動「{}」(PID {pid})", entry.def.name),
+                                };
+                                self.set_ok(msg);
+                            }
+                            Err(e) => {
+                                let msg = match l {
+                                    Locale::EnUs => format!("Failed to start VM: {e}"),
+                                    Locale::ZhTw => format!("無法啟動虛擬機：{e}"),
+                                };
+                                self.set_err(msg);
+                            }
                         }
                     }
                 });
@@ -632,9 +721,15 @@ impl eframe::App for ManagerApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(format!("PID: {}", st.pid));
                         ui.separator();
-                        ui.label(format!("Uptime: {}s", st.uptime_secs));
+                        ui.label(match l {
+                            Locale::EnUs => format!("Uptime: {}s", st.uptime_secs),
+                            Locale::ZhTw => format!("執行時間：{} 秒", st.uptime_secs),
+                        });
                         ui.separator();
-                        ui.label(format!("Exits: {} ({:.0}/s)", st.total_exits, st.exits_per_sec));
+                        ui.label(match l {
+                            Locale::EnUs => format!("Exits: {} ({:.0}/s)", st.total_exits, st.exits_per_sec),
+                            Locale::ZhTw => format!("退出次數：{} ({:.0}/秒)", st.total_exits, st.exits_per_sec),
+                        });
                         if let Some(iso) = &st.iso_path {
                             ui.separator();
                             ui.label(format!("ISO: {iso}"));
@@ -645,13 +740,34 @@ impl eframe::App for ManagerApp {
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if icons::tab_button(ui, Icon::Info, "Overview & Devices", self.tab == DetailTab::Overview).clicked() {
+                if icons::tab_button(
+                    ui,
+                    Icon::Info,
+                    l.pick("Overview & Devices", "總覽與裝置"),
+                    self.tab == DetailTab::Overview,
+                )
+                .clicked()
+                {
                     self.tab = DetailTab::Overview;
                 }
-                if icons::tab_button(ui, Icon::Sliders, "Hardware & Ports", self.tab == DetailTab::Settings).clicked() {
+                if icons::tab_button(
+                    ui,
+                    Icon::Sliders,
+                    l.pick("Hardware & Ports", "硬體與連接埠"),
+                    self.tab == DetailTab::Settings,
+                )
+                .clicked()
+                {
                     self.tab = DetailTab::Settings;
                 }
-                if icons::tab_button(ui, Icon::Layers, "Snapshots", self.tab == DetailTab::Snapshots).clicked() {
+                if icons::tab_button(
+                    ui,
+                    Icon::Layers,
+                    l.pick("Snapshots", "快照"),
+                    self.tab == DetailTab::Snapshots,
+                )
+                .clicked()
+                {
                     self.tab = DetailTab::Snapshots;
                 }
             });
@@ -676,49 +792,59 @@ impl ManagerApp {
         entry: &VmEntry,
         live: Option<&VmLiveStatus>,
     ) {
+        let pal = theme::palette(ui);
+        let l = self.locale;
         let text_color = ui.visuals().text_color();
+        let on = l.pick("On", "開啟");
+        let off = l.pick("Off", "關閉");
+
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.strong("Configuration");
+            ui.strong(l.pick("Configuration", "組態"));
             egui::Grid::new("vm_summary_grid").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
-                icon_label(ui, Icon::File, "Config file:");
+                icon_label(ui, Icon::File, l.pick("Config file:", "設定檔："));
                 ui.label(entry.config_path.display().to_string());
                 ui.end_row();
-                icon_label(ui, Icon::File, "Log file:");
+                icon_label(ui, Icon::File, l.pick("Log file:", "紀錄檔："));
                 ui.horizontal(|ui| {
                     let log = vm_log_path(entry);
                     ui.label(log.display().to_string());
                     let exists = log.exists();
                     ui.add_enabled_ui(exists, |ui| {
-                        if icons::small_icon_button(ui, Icon::FolderOpen, "Open", text_color).clicked() {
+                        if icons::small_icon_button(ui, Icon::FolderOpen, l.pick("Open", "開啟"), text_color).clicked()
+                        {
                             open_in_explorer(&log);
                         }
                     });
                 });
                 ui.end_row();
-                icon_label(ui, Icon::Cpu, "CPU / RAM:");
-                ui.label(format!("{} vCPU(s), {} MiB", entry.def.vcpus, entry.def.ram_mib));
+                icon_label(ui, Icon::Cpu, l.pick("CPU / RAM:", "CPU / 記憶體："));
+                ui.label(format!("{} vCPU, {} MiB", entry.def.vcpus, entry.def.ram_mib));
                 ui.end_row();
-                icon_label(ui, Icon::Disk, "Disk (NVMe):");
+                icon_label(ui, Icon::Disk, l.pick("Disk (NVMe):", "磁碟 (NVMe)："));
                 ui.label(
                     entry
                         .resolved_disk()
                         .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "(none)".to_owned()),
+                        .unwrap_or_else(|| l.pick("(none)", "（無）").to_owned()),
                 );
                 ui.end_row();
-                icon_label(ui, Icon::Network, "Network / Audio:");
+                icon_label(ui, Icon::Network, l.pick("Network / Audio:", "網路 / 音效："));
                 ui.label(format!(
                     "e1000e NAT: {}  |  Intel HDA: {}",
-                    if entry.def.net { "On (10.0.2.15/24)" } else { "Off" },
-                    if entry.def.audio { "On" } else { "Off" }
+                    if entry.def.net {
+                        l.pick("On (10.0.2.15/24)", "開啟 (10.0.2.15/24)")
+                    } else {
+                        off
+                    },
+                    if entry.def.audio { on } else { off }
                 ));
                 ui.end_row();
-                icon_label(ui, Icon::Shield, "Platform:");
+                icon_label(ui, Icon::Shield, l.pick("Platform:", "平台功能："));
                 ui.label(format!(
                     "TPM 2.0: {}  |  Hyper-V: {}  |  COM2: {}",
-                    if entry.def.tpm { "On" } else { "Off" },
-                    if entry.def.hyperv { "On" } else { "Off" },
-                    entry.def.com2.as_deref().unwrap_or("Off"),
+                    if entry.def.tpm { on } else { off },
+                    if entry.def.hyperv { on } else { off },
+                    entry.def.com2.as_deref().unwrap_or(off),
                 ));
                 ui.end_row();
             });
@@ -728,17 +854,14 @@ impl ManagerApp {
                 ui,
                 Icon::Disc,
                 if live.is_some() {
-                    "Optical Disc (Live AHCI ATAPI Hot-Swap)"
+                    l.pick("Optical Disc (Live AHCI ATAPI Hot-Swap)", "光碟機（即時熱插拔 AHCI ATAPI）")
                 } else {
-                    "Optical Disc (ISO)"
+                    l.pick("Optical Disc (ISO)", "光碟映像檔 (ISO)")
                 },
             );
-            // Right-to-left: the buttons take their natural width and the path field fills the rest.
-            // Bound the row height: a bare `with_layout` here claims all remaining height and
-            // pushes everything below (the USB list) out of view.
             let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y + 6.0);
             ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icons::icon_button(ui, Icon::Eject, "Eject", text_color).clicked() {
+                if icons::icon_button(ui, Icon::Eject, l.pick("Eject", "退出"), text_color).clicked() {
                     self.iso_input.clear();
                     if live.is_some() {
                         match send_request(&entry.run_state_path(), &IpcRequest::SwapIso { path: None }) {
@@ -750,10 +873,14 @@ impl ManagerApp {
                     } else {
                         self.vms[sel].def.iso = None;
                         let _ = self.vms[sel].def.save(&self.vms[sel].config_path);
-                        self.set_ok("Cleared ISO in vm.toml");
+                        self.set_ok(l.pick("Cleared ISO in vm.toml", "已清除 vm.toml 中的 ISO 設定"));
                     }
                 }
-                let set_label = if live.is_some() { "Insert / Swap" } else { "Set ISO" };
+                let set_label = if live.is_some() {
+                    l.pick("Insert / Swap", "插入 / 更換")
+                } else {
+                    l.pick("Set ISO", "設定 ISO")
+                };
                 if icons::icon_button(ui, Icon::Disc, set_label, text_color).clicked() {
                     let trimmed = self.iso_input.trim().to_owned();
                     let opt = (!trimmed.is_empty()).then_some(trimmed);
@@ -767,15 +894,18 @@ impl ManagerApp {
                     } else {
                         self.vms[sel].def.iso = opt.map(PathBuf::from);
                         match self.vms[sel].def.save(&self.vms[sel].config_path) {
-                            Ok(()) => self.set_ok("Updated ISO in vm.toml"),
-                            Err(e) => self.set_err(format!("Save failed: {e}")),
+                            Ok(()) => self.set_ok(l.pick("Updated ISO in vm.toml", "已更新 vm.toml 中的 ISO 設定")),
+                            Err(e) => self.set_err(match l {
+                                Locale::EnUs => format!("Save failed: {e}"),
+                                Locale::ZhTw => format!("儲存失敗：{e}"),
+                            }),
                         }
                     }
                 }
                 let dialog_idle = self.dialog.is_none();
                 if ui
                     .add_enabled_ui(dialog_idle, |ui| {
-                        icons::icon_button(ui, Icon::FolderOpen, "Browse…", text_color)
+                        icons::icon_button(ui, Icon::FolderOpen, l.pick("Browse…", "瀏覽…"), text_color)
                     })
                     .inner
                     .clicked()
@@ -784,27 +914,32 @@ impl ManagerApp {
                 }
                 ui.add(
                     egui::TextEdit::singleline(&mut self.iso_input)
-                        .hint_text("Path to .iso file")
+                        .hint_text(l.pick("Path to .iso file", ".iso 檔案路徑"))
                         .desired_width(ui.available_width()),
                 );
             });
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                icons::inline(ui, Icon::Usb, 16.0, palette::ACCENT);
-                ui.strong("Host USB Devices (xHCI Passthrough)");
-                if icons::small_icon_button(ui, Icon::Refresh, "Refresh USB", text_color).clicked() {
+                icons::inline(ui, Icon::Usb, 16.0, pal.accent);
+                ui.strong(l.pick("Host USB Devices (xHCI Passthrough)", "主機 USB 裝置（xHCI 直通）"));
+                if icons::small_icon_button(ui, Icon::Refresh, l.pick("Refresh USB", "重新整理 USB"), text_color)
+                    .clicked()
+                {
                     self.host_usb = usb::list_host_devices().unwrap_or_default();
                 }
             });
             if let Some(st) = live
                 && !st.usb_devices.is_empty()
             {
-                ui.label("Hot-plugged in running VM:");
+                ui.label(l.pick("Hot-plugged in running VM:", "已熱插拔至執行中 VM："));
                 for (port, label) in &st.usb_devices {
                     ui.horizontal(|ui| {
-                        ui.label(format!("Port {port}: {label}"));
-                        if icons::small_icon_button(ui, Icon::Unplug, "Detach", text_color).clicked() {
+                        ui.label(match l {
+                            Locale::EnUs => format!("Port {port}: {label}"),
+                            Locale::ZhTw => format!("連接埠 {port}：{label}"),
+                        });
+                        if icons::small_icon_button(ui, Icon::Unplug, l.pick("Detach", "移除"), text_color).clicked() {
                             match send_request(&entry.run_state_path(), &IpcRequest::DetachUsb { port: *port }) {
                                 Ok(IpcResponse::Ok { message }) => self.set_ok(message),
                                 Ok(IpcResponse::Error { message }) => self.set_err(message),
@@ -821,12 +956,14 @@ impl ManagerApp {
                 .show(ui, |ui| {
                     for dev in self.host_usb.clone() {
                         let id = format!("{:04x}:{:04x}", dev.vendor_id, dev.product_id);
-                        let name = dev.product.as_deref().unwrap_or("USB Device");
+                        let name = dev.product.as_deref().unwrap_or(l.pick("USB Device", "USB 裝置"));
                         let driver = dev.driver.as_deref().unwrap_or("-");
                         ui.monospace(&id);
                         ui.label(format!("{name} [{:?}, {driver}]", dev.speed));
                         if live.is_some() {
-                            if icons::small_icon_button(ui, Icon::Plug, "Hot-Plug", text_color).clicked() {
+                            if icons::small_icon_button(ui, Icon::Plug, l.pick("Hot-Plug", "熱插拔"), text_color)
+                                .clicked()
+                            {
                                 match send_request(&entry.run_state_path(), &IpcRequest::AttachUsb { filter: id }) {
                                     Ok(IpcResponse::Ok { message }) => self.set_ok(message),
                                     Ok(IpcResponse::Error { message }) => self.set_err(message),
@@ -837,9 +974,9 @@ impl ManagerApp {
                         } else {
                             let pinned = self.vms[sel].def.usb.contains(&id);
                             let (icon, label) = if pinned {
-                                (Icon::Unpin, "Remove")
+                                (Icon::Unpin, l.pick("Remove", "取消釘選"))
                             } else {
-                                (Icon::Pin, "Pin to VM")
+                                (Icon::Pin, l.pick("Pin to VM", "釘選至 VM"))
                             };
                             if icons::small_icon_button(ui, icon, label, text_color).clicked() {
                                 if pinned {
@@ -857,35 +994,40 @@ impl ManagerApp {
     }
 
     fn show_settings_tab(&mut self, ui: &mut egui::Ui, sel: usize, running: bool) {
+        let pal = theme::palette(ui);
+        let l = self.locale;
         let text_color = ui.visuals().text_color();
         if running {
             ui.colored_label(
-                palette::AMBER,
-                "VM is running. Saved settings take effect on next start.",
+                pal.amber,
+                l.pick(
+                    "VM is running. Saved settings take effect on next start.",
+                    "虛擬機正在執行中，儲存的設定將於下次啟動時生效。",
+                ),
             );
             ui.add_space(4.0);
         }
         let def = &mut self.vms[sel].def;
         egui::Grid::new("vm_settings_grid").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-            icon_label(ui, Icon::Cpu, "vCPUs:");
+            icon_label(ui, Icon::Cpu, l.pick("vCPUs:", "虛擬 CPU："));
             ui.add(egui::Slider::new(&mut def.vcpus, 1..=16));
             ui.end_row();
 
-            icon_label(ui, Icon::Memory, "RAM (MiB):");
+            icon_label(ui, Icon::Memory, l.pick("RAM (MiB):", "記憶體 (MiB)："));
             ui.add(egui::Slider::new(&mut def.ram_mib, 256..=16384).step_by(256.0));
             ui.end_row();
 
-            icon_label(ui, Icon::Serial, "COM2 Passthrough:");
+            icon_label(ui, Icon::Serial, l.pick("COM2 Passthrough:", "COM2 序列埠直通："));
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.com2_input)
-                        .hint_text("e.g. COM3:115200 or loopback")
+                        .hint_text(l.pick("e.g. COM3:115200 or loopback", "例如 COM3:115200 或 loopback"))
                         .desired_width(220.0),
                 );
                 egui::ComboBox::from_id_salt("com2_picker")
-                    .selected_text("Pick port")
+                    .selected_text(l.pick("Pick port", "選擇序列埠"))
                     .show_ui(ui, |ui| {
-                        if ui.selectable_label(self.com2_input.is_empty(), "(none)").clicked() {
+                        if ui.selectable_label(self.com2_input.is_empty(), l.pick("(none)", "（無）")).clicked() {
                             self.com2_input.clear();
                         }
                         if ui.selectable_label(self.com2_input == "loopback", "loopback").clicked() {
@@ -900,18 +1042,24 @@ impl ManagerApp {
             });
             ui.end_row();
 
-            ui.label("Devices:");
+            ui.label(l.pick("Devices:", "裝置："));
             ui.vertical(|ui| {
-                ui.checkbox(&mut def.net, "Intel 82574L Network (e1000e user-mode NAT)");
-                ui.checkbox(&mut def.audio, "Intel ICH9 HD Audio (cpal)");
-                ui.checkbox(&mut def.hyperv, "Hyper-V Enlightenments (Windows acceleration)");
-                ui.checkbox(&mut def.tpm, "TPM 2.0 CRB Device (Windows 11)");
-                ui.checkbox(&mut def.large_pages, "Large-page Guest RAM");
-                ui.checkbox(&mut def.hud, "Show Stats HUD on startup");
+                ui.checkbox(
+                    &mut def.net,
+                    l.pick("Intel 82574L Network (e1000e user-mode NAT)", "Intel 82574L 網路卡 (e1000e NAT)"),
+                );
+                ui.checkbox(&mut def.audio, l.pick("Intel ICH9 HD Audio (cpal)", "Intel ICH9 HD 音效 (cpal)"));
+                ui.checkbox(
+                    &mut def.hyperv,
+                    l.pick("Hyper-V Enlightenments (Windows acceleration)", "Hyper-V 強化加速（Windows 最佳化）"),
+                );
+                ui.checkbox(&mut def.tpm, l.pick("TPM 2.0 CRB Device (Windows 11)", "TPM 2.0 CRB 裝置（Windows 11）"));
+                ui.checkbox(&mut def.large_pages, l.pick("Large-page Guest RAM", "大頁面客體記憶體"));
+                ui.checkbox(&mut def.hud, l.pick("Show Stats HUD on startup", "啟動時顯示效能統計 HUD"));
             });
             ui.end_row();
 
-            icon_label(ui, Icon::Network, "Port Forwards:");
+            icon_label(ui, Icon::Network, l.pick("Port Forwards:", "連接埠轉發："));
             ui.vertical(|ui| {
                 let mut remove = None;
                 for (i, row) in self.forward_inputs.iter_mut().enumerate() {
@@ -921,7 +1069,7 @@ impl ManagerApp {
                                 .hint_text("tcp:127.0.0.1:2375:2375")
                                 .desired_width(220.0),
                         );
-                        if ui.small_button("Remove").clicked() {
+                        if ui.small_button(l.pick("Remove", "移除")).clicked() {
                             remove = Some(i);
                         }
                     });
@@ -929,7 +1077,7 @@ impl ManagerApp {
                 if let Some(i) = remove {
                     self.forward_inputs.remove(i);
                 }
-                if icons::icon_button(ui, Icon::Plus, "Add Forward", text_color).clicked() {
+                if icons::icon_button(ui, Icon::Plus, l.pick("Add Forward", "新增轉發"), text_color).clicked() {
                     self.forward_inputs.push(String::new());
                 }
             });
@@ -937,7 +1085,7 @@ impl ManagerApp {
         });
 
         ui.add_space(10.0);
-        if icons::icon_button(ui, Icon::Save, "Save Settings", text_color).clicked() {
+        if icons::icon_button(ui, Icon::Save, l.pick("Save Settings", "儲存設定"), text_color).clicked() {
             let trimmed = self.com2_input.trim();
             let mut candidate = self.vms[sel].def.clone();
             candidate.com2 = (!trimmed.is_empty()).then(|| trimmed.to_owned());
@@ -947,14 +1095,19 @@ impl ManagerApp {
                 .map(|row| row.trim().to_owned())
                 .filter(|row| !row.is_empty())
                 .collect();
-            // Validate before touching the saved definition, so a bad row leaves vm.toml as it was.
             match candidate.parsed_forwards() {
-                Err(e) => self.set_err(format!("Port forwards: {e}")),
+                Err(e) => self.set_err(match l {
+                    Locale::EnUs => format!("Port forwards: {e}"),
+                    Locale::ZhTw => format!("連接埠轉發格式錯誤：{e}"),
+                }),
                 Ok(_) => {
                     self.vms[sel].def = candidate;
                     match self.vms[sel].def.save(&self.vms[sel].config_path) {
-                        Ok(()) => self.set_ok("Saved vm.toml"),
-                        Err(e) => self.set_err(format!("Failed to save vm.toml: {e}")),
+                        Ok(()) => self.set_ok(l.pick("Saved vm.toml", "已儲存 vm.toml")),
+                        Err(e) => self.set_err(match l {
+                            Locale::EnUs => format!("Failed to save vm.toml: {e}"),
+                            Locale::ZhTw => format!("無法儲存 vm.toml：{e}"),
+                        }),
                     }
                 }
             }
@@ -962,11 +1115,16 @@ impl ManagerApp {
     }
 
     fn show_snapshots_tab(&mut self, ui: &mut egui::Ui, entry: &VmEntry, running: bool) {
+        let pal = theme::palette(ui);
+        let l = self.locale;
         let text_color = ui.visuals().text_color();
         if running {
             ui.colored_label(
-                palette::AMBER,
-                "Stop the VM before creating or restoring disk snapshots.",
+                pal.amber,
+                l.pick(
+                    "Stop the VM before creating or restoring disk snapshots.",
+                    "請先停止虛擬機，再建立或還原磁碟快照。",
+                ),
             );
             ui.add_space(6.0);
         }
@@ -974,18 +1132,18 @@ impl ManagerApp {
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.snap_name)
-                    .hint_text("snapshot-name")
+                    .hint_text(l.pick("snapshot-name", "快照名稱"))
                     .desired_width(160.0),
             );
             ui.add(
                 egui::TextEdit::singleline(&mut self.snap_desc)
-                    .hint_text("Optional description")
+                    .hint_text(l.pick("Optional description", "說明（選填）"))
                     .desired_width(220.0),
             );
             let can_create = !running && !self.snap_name.trim().is_empty();
             if ui
                 .add_enabled_ui(can_create, |ui| {
-                    icons::icon_button(ui, Icon::Camera, "Create Snapshot", text_color)
+                    icons::icon_button(ui, Icon::Camera, l.pick("Create Snapshot", "建立快照"), text_color)
                 })
                 .inner
                 .clicked()
@@ -1001,15 +1159,22 @@ impl ManagerApp {
                             vars.as_deref(),
                         ) {
                             Ok(s) => {
-                                self.set_ok(format!("Created snapshot '{}'", s.meta.name));
+                                let msg = match l {
+                                    Locale::EnUs => format!("Created snapshot '{}'", s.meta.name),
+                                    Locale::ZhTw => format!("已建立快照「{}」", s.meta.name),
+                                };
+                                self.set_ok(msg);
                                 self.snap_name.clear();
                                 self.snap_desc.clear();
                                 self.snapshots = list_snapshots(&entry.snapshots_dir()).unwrap_or_default();
                             }
-                            Err(e) => self.set_err(format!("Snapshot failed: {e}")),
+                            Err(e) => self.set_err(match l {
+                                Locale::EnUs => format!("Snapshot failed: {e}"),
+                                Locale::ZhTw => format!("建立快照失敗：{e}"),
+                            }),
                         }
                     }
-                    None => self.set_err("VM has no virtual disk configured"),
+                    None => self.set_err(l.pick("VM has no virtual disk configured", "此虛擬機未設定虛擬磁碟")),
                 }
             }
         });
@@ -1019,13 +1184,15 @@ impl ManagerApp {
 
         let snaps = self.snapshots.clone();
         if snaps.is_empty() {
-            ui.label("No snapshots yet.");
+            ui.label(
+                egui::RichText::new(l.pick("No snapshots yet.", "尚無快照。")).color(pal.secondary),
+            );
             return;
         }
         egui::ScrollArea::vertical().show(ui, |ui| {
             for snap in snaps {
                 ui.horizontal(|ui| {
-                    icons::inline(ui, Icon::Layers, 16.0, palette::ACCENT);
+                    icons::inline(ui, Icon::Layers, 16.0, pal.accent);
                     ui.strong(&snap.meta.name);
                     ui.label(format!("{:.2} MiB", snap.meta.disk_bytes as f64 / (1024.0 * 1024.0)));
                     if !snap.meta.description.is_empty() {
@@ -1034,22 +1201,29 @@ impl ManagerApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_enabled_ui(!running, |ui| {
-                                icons::icon_button(ui, Icon::Trash, "Delete", palette::RED)
+                                icons::icon_button(ui, Icon::Trash, l.pick("Delete", "刪除"), pal.red)
                             })
                             .inner
                             .clicked()
                         {
                             match delete_snapshot(&entry.snapshots_dir(), &snap.meta.name) {
                                 Ok(()) => {
-                                    self.set_ok(format!("Deleted snapshot '{}'", snap.meta.name));
+                                    let msg = match l {
+                                        Locale::EnUs => format!("Deleted snapshot '{}'", snap.meta.name),
+                                        Locale::ZhTw => format!("已刪除快照「{}」", snap.meta.name),
+                                    };
+                                    self.set_ok(msg);
                                     self.snapshots = list_snapshots(&entry.snapshots_dir()).unwrap_or_default();
                                 }
-                                Err(e) => self.set_err(format!("Delete failed: {e}")),
+                                Err(e) => self.set_err(match l {
+                                    Locale::EnUs => format!("Delete failed: {e}"),
+                                    Locale::ZhTw => format!("刪除失敗：{e}"),
+                                }),
                             }
                         }
                         if ui
                             .add_enabled_ui(!running, |ui| {
-                                icons::icon_button(ui, Icon::Restore, "Restore", text_color)
+                                icons::icon_button(ui, Icon::Restore, l.pick("Restore", "還原"), text_color)
                             })
                             .inner
                             .clicked()
@@ -1057,8 +1231,17 @@ impl ManagerApp {
                         {
                             let vars = entry.resolved_vars();
                             match restore_snapshot(&entry.snapshots_dir(), &snap.meta.name, &disk, vars.as_deref()) {
-                                Ok(_) => self.set_ok(format!("Restored snapshot '{}'", snap.meta.name)),
-                                Err(e) => self.set_err(format!("Restore failed: {e}")),
+                                Ok(_) => {
+                                    let msg = match l {
+                                        Locale::EnUs => format!("Restored snapshot '{}'", snap.meta.name),
+                                        Locale::ZhTw => format!("已還原快照「{}」", snap.meta.name),
+                                    };
+                                    self.set_ok(msg);
+                                }
+                                Err(e) => self.set_err(match l {
+                                    Locale::EnUs => format!("Restore failed: {e}"),
+                                    Locale::ZhTw => format!("還原失敗：{e}"),
+                                }),
                             }
                         }
                     });
@@ -1072,26 +1255,27 @@ impl ManagerApp {
         if !self.wizard.open {
             return;
         }
+        let l = self.locale;
+        let pal = theme::palette_for(self.theme);
         let mut open = self.wizard.open;
         let mut create_clicked = false;
         let mut cancel_clicked = false;
-        // Browse clicks are recorded here and handled after the window closure, which
-        // borrows the wizard fields.
         let mut browse: Option<DialogTarget> = None;
         let dialog_idle = self.dialog.is_none();
         let text_color = ctx.style().visuals.text_color();
 
-        egui::Window::new("New Virtual Machine Wizard")
+        egui::Window::new(l.pick("New Virtual Machine Wizard", "新增虛擬機精靈"))
+            .id(egui::Id::new("myvm_new_vm_wizard"))
             .open(&mut open)
             .resizable(false)
             .default_width(540.0)
             .show(ctx, |ui| {
                 egui::Grid::new("wizard_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                    ui.label("VM Name:");
+                    ui.label(l.pick("VM Name:", "虛擬機名稱："));
                     ui.add(egui::TextEdit::singleline(&mut self.wizard.name).desired_width(300.0));
                     ui.end_row();
 
-                    ui.label("OS Preset:");
+                    ui.label(l.pick("OS Preset:", "作業系統預設："));
                     ui.horizontal(|ui| {
                         if ui.selectable_label(self.wizard.preset == GuestPreset::Linux, "Linux").clicked() {
                             self.wizard.apply_preset(GuestPreset::Linux);
@@ -1099,25 +1283,28 @@ impl ManagerApp {
                         if ui.selectable_label(self.wizard.preset == GuestPreset::Windows11, "Windows 11").clicked() {
                             self.wizard.apply_preset(GuestPreset::Windows11);
                         }
-                        if ui.selectable_label(self.wizard.preset == GuestPreset::Custom, "Custom").clicked() {
+                        if ui
+                            .selectable_label(self.wizard.preset == GuestPreset::Custom, l.pick("Custom", "自訂"))
+                            .clicked()
+                        {
                             self.wizard.apply_preset(GuestPreset::Custom);
                         }
                     });
                     ui.end_row();
 
-                    ui.label("vCPUs:");
+                    ui.label(l.pick("vCPUs:", "虛擬 CPU："));
                     ui.add(egui::Slider::new(&mut self.wizard.vcpus, 1..=16));
                     ui.end_row();
 
-                    ui.label("RAM (MiB):");
+                    ui.label(l.pick("RAM (MiB):", "記憶體 (MiB)："));
                     ui.add(egui::Slider::new(&mut self.wizard.ram_mib, 256..=16384).step_by(256.0));
                     ui.end_row();
 
-                    ui.label("Disk Size (GiB):");
+                    ui.label(l.pick("Disk Size (GiB):", "磁碟大小 (GiB)："));
                     ui.add(egui::Slider::new(&mut self.wizard.disk_gib, 1..=256));
                     ui.end_row();
 
-                    ui.label("Disk Format:");
+                    ui.label(l.pick("Disk Format:", "磁碟格式："));
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut self.wizard.disk_format, DiskFormat::Qcow2, "QCOW2");
                         ui.selectable_value(&mut self.wizard.disk_format, DiskFormat::Vhdx, "VHDX");
@@ -1125,16 +1312,16 @@ impl ManagerApp {
                     });
                     ui.end_row();
 
-                    ui.label("Installer ISO:");
+                    ui.label(l.pick("Installer ISO:", "安裝光碟 ISO："));
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.wizard.iso)
-                                .hint_text("(optional) path to .iso")
+                                .hint_text(l.pick("(optional) path to .iso", "（選填）.iso 檔案路徑"))
                                 .desired_width(300.0),
                         );
                         if ui
                             .add_enabled_ui(dialog_idle, |ui| {
-                                icons::icon_button(ui, Icon::FolderOpen, "Browse…", text_color)
+                                icons::icon_button(ui, Icon::FolderOpen, l.pick("Browse…", "瀏覽…"), text_color)
                             })
                             .inner
                             .clicked()
@@ -1144,7 +1331,7 @@ impl ManagerApp {
                     });
                     ui.end_row();
 
-                    ui.label("OVMF Firmware:");
+                    ui.label(l.pick("OVMF Firmware:", "OVMF 韌體："));
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             ui.add(
@@ -1152,7 +1339,7 @@ impl ManagerApp {
                             );
                             if ui
                                 .add_enabled_ui(dialog_idle, |ui| {
-                                    icons::icon_button(ui, Icon::FolderOpen, "Browse…", text_color)
+                                    icons::icon_button(ui, Icon::FolderOpen, l.pick("Browse…", "瀏覽…"), text_color)
                                 })
                                 .inner
                                 .clicked()
@@ -1161,16 +1348,22 @@ impl ManagerApp {
                             }
                         });
                         if self.wizard.firmware_missing {
-                            ui.colored_label(palette::RED, "code.fd not found in this folder");
+                            ui.colored_label(
+                                pal.red,
+                                l.pick("code.fd not found in this folder", "此資料夾內找不到 code.fd"),
+                            );
                         }
                     });
                     ui.end_row();
 
-                    ui.label("Features:");
+                    ui.label(l.pick("Features:", "功能："));
                     ui.vertical(|ui| {
-                        ui.checkbox(&mut self.wizard.net, "Network (e1000e NAT)");
-                        ui.checkbox(&mut self.wizard.audio, "Audio (Intel HDA)");
-                        ui.checkbox(&mut self.wizard.hyperv, "Hyper-V Enlightenments");
+                        ui.checkbox(&mut self.wizard.net, l.pick("Network (e1000e NAT)", "網路 (e1000e NAT)"));
+                        ui.checkbox(&mut self.wizard.audio, l.pick("Audio (Intel HDA)", "音效 (Intel HDA)"));
+                        ui.checkbox(
+                            &mut self.wizard.hyperv,
+                            l.pick("Hyper-V Enlightenments", "Hyper-V 強化加速"),
+                        );
                         ui.checkbox(&mut self.wizard.tpm, "TPM 2.0");
                     });
                     ui.end_row();
@@ -1178,15 +1371,15 @@ impl ManagerApp {
 
                 if let Some(err) = &self.wizard.error {
                     ui.add_space(4.0);
-                    ui.colored_label(palette::RED, err);
+                    ui.colored_label(pal.red, err);
                 }
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if icons::icon_button(ui, Icon::Check, "Create VM", palette::GREEN).clicked() {
+                    if icons::icon_button(ui, Icon::Check, l.pick("Create VM", "建立虛擬機"), pal.green).clicked() {
                         create_clicked = true;
                     }
-                    if icons::icon_button(ui, Icon::Close, "Cancel", text_color).clicked() {
+                    if icons::icon_button(ui, Icon::Close, l.pick("Cancel", "取消"), text_color).clicked() {
                         cancel_clicked = true;
                     }
                 });
@@ -1219,7 +1412,11 @@ impl ManagerApp {
             match create_vm_in(&self.vms_dir, &params) {
                 Ok(entry) => {
                     open = false;
-                    self.set_ok(format!("Created VM '{}' at {}", entry.def.name, entry.dir.display()));
+                    let msg = match l {
+                        Locale::EnUs => format!("Created VM '{}' at {}", entry.def.name, entry.dir.display()),
+                        Locale::ZhTw => format!("已建立虛擬機「{}」於 {}", entry.def.name, entry.dir.display()),
+                    };
+                    self.set_ok(msg);
                     self.reload_vms();
                     if let Some(idx) = self.vms.iter().position(|v| v.def.name == entry.def.name) {
                         self.select_vm(idx);
@@ -1247,7 +1444,13 @@ pub fn run_manager(vms_dir: Option<PathBuf>) -> Result<(), String> {
     eframe::run_native(
         "MyVM Manager",
         options,
-        Box::new(move |_cc| Ok(Box::new(ManagerApp::new(dir)))),
+        Box::new(move |cc| {
+            i18n::install_cjk_fonts(&cc.egui_ctx);
+            let app = ManagerApp::new(dir);
+            theme::apply(&cc.egui_ctx, app.theme);
+            i18n::set_locale(&cc.egui_ctx, app.locale);
+            Ok(Box::new(app))
+        }),
     )
     .map_err(|e| format!("manager UI failed: {e}"))
 }

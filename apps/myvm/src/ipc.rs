@@ -594,6 +594,24 @@ pub fn spawn_detached(mut cmd: Command, stdout: Stdio, stderr: Stdio) -> io::Res
     cmd.spawn()
 }
 
+/// Spawn `cmd` in a new console window, for an interactive session (`myvm docker shell`).
+///
+/// Unlike [`spawn_detached`] this does not use `CREATE_NO_WINDOW`, which would hide the console. The
+/// child's standard handles are null, since the session opens `CONIN$` and `CONOUT$` itself. The
+/// parent's standard handles are detached as in [`spawn_detached`], so no pipe leaks into the child.
+pub fn spawn_in_new_console(mut cmd: Command) -> io::Result<Child> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        /// `CREATE_NEW_CONSOLE`: the child gets its own console window.
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        cmd.creation_flags(CREATE_NEW_CONSOLE | 0x0000_0200);
+    }
+    detach_std_handles_from_children();
+    cmd.spawn()
+}
+
 /// Make this process's standard input, output and error handles non-inheritable, so that they are
 /// not inherited by later child processes.
 ///

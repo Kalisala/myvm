@@ -5,6 +5,7 @@
 //! - `myvm run <name|vm.toml> [--gui|--headless]`  launch a managed VM (isolated process or foreground)
 //! - `myvm snapshot list|create|restore|delete …`  manage VM disk + NVRAM snapshots
 //! - `myvm docker create|start|stop|status|env`    a Docker engine in a small Alpine VM
+//! - `myvm docker apps|run|shell`                  one-click apps, and a terminal in a container
 //! - `myvm ctl <vm> status|swap-iso|eject-iso|usb-attach|usb-detach|forward|reset|shutdown|stop`
 //! - `myvm caps`                                   report whether a hypervisor backend is usable
 //! - `myvm hello [--stats]`                        boot the built-in real-mode test guest
@@ -19,13 +20,16 @@
 mod boot;
 mod console;
 mod docker;
+mod docker_apps_ui;
 mod docker_panel;
 #[cfg(windows)]
 mod gui;
+mod i18n;
 mod icons;
 mod ipc;
 mod manager;
 mod manager_settings;
+mod theme;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -44,6 +48,9 @@ const USAGE: &str = "usage:
   myvm ctl <vm> status|swap-iso|eject-iso|usb-attach|usb-detach|forward|reset|shutdown|stop
   myvm docker create [--name docker] [--disk-size 32G] [--ram 4G] [--vcpus 2] [--api-port 2375] [--image <qcow2>] [--force]
   myvm docker start|stop|status|env [--name docker]
+  myvm docker apps                       list the one-click apps
+  myvm docker run <app-or-image> [--port HOST:CONTAINER] [--env NAME=VALUE] [--name N] [--engine docker]
+  myvm docker shell <container> [--cmd <program>] [--name docker]
   myvm caps
   myvm hello [--stats]
   myvm disk create <path> <size>         create a virtual disk (.raw/.qcow2/.vhdx, e.g. 4G)

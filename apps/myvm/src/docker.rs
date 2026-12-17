@@ -5,10 +5,17 @@
 //! - `start` and `stop` run the VM in the background and power it off cleanly.
 //! - The engine's API is forwarded to `127.0.0.1:<api-port>`, and the VM process publishes the
 //!   containers' TCP ports on the host (see [`publish`]).
+//! - `run` and `apps` start curated apps (see [`templates`]), and `shell` opens a terminal in a
+//!   container. None of them needs the Windows `docker` CLI.
 
 pub mod api;
+pub mod hub;
 pub mod publish;
+pub mod run;
+pub mod shell;
 pub mod state;
+pub mod templates;
+pub mod ui_state;
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -31,7 +38,11 @@ use crate::ipc::{self, IpcRequest, IpcResponse};
 pub const USAGE: &str = "usage:
   myvm docker create [--name docker] [--disk-size 32G] [--ram 4G] [--vcpus 2]
                      [--api-port 2375] [--image <qcow2>] [--force]
-  myvm docker start|stop|status|env [--name docker]";
+  myvm docker start|stop|status|env [--name docker]
+  myvm docker apps                       list the one-click apps
+  myvm docker run <app-or-image> [--port HOST:CONTAINER] [--env NAME=VALUE]
+                     [--name <container>] [--engine docker]
+  myvm docker shell <container> [--cmd <program>] [--name docker]";
 
 /// Alpine cloud image the engine VM is built from (x86_64, tiny, qcow2).
 const ALPINE_VERSION: &str = "3.25.1";
@@ -146,6 +157,9 @@ pub fn docker_cmd(args: &[String]) -> ExitCode {
     };
     let result = match sub.as_str() {
         "create" => return create_cmd(rest),
+        "shell" => return shell::shell_cmd(rest),
+        "run" => return run::run_cmd(rest),
+        "apps" => return run::apps_cmd(rest),
         "start" | "stop" | "status" | "env" => {
             let name = match parse_name(rest) {
                 Ok(name) => name,

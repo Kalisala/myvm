@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::Locale;
+use crate::theme::Theme;
+
 const FILE_NAME: &str = "manager.toml";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -16,6 +19,10 @@ const FILE_NAME: &str = "manager.toml";
 pub struct ManagerSettings {
     /// Start the Docker engine when the manager opens.
     pub start_docker_on_open: bool,
+    /// Visual theme (`dark` or `light`).
+    pub theme: Theme,
+    /// UI language (`en-US` or `zh-TW`).
+    pub locale: Locale,
 }
 
 /// Where `manager.toml` lives for a VM folder: its parent, which is the MyVM home for the default
@@ -62,13 +69,32 @@ mod tests {
     #[test]
     fn settings_round_trip_through_manager_toml() {
         let path = temp_file("round-trip");
-        let settings = ManagerSettings { start_docker_on_open: true };
+        let settings = ManagerSettings {
+            start_docker_on_open: true,
+            theme: Theme::Light,
+            locale: Locale::ZhTw,
+        };
         settings.save(&path).unwrap();
         assert_eq!(ManagerSettings::try_load(&path).unwrap(), settings);
         assert_eq!(ManagerSettings::load(&path), settings);
 
-        ManagerSettings { start_docker_on_open: false }.save(&path).unwrap();
-        assert!(!ManagerSettings::load(&path).start_docker_on_open);
+        ManagerSettings::default().save(&path).unwrap();
+        let loaded = ManagerSettings::load(&path);
+        assert!(!loaded.start_docker_on_open);
+        assert_eq!(loaded.theme, Theme::Dark);
+        assert_eq!(loaded.locale, Locale::EnUs);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn older_manager_toml_without_theme_or_locale_loads_with_defaults() {
+        let path = temp_file("legacy");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "start_docker_on_open = true\n").unwrap();
+        let loaded = ManagerSettings::try_load(&path).unwrap();
+        assert!(loaded.start_docker_on_open);
+        assert_eq!(loaded.theme, Theme::Dark);
+        assert_eq!(loaded.locale, Locale::EnUs);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
