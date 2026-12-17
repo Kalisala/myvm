@@ -32,6 +32,10 @@ use usb::{TabletDiag, UsbTablet};
 use machine::pc::{Firmware, PcConfig, PcIo, PcMachine, PcOutcome, PcStorage, stop_channel};
 use machine::pc::{StopHandle, StopReason};
 
+use crate::docker::publish::PublishTarget;
+#[cfg(windows)]
+use crate::docker::publish::DockerPublisher;
+
 pub const USAGE: &str = "usage: myvm boot --firmware <dir> [options]
 
 options:
@@ -43,6 +47,8 @@ options:
   --usb-disk <file>     attach a disk image as a virtual USB Mass Storage drive on xHCI (repeatable)
   --com2 <target>       attach COM2 (0x2F8, IRQ 3): COMn[:baud], loopback, or tcp:host:port
   --no-net              disable the Intel 82574L (e1000e) user-mode NAT network adapter
+  --forward <spec>      forward a host TCP port to the guest (repeatable): [tcp:][HOSTADDR:]HOSTPORT:GUESTPORT,
+                        e.g. 2375:2375 or 0.0.0.0:8080:80 (host address defaults to 127.0.0.1)
   --no-audio            disable the Intel ICH9 HDA audio controller
   --ram <size>          guest RAM, e.g. 512M or 2G (default 2G)
   --vcpus <n>           virtual CPUs, 1 to 255 (default 1)
@@ -51,6 +57,10 @@ options:
   -i, --interactive     forward stdin to COM1 (default when stdin is a terminal, --until and --gui are unset)
   --no-interactive      disable stdin forwarding even in a terminal
   --timeout <secs>      stop with failure after this many seconds (default 60, or none when interactive/--gui)
+  --no-timeout         run until the guest powers off or the VM is stopped (no default 60 s limit)
+  --docker-publish <api-port>[,<addr>]
+                        publish the TCP ports of Docker containers reachable through the API forward
+                        on the host, on <addr> (default 127.0.0.1); used by `myvm docker`
   --until <text>        stop with success when this text appears on the serial console
   --stats               print exit statistics at the end
   --debugcon <file|->   write port 0x402 output to a file, or to stderr with '-'
@@ -80,6 +90,7 @@ pub struct Options {
     pub usb_disks: Vec<PathBuf>,
     pub com2: Option<devices::SerialSpec>,
     pub net: bool,
+    pub forwards: Vec<devices::PortForward>,
     pub audio: bool,
     pub ram_bytes: u64,
     pub vcpus: u32,
@@ -96,6 +107,10 @@ pub struct Options {
     pub tpm: bool,
     pub ipc_state: Option<PathBuf>,
     pub vm_name: Option<String>,
+    /// Run without the headless 60 s default limit (ignored when `--timeout` is given).
+    pub no_timeout: bool,
+    /// Publish container TCP ports from the Docker API behind this host port.
+    pub docker_publish: Option<PublishTarget>,
 }
 
 impl Options {
@@ -113,7 +128,7 @@ impl Options {
     pub fn resolve_timeout(&self, interactive: bool) -> Option<Duration> {
         match self.timeout {
             Some(t) => Some(t),
-            None if interactive || self.gui => None,
+            None if interactive || self.gui || self.no_timeout => None,
             None => Some(Duration::from_secs_f64(DEFAULT_TIMEOUT_SECS)),
         }
     }
@@ -145,6 +160,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut usb_disks = Vec::new();
     let mut com2 = None;
     let mut net = true;
+    let mut forwards = Vec::new();
     let mut audio = true;
     let mut ram_bytes = DEFAULT_RAM;
     let mut vcpus = 1u32;
@@ -162,6 +178,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut tpm = true;
     let mut ipc_state = None;
     let mut vm_name = None;
+    let mut no_timeout = false;
+    let mut docker_publish = None;
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -188,6 +206,13 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--net" => net = true,
             "--no-net" => net = false,
+            "--forward" => {
+                let raw = value()?;
+                let fwd = raw
+                    .parse::<devices::PortForward>()
+                    .map_err(|e| format!("--forward: {e}"))?;
+                forwards.push(fwd);
+            }
             "--audio" => audio = true,
             "--no-audio" => audio = false,
             "--ram" => ram_bytes = parse_size(&value()?).map_err(|e| format!("--ram: {e}"))?,
@@ -206,6 +231,11 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                     .ok_or_else(|| "--timeout needs a positive number of seconds".to_owned())?;
                 timeout_secs = Some(secs);
             }
+            "--no-timeout" => no_timeout = true,
+            "--docker-publish" => {
+                let raw = value()?;
+                docker_publish = Some(PublishTarget::parse(&raw).map_err(|e| format!("--docker-publish: {e}"))?);
+            }
             "--stats" => stats = true,
             "--debugcon" => debugcon = Some(value()?),
             "--until" => until = Some(value()?),
@@ -223,6 +253,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
 
     if interactive_flag && no_interactive_flag {
         return Err("cannot pass both --interactive and --no-interactive".to_owned());
+    }
+    if !net && !forwards.is_empty() {
+        return Err("--forward needs the network adapter; remove --no-net".to_owned());
     }
     let interactive = if interactive_flag {
         Some(true)
@@ -252,6 +285,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         usb_disks,
         com2,
         net,
+        forwards,
         audio,
         ram_bytes,
         vcpus,
@@ -268,6 +302,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         tpm,
         ipc_state,
         vm_name,
+        no_timeout,
+        docker_publish,
     })
 }
 
@@ -375,16 +411,28 @@ fn boot(opts: &Options) -> ExitCode {
         }
     }
 
+    // Check the forwards' host ports before any window or thread starts; the NIC binds them again later.
+    for fwd in &opts.forwards {
+        if let Err(e) = std::net::TcpListener::bind((fwd.host_addr, fwd.host_port)) {
+            eprintln!("--forward {fwd}: cannot bind {}:{}: {e}", fwd.host_addr, fwd.host_port);
+            return ExitCode::FAILURE;
+        }
+    }
+
     let mut storage = PcStorage {
         com2: opts.com2.clone(),
         net: opts.net,
+        forwards: opts.forwards.clone(),
         audio: opts.audio,
         attach_ahci: opts.ipc_state.is_some(),
         ..PcStorage::default()
     };
     if let Some(disk_path) = &opts.disk {
         match storage::open_disk(disk_path, false) {
-            Ok(d) => storage.disk = Some(d),
+            Ok(d) => {
+                sync_before_boot(&*d, &disk_path.display().to_string());
+                storage.disk = Some(d);
+            }
             Err(e) => {
                 eprintln!("--disk {}: {e}", disk_path.display());
                 return ExitCode::from(2);
@@ -403,6 +451,7 @@ fn boot(opts: &Options) -> ExitCode {
     for usb_disk_path in &opts.usb_disks {
         match storage::open_disk(usb_disk_path, false) {
             Ok(disk) => {
+                sync_before_boot(&*disk, &usb_disk_path.display().to_string());
                 let dev = usb::UsbMassStorage::new(disk);
                 storage.usb_devices.push(dev as Arc<dyn usb::UsbDevice>);
             }
@@ -450,8 +499,21 @@ fn boot(opts: &Options) -> ExitCode {
         None => None,
     };
 
+    // Publishes container ports from the Docker API. Dropping it at the end of this function
+    // stops its thread.
+    let docker = match opts.docker_publish {
+        Some(target) => match DockerPublisher::start(target) {
+            Ok(publisher) => Some(Arc::new(publisher)),
+            Err(e) => {
+                eprintln!("--docker-publish: cannot start the publisher: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
     if opts.gui {
-        return boot_gui(hv, opts, firmware, storage, interactive, timeout, ipc_server);
+        return boot_gui(hv, opts, firmware, storage, interactive, timeout, ipc_server, docker);
     }
 
     let stdin_forwarder = if interactive {
@@ -471,10 +533,12 @@ fn boot(opts: &Options) -> ExitCode {
         stdin_forwarder.as_ref(),
         None,
         ipc_server.as_deref(),
+        docker.as_deref(),
     )
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn boot_gui(
     hv: hv::whpx::Whpx,
     opts: &Options,
@@ -483,6 +547,7 @@ fn boot_gui(
     interactive: bool,
     timeout: Option<Duration>,
     ipc_server: Option<Arc<IpcServer>>,
+    docker: Option<Arc<DockerPublisher>>,
 ) -> ExitCode {
     let bridge = GuiBridge::new(1280, 800);
     let vm_bridge = Arc::clone(&bridge);
@@ -511,6 +576,7 @@ fn boot_gui(
                 stdin_forwarder.as_ref(),
                 Some(&vm_bridge),
                 ipc_server.as_deref(),
+                docker.as_deref(),
             )
         })
         .expect("spawn VM thread");
@@ -560,13 +626,14 @@ fn run_boot_loop(
     stdin_forwarder: Option<&StdinForwarder>,
     gui: Option<&GuiBridge>,
     ipc: Option<&IpcServer>,
+    docker: Option<&DockerPublisher>,
 ) -> ExitCode {
     let mut restarts = 0u32;
     loop {
         if gui.is_some_and(GuiBridge::is_closed) {
             return ExitCode::SUCCESS;
         }
-        let attempt = match boot_once(hv, opts, firmware, storage, interactive, timeout, stdin_forwarder, gui, ipc) {
+        let attempt = match boot_once(hv, opts, firmware, storage, interactive, timeout, stdin_forwarder, gui, ipc, docker) {
             Ok(a) => a,
             Err(msg) => {
                 eprintln!("boot failed: {msg}");
@@ -624,6 +691,7 @@ fn boot_once(
     stdin: Option<&StdinForwarder>,
     gui: Option<&GuiBridge>,
     ipc: Option<&IpcServer>,
+    docker: Option<&DockerPublisher>,
 ) -> Result<Attempt, String> {
     let (stop, events) = stop_channel();
     let matched = Arc::new(OnceLock::new());
@@ -666,8 +734,13 @@ fn boot_once(
             pc.ahci().cloned(),
             Arc::clone(pc.xhci()),
             Arc::clone(pc.stats()),
+            pc.net_control(),
+            pc.power_button(),
             stop_for_ipc,
         );
+    }
+    if let Some(docker) = docker {
+        docker.set_machine(pc.net_control());
     }
     if let Some(gui) = gui {
         gui.attach(
@@ -688,6 +761,10 @@ fn boot_once(
     );
     let run_started = Instant::now();
     let run_result = pc.run(timeout);
+    // The NAT is about to go away with this machine; the publisher must not keep using it.
+    if let Some(docker) = docker {
+        docker.set_machine(None);
+    }
     mouse_stop.store(true, Ordering::SeqCst);
     if let Some(handle) = mouse_watchdog {
         let _ = handle.join();
@@ -848,9 +925,105 @@ fn finish(opts: &Options, interactive: bool, attempt: &Attempt) -> ExitCode {
     if success { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
+/// Syncs taking longer than this are reported on stderr.
+const SLOW_SYNC_REPORT: Duration = Duration::from_millis(500);
+
+/// Write a writable disk image's dirty page-cache backlog to stable media before the guest
+/// starts. A guest Flush that has to write back a large backlog can outlast OVMF's 5 s NVMe
+/// command timeout, so the backlog is cleared up front. A failed sync is logged, not fatal.
+fn sync_before_boot(backend: &dyn storage::BlockBackend, label: &str) {
+    if backend.read_only() {
+        return;
+    }
+    let started = Instant::now();
+    if let Err(e) = backend.flush() {
+        eprintln!("myvm: warning: could not flush {label} before boot: {e}");
+        return;
+    }
+    if let Some(line) = slow_sync_report(label, started.elapsed()) {
+        eprintln!("{line}");
+    }
+}
+
+/// The stderr line for a pre-boot sync that took long enough to be worth reporting.
+fn slow_sync_report(label: &str, elapsed: Duration) -> Option<String> {
+    (elapsed > SLOW_SYNC_REPORT)
+        .then(|| format!("myvm: flushed {label} to disk in {:.1} s before boot", elapsed.as_secs_f64()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Disk stand-in that counts `flush()` calls and can be told to fail them.
+    struct FlushCounter {
+        read_only: bool,
+        fail: bool,
+        flushes: AtomicUsize,
+    }
+
+    impl FlushCounter {
+        fn new(read_only: bool, fail: bool) -> Self {
+            Self { read_only, fail, flushes: AtomicUsize::new(0) }
+        }
+
+        fn count(&self) -> usize {
+            self.flushes.load(Ordering::SeqCst)
+        }
+    }
+
+    impl storage::BlockBackend for FlushCounter {
+        fn size_bytes(&self) -> u64 {
+            0
+        }
+        fn sector_size(&self) -> u32 {
+            512
+        }
+        fn read_only(&self) -> bool {
+            self.read_only
+        }
+        fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> io::Result<()> {
+            Ok(())
+        }
+        fn write_at(&self, _offset: u64, _buf: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        fn flush(&self) -> io::Result<()> {
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+            if self.fail { Err(io::Error::other("injected flush failure")) } else { Ok(()) }
+        }
+    }
+
+    #[test]
+    fn pre_boot_sync_flushes_a_writable_image_once() {
+        let disk = FlushCounter::new(false, false);
+        sync_before_boot(&disk, "disk.qcow2");
+        assert_eq!(disk.count(), 1);
+    }
+
+    #[test]
+    fn pre_boot_sync_skips_read_only_media() {
+        let disk = FlushCounter::new(true, false);
+        sync_before_boot(&disk, "iso.img");
+        assert_eq!(disk.count(), 0);
+    }
+
+    #[test]
+    fn pre_boot_sync_failure_is_not_fatal() {
+        let disk = FlushCounter::new(false, true);
+        sync_before_boot(&disk, "disk.qcow2");
+        assert_eq!(disk.count(), 1);
+    }
+
+    #[test]
+    fn slow_pre_boot_sync_is_reported_only_past_the_threshold() {
+        assert_eq!(slow_sync_report("a.qcow2", Duration::from_millis(500)), None);
+        assert_eq!(
+            slow_sync_report("a.qcow2", Duration::from_millis(2300)).as_deref(),
+            Some("myvm: flushed a.qcow2 to disk in 2.3 s before boot"),
+        );
+    }
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
@@ -952,6 +1125,40 @@ mod tests {
         assert!(gui.hud);
         assert!(!gui.resolve_interactive(true));
         assert_eq!(gui.resolve_timeout(false), None);
+    }
+
+    #[test]
+    fn parses_repeatable_forward_options() {
+        let o = parse(&args(&[
+            "--firmware", "fw", "--forward", "2375:2375", "--forward", "0.0.0.0:8080:80", "--forward", "tcp:22:2222",
+        ]))
+        .unwrap();
+        assert_eq!(o.forwards.len(), 3);
+        assert_eq!(o.forwards[0].host_port, 2375);
+        assert_eq!(o.forwards[1].host_addr, std::net::Ipv4Addr::UNSPECIFIED);
+        assert_eq!(o.forwards[2].guest_port, 2222);
+
+        assert!(parse(&args(&["--firmware", "fw", "--forward", "udp:53:53"])).unwrap_err().contains("UDP"));
+        assert!(parse(&args(&["--firmware", "fw", "--forward", "x:y"])).unwrap_err().contains("--forward"));
+        let conflict = parse(&args(&["--firmware", "fw", "--no-net", "--forward", "80:80"])).unwrap_err();
+        assert!(conflict.contains("--no-net"), "{conflict}");
+    }
+
+    #[test]
+    fn parses_docker_publish_and_no_timeout() {
+        let o = parse(&args(&["--firmware", "fw", "--docker-publish", "2375"])).unwrap();
+        assert_eq!(
+            o.docker_publish,
+            Some(PublishTarget { api_port: 2375, publish_addr: std::net::Ipv4Addr::LOCALHOST })
+        );
+        let o = parse(&args(&["--firmware", "fw", "--docker-publish", "2376,0.0.0.0", "--no-timeout"])).unwrap();
+        assert_eq!(o.docker_publish.map(|t| t.api_port), Some(2376));
+        assert_eq!(o.resolve_timeout(false), None, "--no-timeout lifts the headless 60 s default");
+        assert_eq!(
+            parse(&args(&["--firmware", "fw"])).unwrap().resolve_timeout(false),
+            Some(Duration::from_secs(60))
+        );
+        assert!(parse(&args(&["--firmware", "fw", "--docker-publish", "0"])).unwrap_err().contains("--docker-publish"));
     }
 
     #[test]

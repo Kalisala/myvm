@@ -30,7 +30,7 @@ use devices::{
     COM1_LEN, COM2_BASE, COM2_IRQ, DEBUGCON_PORT, DebugCon, E1000E_PCI_ADDRESS, E1000e, FW_CFG_BASE,
     FW_CFG_LEN, FwCfgBuilder, GuestMemoryMapper, GuestRam, HDA_PCI_ADDRESS, HPET_BASE, HPET_LEN, HostClock,
     Hpet, HpetIrqs, HyperV, I8042, I8042_CMD_PORT, I8042_DATA_PORT, INT_ROUTE_PINS, IOAPIC_BASE,
-    IOAPIC_MMIO_LEN, IntelHda, IoApic, NVME_PCI_ADDRESS, Nvme, Pic, PicPort, PioDevice, ResetControl,
+    IOAPIC_MMIO_LEN, IntelHda, IoApic, NVME_PCI_ADDRESS, NetControl, Nvme, Pic, PicPort, PioDevice, ResetControl,
     SYSTEM_CONTROL_A_PORT, Serial16550, SerialBridge, SerialSpec, SleepState, TPM_CRB_BASE, TPM_CRB_LEN,
     TimerThread, TpmCrb, XHCI_PCI_ADDRESS, Xhci,
 };
@@ -119,6 +119,8 @@ pub struct PcStorage {
     pub com2: Option<SerialSpec>,
     /// Attach the Intel 82574L (`e1000e`, `00:04.0`) NIC backed by user-mode NAT.
     pub net: bool,
+    /// Host-to-guest TCP port forwards for the NAT NIC (ignored when `net` is false).
+    pub forwards: Vec<devices::PortForward>,
     /// Attach the Intel ICH9 HDA (`00:05.0`) audio controller backed by `cpal`.
     pub audio: bool,
 }
@@ -267,6 +269,8 @@ pub struct PcMachine<H: Hypervisor> {
     ps2: Arc<I8042>,
     tablet: Arc<UsbTablet>,
     hyperv: Option<Arc<HyperV>>,
+    /// ACPI PM block (PM1, GPE0, timer), kept typed so the power button can be pressed.
+    acpi_pm: Arc<AcpiPm>,
     /// Keeps the timer thread alive for as long as the devices use it.
     _timers: Arc<TimerThread>,
     stats: Arc<ExitStats>,
@@ -388,7 +392,7 @@ where
         bus.add_pio(RTC_BASE, RTC_LEN, Arc::new(rtc))?;
 
         let stop_poweroff = stop.clone();
-        let pm: Arc<dyn PioDevice> = Arc::new(AcpiPm::new(
+        let pm = Arc::new(AcpiPm::new(
             Arc::clone(&clock),
             Arc::clone(&queue),
             isa(9),
@@ -529,6 +533,7 @@ where
                     Arc::clone(&ram),
                     nic_irq,
                     Some(Arc::clone(&msi_sink)),
+                    storage.forwards.clone(),
                 )
                 .map_err(Error::Io)?,
             )
@@ -568,7 +573,7 @@ where
             None
         };
 
-        Ich9Lpc::new(Arc::clone(&bus), &root, pm)?;
+        Ich9Lpc::new(Arc::clone(&bus), &root, Arc::clone(&pm) as Arc<dyn PioDevice>)?;
 
         // fw_cfg: memory map, ACPI tables and CPU counts.
         let mut fw = FwCfgBuilder::new();
@@ -604,6 +609,7 @@ where
             ps2,
             tablet,
             hyperv,
+            acpi_pm: pm,
             _timers: timers,
             stats: Arc::new(ExitStats::new(cfg.vcpus as usize)),
             layout,
@@ -675,6 +681,23 @@ where
     /// The ICH9 AHCI ATAPI controller (`00:1F.2`), if attached.
     pub fn ahci(&self) -> Option<&Arc<Ahci>> {
         self.ahci.as_ref()
+    }
+
+    /// Press the guest's ACPI power button. An ACPI-aware guest treats this as a clean
+    /// shutdown request; the guest decides whether to act on it.
+    pub fn press_power_button(&self) {
+        self.acpi_pm.press_power_button();
+    }
+
+    /// Shared handle to the ACPI PM block, so another thread (the IPC server) can press the
+    /// power button while this machine runs.
+    pub fn power_button(&self) -> Arc<AcpiPm> {
+        Arc::clone(&self.acpi_pm)
+    }
+
+    /// Runtime control of the NIC's port forwards, or `None` if the machine has no NAT NIC.
+    pub fn net_control(&self) -> Option<NetControl> {
+        self._e1000e.as_ref().and_then(|nic| nic.net_control())
     }
 
     /// Hot-swap the ISO/CD-ROM medium in the AHCI ATAPI drive (`None` ejects).

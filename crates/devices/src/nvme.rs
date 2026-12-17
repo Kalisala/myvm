@@ -4,10 +4,21 @@
 //! - Up to 16 I/O Submission/Completion Queue pairs (`MQES = 255`)
 //! - 64-bit PCI MSI + legacy INTx fallback
 //! - Full PRP1 / PRP2 / chained PRP List scatter-gather DMA
-//! - Dedicated ordered [`IoWorker`] execution so vCPU doorbell writes never
-//!   block on host disk I/O (`PLAN.md` §2).
+//! - Command execution off the vCPU thread so doorbell writes never block on host
+//!   disk I/O (`PLAN.md` §2), split across three threads:
+//!   - an I/O worker (reads, writes, Write Zeroes, and Flush dispatch), FIFO;
+//!   - an admin worker (memory-only admin commands), FIFO, never queued behind data I/O;
+//!   - a flush worker (host `sync_data`), so a slow flush cannot hold up the queues;
+//!   - a background flusher that writes the dirty backlog back about once a second while
+//!     the guest is writing, so guest Flushes stay short (`BACKGROUND_FLUSH_INTERVAL`).
+//! - Queue generations: a completion is posted only if the controller instance and
+//!   the queue pair that the command was fetched under are still live (see [`Ticket`]).
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use storage::{BlockBackend, DISK_SECTOR_SIZE, IoWorker};
 
@@ -35,6 +46,14 @@ const MAX_IO_QUEUES: usize = 16;
 const MAX_QUEUES: usize = MAX_IO_QUEUES + 1; // 0 = Admin, 1..=16 = I/O
 const MQES: u64 = 255; // 256 entries (0-based)
 
+/// Minimum spacing between background flushes of a dirty backlog. OVMF abandons an NVMe
+/// command after 5 s, and the host's `FlushFileBuffers` takes longer the more dirty data the
+/// file holds. Writing the backlog back about once a second keeps a guest Flush from having
+/// to clear a large backlog while the guest waits on it.
+const BACKGROUND_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the background flusher checks the dirty flag.
+const FLUSHER_POLL: Duration = Duration::from_millis(250);
+
 // Controller registers.
 const REG_CAP_LO: u64 = 0x00;
 const REG_CAP_HI: u64 = 0x04;
@@ -57,7 +76,9 @@ const NVME_VS: u64 = 0x0001_0400; // NVMe 1.4.0
 const CC_EN: u32 = 1 << 0;
 const CC_SHN_MASK: u32 = 0x3 << 14;
 const CSTS_RDY: u32 = 1 << 0;
+const CSTS_SHST_PROCESSING: u32 = 0x1 << 2;
 const CSTS_SHST_COMPLETE: u32 = 0x2 << 2;
+const CSTS_SHST_MASK: u32 = 0x3 << 2;
 
 // Admin opcodes.
 const ADMIN_DELETE_SQ: u8 = 0x00;
@@ -120,6 +141,18 @@ impl SqEntry {
     }
 }
 
+/// Identity of the controller instance and queue pair a command was fetched under.
+/// Generations come from a counter that is never reused, so a retired queue or
+/// controller can never be mistaken for a new one that reuses its ids/addresses.
+#[derive(Clone, Copy)]
+struct Ticket {
+    ctrl_gen: u64,
+    sqid: usize,
+    sq_gen: u64,
+    cqid: usize,
+    cq_gen: u64,
+}
+
 #[derive(Clone, Copy, Default)]
 struct SubQueue {
     enabled: bool,
@@ -128,6 +161,8 @@ struct SubQueue {
     head: u16,
     tail: u16,
     cqid: usize,
+    /// Generation of this queue instance; 0 when the queue does not exist.
+    generation: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -139,6 +174,8 @@ struct CplQueue {
     tail: u16,
     phase: bool,
     ien: bool,
+    /// Generation of this queue instance; 0 when the queue does not exist.
+    generation: u64,
 }
 
 struct State {
@@ -151,6 +188,10 @@ struct State {
     vwc_enabled: bool,
     sqs: [SubQueue; MAX_QUEUES],
     cqs: [CplQueue; MAX_QUEUES],
+    /// Generation of the current controller instance; bumped on every CC.EN transition.
+    ctrl_gen: u64,
+    /// Last generation handed out (see [`Ticket`]).
+    next_gen: u64,
 }
 
 impl State {
@@ -165,6 +206,8 @@ impl State {
             vwc_enabled: true,
             sqs: [SubQueue::default(); MAX_QUEUES],
             cqs: [CplQueue::default(); MAX_QUEUES],
+            ctrl_gen: 0,
+            next_gen: 0,
         }
     }
 
@@ -173,8 +216,37 @@ impl State {
         self.cqs = [CplQueue::default(); MAX_QUEUES];
     }
 
+    /// Allocate a fresh generation token (never 0, never reused).
+    fn alloc_gen(&mut self) -> u64 {
+        self.next_gen += 1;
+        self.next_gen
+    }
+
+    /// Capture the identity of the queue pair `sqid` (and its CQ) for a command fetched now.
+    fn ticket_for(&self, sqid: usize) -> Ticket {
+        let sq = &self.sqs[sqid];
+        Ticket {
+            ctrl_gen: self.ctrl_gen,
+            sqid,
+            sq_gen: sq.generation,
+            cqid: sq.cqid,
+            cq_gen: self.cqs[sq.cqid].generation,
+        }
+    }
+
+    /// Whether a command submitted under `t` may still post its completion.
+    fn is_live(&self, t: Ticket) -> bool {
+        t.ctrl_gen == self.ctrl_gen
+            && self.sqs[t.sqid].enabled
+            && self.sqs[t.sqid].generation == t.sq_gen
+            && self.cqs[t.cqid].enabled
+            && self.cqs[t.cqid].generation == t.cq_gen
+    }
+
     fn enable(&mut self) {
         self.reset_queues();
+        let sq_gen = self.alloc_gen();
+        let cq_gen = self.alloc_gen();
         let asqs = ((self.aqa & 0x0FFF) as u16).saturating_add(1).max(2);
         let acqs = (((self.aqa >> 16) & 0x0FFF) as u16).saturating_add(1).max(2);
         self.sqs[0] = SubQueue {
@@ -184,6 +256,7 @@ impl State {
             head: 0,
             tail: 0,
             cqid: 0,
+            generation: sq_gen,
         };
         self.cqs[0] = CplQueue {
             enabled: true,
@@ -193,6 +266,7 @@ impl State {
             tail: 0,
             phase: true,
             ien: true,
+            generation: cq_gen,
         };
         self.csts = CSTS_RDY;
     }
@@ -229,7 +303,17 @@ struct NvmeCore {
     ram: Arc<dyn GuestRam>,
     backend: Arc<dyn BlockBackend>,
     irq: PciInterrupt,
-    worker: IoWorker,
+    /// Reads, writes, Write Zeroes and Flush dispatch, in submission order.
+    io_worker: IoWorker,
+    /// Memory-only admin commands, in submission order.
+    admin_worker: IoWorker,
+    /// Host `sync_data` calls, kept off the command workers.
+    flush_worker: IoWorker,
+    /// Set by a write or Write Zeroes that reached the backend. Cleared by the background
+    /// flusher before it syncs, so a write that lands during a sync re-arms it.
+    dirty: AtomicBool,
+    /// True while a background flush is queued or running on the flush worker.
+    background_busy: AtomicBool,
 }
 
 impl NvmeCore {
@@ -238,8 +322,8 @@ impl NvmeCore {
     }
 
     fn write_u32(self: &Arc<Self>, offset: u64, val: u32) {
-        let mut flush_on_shutdown = false;
-        let mut to_run: Vec<(usize, u16, SqEntry)> = Vec::new();
+        let mut shutdown_gen: Option<u64> = None;
+        let mut to_run: Vec<(Ticket, u16, SqEntry)> = Vec::new();
         let mut update_irq: Option<bool> = None;
 
         {
@@ -259,6 +343,11 @@ impl NvmeCore {
                     let old_shn = st.cc & CC_SHN_MASK;
                     let new_shn = val & CC_SHN_MASK;
                     st.cc = val;
+                    if was_en != now_en {
+                        // New controller instance: everything still in flight from the
+                        // previous one must not post completions into this one.
+                        st.ctrl_gen = st.alloc_gen();
+                    }
                     if !was_en && now_en {
                         st.enable();
                     } else if was_en && !now_en {
@@ -267,8 +356,8 @@ impl NvmeCore {
                         update_irq = Some(false);
                     }
                     if old_shn == 0 && new_shn != 0 {
-                        st.csts = (st.csts & !(0x3 << 2)) | CSTS_SHST_COMPLETE;
-                        flush_on_shutdown = true;
+                        st.csts = (st.csts & !CSTS_SHST_MASK) | CSTS_SHST_PROCESSING;
+                        shutdown_gen = Some(st.ctrl_gen);
                     }
                 }
                 REG_AQA => st.aqa = val & 0x0FFF_0FFF,
@@ -292,13 +381,14 @@ impl NvmeCore {
                             st.sqs[qid].tail = new_tail;
                             let base = st.sqs[qid].base;
                             let size = st.sqs[qid].size;
+                            let ticket = st.ticket_for(qid);
                             let mut head = st.sqs[qid].head;
                             while head != new_tail {
                                 let mut raw = [0u8; 64];
                                 let gpa = base.wrapping_add(u64::from(head) * 64);
                                 head = (head + 1) % size;
                                 if self.ram.read(gpa, &mut raw) {
-                                    to_run.push((qid, head, SqEntry::from_bytes(&raw)));
+                                    to_run.push((ticket, head, SqEntry::from_bytes(&raw)));
                                 }
                             }
                             st.sqs[qid].head = head;
@@ -313,44 +403,105 @@ impl NvmeCore {
             self.irq.set_level(level);
         }
 
-        if flush_on_shutdown {
-            let backend = Arc::clone(&self.backend);
-            self.worker.submit(move || {
-                let _ = backend.flush();
-            });
+        if let Some(generation) = shutdown_gen {
+            // Queued behind any writes already submitted, like any other flush.
+            let core = Arc::clone(self);
+            self.io_worker.submit(move || core.begin_shutdown_flush(generation));
         }
 
-        if !to_run.is_empty() {
+        // Each queue keeps its own FIFO order. Admin commands are memory-only, so they
+        // run on their own thread rather than behind data I/O.
+        let (admin, io): (Vec<_>, Vec<_>) = to_run.into_iter().partition(|(t, _, _)| t.sqid == 0);
+        if !io.is_empty() {
             let core = Arc::clone(self);
-            self.worker.submit(move || {
-                for (sqid, sq_head, cmd) in to_run {
-                    if sqid == 0 {
-                        core.exec_admin(sq_head, cmd);
-                    } else {
-                        core.exec_io(sqid, sq_head, cmd);
-                    }
+            self.io_worker.submit(move || {
+                for (t, sq_head, cmd) in io {
+                    core.exec_io(t, sq_head, cmd);
+                }
+            });
+        }
+        if !admin.is_empty() {
+            let core = Arc::clone(self);
+            self.admin_worker.submit(move || {
+                for (t, sq_head, cmd) in admin {
+                    core.exec_admin(t, sq_head, cmd);
                 }
             });
         }
     }
 
-    fn post_cqe(&self, sqid: usize, sq_head: u16, cid: u16, dw0: u32, status: u16) {
+    /// Run a host flush on the flush worker and post its completion for `t`.
+    /// Called from the I/O worker, so every write queued before the Flush has already
+    /// completed by the time `backend.flush()` is invoked.
+    fn dispatch_flush(self: &Arc<Self>, t: Ticket, sq_head: u16, cid: u16) {
+        let core = Arc::clone(self);
+        self.flush_worker.submit(move || {
+            let status = match core.backend.flush() {
+                Ok(()) => SC_SUCCESS,
+                Err(e) => {
+                    log::warn!("nvme: flush failed: {e}");
+                    SC_WRITE_FAULT
+                }
+            };
+            core.post_cqe(t, sq_head, cid, 0, status);
+        });
+    }
+
+    /// CC.SHN handling: flush on the flush worker, then report "shutdown complete" —
+    /// unless the controller was reset or re-enabled in the meantime.
+    fn begin_shutdown_flush(self: &Arc<Self>, ctrl_gen: u64) {
+        let core = Arc::clone(self);
+        self.flush_worker.submit(move || {
+            if let Err(e) = core.backend.flush() {
+                log::warn!("nvme: shutdown flush failed: {e}");
+            }
+            let mut st = core.lock();
+            if st.ctrl_gen == ctrl_gen && st.cc & CC_SHN_MASK != 0 {
+                st.csts = (st.csts & !CSTS_SHST_MASK) | CSTS_SHST_COMPLETE;
+            }
+        });
+    }
+
+    /// Note that a write reached the backend, so the background flusher has work to do.
+    fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// Queue a host flush of the dirty backlog on the flush worker. The caller has already
+    /// cleared `dirty`, so writes that land during the sync re-arm it for the next round.
+    /// A failed sync re-arms `dirty` so the backlog is retried. Never takes the state lock.
+    fn submit_background_flush(self: &Arc<Self>) {
+        self.background_busy.store(true, Ordering::SeqCst);
+        let core = Arc::clone(self);
+        self.flush_worker.submit(move || {
+            if let Err(e) = core.backend.flush() {
+                log::warn!("nvme: background flush failed, will retry: {e}");
+                core.dirty.store(true, Ordering::SeqCst);
+            }
+            core.background_busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// Post a completion for the command submitted under `t`, unless that command's
+    /// controller instance or queue pair has since been retired (reset, or queue deleted
+    /// or re-created): in that case the completion is dropped.
+    fn post_cqe(&self, t: Ticket, sq_head: u16, cid: u16, dw0: u32, status: u16) {
         let should_notify = {
             let mut st = self.lock();
-            let cqid = if sqid < MAX_QUEUES && st.sqs[sqid].enabled {
-                st.sqs[sqid].cqid
-            } else {
-                0
-            };
-            if cqid >= MAX_QUEUES || !st.cqs[cqid].enabled || st.cqs[cqid].size == 0 {
+            if !st.is_live(t) {
+                log::debug!(
+                    "nvme: dropping completion cid {cid}: queue pair sq{} / cq{} was retired",
+                    t.sqid,
+                    t.cqid
+                );
                 return;
             }
-            let cq = &mut st.cqs[cqid];
+            let cq = &mut st.cqs[t.cqid];
             let mut cqe = [0u8; 16];
             let status_field = (status << 1) | u16::from(cq.phase);
             cqe[0..4].copy_from_slice(&dw0.to_le_bytes());
             cqe[8..10].copy_from_slice(&sq_head.to_le_bytes());
-            cqe[10..12].copy_from_slice(&(sqid as u16).to_le_bytes());
+            cqe[10..12].copy_from_slice(&(t.sqid as u16).to_le_bytes());
             cqe[12..14].copy_from_slice(&cid.to_le_bytes());
             cqe[14..16].copy_from_slice(&status_field.to_le_bytes());
 
@@ -369,7 +520,7 @@ impl NvmeCore {
         }
     }
 
-    fn exec_admin(&self, sq_head: u16, cmd: SqEntry) {
+    fn exec_admin(&self, t: Ticket, sq_head: u16, cmd: SqEntry) {
         let ram: &dyn GuestRam = &*self.ram;
         match cmd.opcode {
             ADMIN_IDENTIFY => {
@@ -412,9 +563,9 @@ impl NvmeCore {
                     _ => SC_INVALID_FIELD,
                 };
                 if status == SC_SUCCESS && !prp_write(ram, cmd.prp1, cmd.prp2, &page) {
-                    self.post_cqe(0, sq_head, cmd.cid, 0, SC_DATA_XFER_ERROR);
+                    self.post_cqe(t, sq_head,cmd.cid, 0, SC_DATA_XFER_ERROR);
                 } else {
-                    self.post_cqe(0, sq_head, cmd.cid, 0, status);
+                    self.post_cqe(t, sq_head,cmd.cid, 0, status);
                 }
             }
             ADMIN_CREATE_CQ => {
@@ -427,6 +578,7 @@ impl NvmeCore {
                     SC_INVALID_QSIZE
                 } else {
                     let mut st = self.lock();
+                    let generation = st.alloc_gen();
                     st.cqs[qid] = CplQueue {
                         enabled: true,
                         base: cmd.prp1 & !0xFFF,
@@ -435,10 +587,11 @@ impl NvmeCore {
                         tail: 0,
                         phase: true,
                         ien,
+                        generation,
                     };
                     SC_SUCCESS
                 };
-                self.post_cqe(0, sq_head, cmd.cid, 0, status);
+                self.post_cqe(t, sq_head,cmd.cid, 0, status);
             }
             ADMIN_CREATE_SQ => {
                 let qid = (cmd.cdw10 & 0xFFFF) as usize;
@@ -453,6 +606,7 @@ impl NvmeCore {
                     if cqid == 0 || cqid >= MAX_QUEUES || !st.cqs[cqid].enabled {
                         SC_INVALID_CQ
                     } else {
+                        let generation = st.alloc_gen();
                         st.sqs[qid] = SubQueue {
                             enabled: true,
                             base: cmd.prp1 & !0xFFF,
@@ -460,11 +614,12 @@ impl NvmeCore {
                             head: 0,
                             tail: 0,
                             cqid,
+                            generation,
                         };
                         SC_SUCCESS
                     }
                 };
-                self.post_cqe(0, sq_head, cmd.cid, 0, status);
+                self.post_cqe(t, sq_head,cmd.cid, 0, status);
             }
             ADMIN_DELETE_SQ => {
                 let qid = (cmd.cdw10 & 0xFFFF) as usize;
@@ -474,7 +629,7 @@ impl NvmeCore {
                 } else {
                     SC_INVALID_QID
                 };
-                self.post_cqe(0, sq_head, cmd.cid, 0, status);
+                self.post_cqe(t, sq_head,cmd.cid, 0, status);
             }
             ADMIN_DELETE_CQ => {
                 let qid = (cmd.cdw10 & 0xFFFF) as usize;
@@ -484,7 +639,7 @@ impl NvmeCore {
                 } else {
                     SC_INVALID_QID
                 };
-                self.post_cqe(0, sq_head, cmd.cid, 0, status);
+                self.post_cqe(t, sq_head,cmd.cid, 0, status);
             }
             ADMIN_SET_FEATURES => {
                 let fid = cmd.cdw10 & 0xFF;
@@ -500,7 +655,7 @@ impl NvmeCore {
                     0x01 | 0x02 | 0x04 | 0x05 | 0x08 | 0x09 | 0x0A | 0x0B => (0, SC_SUCCESS),
                     _ => (0, SC_INVALID_FIELD),
                 };
-                self.post_cqe(0, sq_head, cmd.cid, dw0, status);
+                self.post_cqe(t, sq_head,cmd.cid, dw0, status);
             }
             ADMIN_GET_FEATURES => {
                 let fid = cmd.cdw10 & 0xFF;
@@ -513,7 +668,7 @@ impl NvmeCore {
                     0x01 | 0x02 | 0x04 | 0x05 | 0x08 | 0x09 | 0x0A | 0x0B => (0, SC_SUCCESS),
                     _ => (0, SC_INVALID_FIELD),
                 };
-                self.post_cqe(0, sq_head, cmd.cid, dw0, status);
+                self.post_cqe(t, sq_head,cmd.cid, dw0, status);
             }
             ADMIN_GET_LOG_PAGE => {
                 let numdl = (cmd.cdw10 >> 16) & 0xFFFF;
@@ -526,25 +681,25 @@ impl NvmeCore {
                 } else {
                     SC_DATA_XFER_ERROR
                 };
-                self.post_cqe(0, sq_head, cmd.cid, 0, status);
+                self.post_cqe(t, sq_head,cmd.cid, 0, status);
             }
             ADMIN_ABORT => {
                 // Bit 0 of DW0 = 1: command was not aborted.
-                self.post_cqe(0, sq_head, cmd.cid, 1, SC_SUCCESS);
+                self.post_cqe(t, sq_head,cmd.cid, 1, SC_SUCCESS);
             }
             ADMIN_ASYNC_EVENT_REQ => {
                 // Parked until an asynchronous event occurs (standard NVMe behavior).
             }
             other => {
                 log::debug!("nvme: unsupported admin opcode {other:#04x}");
-                self.post_cqe(0, sq_head, cmd.cid, 0, SC_INVALID_OPCODE);
+                self.post_cqe(t, sq_head,cmd.cid, 0, SC_INVALID_OPCODE);
             }
         }
     }
 
-    fn exec_io(&self, sqid: usize, sq_head: u16, cmd: SqEntry) {
+    fn exec_io(self: &Arc<Self>, t: Ticket, sq_head: u16, cmd: SqEntry) {
         if cmd.nsid != 1 {
-            self.post_cqe(sqid, sq_head, cmd.cid, 0, SC_INVALID_NAMESPACE);
+            self.post_cqe(t, sq_head, cmd.cid, 0, SC_INVALID_NAMESPACE);
             return;
         }
         let ram: &dyn GuestRam = &*self.ram;
@@ -552,21 +707,12 @@ impl NvmeCore {
         let ss = u64::from(DISK_SECTOR_SIZE);
 
         match cmd.opcode {
-            NVM_FLUSH => {
-                let status = match self.backend.flush() {
-                    Ok(()) => SC_SUCCESS,
-                    Err(e) => {
-                        log::warn!("nvme: flush failed: {e}");
-                        SC_WRITE_FAULT
-                    }
-                };
-                self.post_cqe(sqid, sq_head, cmd.cid, 0, status);
-            }
+            NVM_FLUSH => self.dispatch_flush(t, sq_head, cmd.cid),
             NVM_READ => {
                 let slba = u64::from(cmd.cdw10) | (u64::from(cmd.cdw11) << 32);
                 let nlb = u64::from(cmd.cdw12 & 0xFFFF) + 1;
                 if slba.checked_add(nlb).is_none_or(|end| end > sectors) {
-                    self.post_cqe(sqid, sq_head, cmd.cid, 0, SC_LBA_OUT_OF_RANGE);
+                    self.post_cqe(t, sq_head,cmd.cid, 0, SC_LBA_OUT_OF_RANGE);
                     return;
                 }
                 let byte_len = (nlb * ss) as usize;
@@ -584,17 +730,17 @@ impl NvmeCore {
                         SC_READ_ERROR
                     }
                 };
-                self.post_cqe(sqid, sq_head, cmd.cid, 0, status);
+                self.post_cqe(t, sq_head,cmd.cid, 0, status);
             }
             NVM_WRITE => {
                 if self.backend.read_only() {
-                    self.post_cqe(sqid, sq_head, cmd.cid, 0, SC_WRITE_FAULT);
+                    self.post_cqe(t, sq_head,cmd.cid, 0, SC_WRITE_FAULT);
                     return;
                 }
                 let slba = u64::from(cmd.cdw10) | (u64::from(cmd.cdw11) << 32);
                 let nlb = u64::from(cmd.cdw12 & 0xFFFF) + 1;
                 if slba.checked_add(nlb).is_none_or(|end| end > sectors) {
-                    self.post_cqe(sqid, sq_head, cmd.cid, 0, SC_LBA_OUT_OF_RANGE);
+                    self.post_cqe(t, sq_head,cmd.cid, 0, SC_LBA_OUT_OF_RANGE);
                     return;
                 }
                 let byte_len = (nlb * ss) as usize;
@@ -602,7 +748,9 @@ impl NvmeCore {
                 let status = if !prp_read(ram, cmd.prp1, cmd.prp2, &mut buf) {
                     SC_DATA_XFER_ERROR
                 } else {
-                    match self.backend.write_at(slba * ss, &buf) {
+                    let written = self.backend.write_at(slba * ss, &buf);
+                    self.mark_dirty();
+                    match written {
                         Ok(()) => SC_SUCCESS,
                         Err(e) => {
                             log::warn!("nvme: write failed at LBA {slba} (+{nlb}): {e}");
@@ -610,17 +758,17 @@ impl NvmeCore {
                         }
                     }
                 };
-                self.post_cqe(sqid, sq_head, cmd.cid, 0, status);
+                self.post_cqe(t, sq_head,cmd.cid, 0, status);
             }
             NVM_WRITE_ZEROES => {
                 if self.backend.read_only() {
-                    self.post_cqe(sqid, sq_head, cmd.cid, 0, SC_WRITE_FAULT);
+                    self.post_cqe(t, sq_head,cmd.cid, 0, SC_WRITE_FAULT);
                     return;
                 }
                 let slba = u64::from(cmd.cdw10) | (u64::from(cmd.cdw11) << 32);
                 let nlb = u64::from(cmd.cdw12 & 0xFFFF) + 1;
                 if slba.checked_add(nlb).is_none_or(|end| end > sectors) {
-                    self.post_cqe(sqid, sq_head, cmd.cid, 0, SC_LBA_OUT_OF_RANGE);
+                    self.post_cqe(t, sq_head,cmd.cid, 0, SC_LBA_OUT_OF_RANGE);
                     return;
                 }
                 let zeros = vec![0u8; 65_536];
@@ -637,17 +785,67 @@ impl NvmeCore {
                     off += chunk as u64;
                     rem -= chunk;
                 }
-                self.post_cqe(sqid, sq_head, cmd.cid, 0, status);
+                self.mark_dirty();
+                self.post_cqe(t, sq_head,cmd.cid, 0, status);
             }
             NVM_DATASET_MGMT => {
                 // Accept deallocate/TRIM hints cleanly as no-ops on raw disks.
-                self.post_cqe(sqid, sq_head, cmd.cid, 0, SC_SUCCESS);
+                self.post_cqe(t, sq_head,cmd.cid, 0, SC_SUCCESS);
             }
             other => {
                 log::debug!("nvme: unsupported NVM opcode {other:#04x}");
-                self.post_cqe(sqid, sq_head, cmd.cid, 0, SC_INVALID_OPCODE);
+                self.post_cqe(t, sq_head,cmd.cid, 0, SC_INVALID_OPCODE);
             }
         }
+    }
+}
+
+/// Owns the thread that writes a dirty backlog back to the host disk during runtime (see
+/// [`BACKGROUND_FLUSH_INTERVAL`]). The thread holds only a `Weak` to the controller core, and
+/// it stops once this value is dropped (the stop channel disconnects) or the core is gone.
+struct BackgroundFlusher {
+    stop: Option<mpsc::Sender<()>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl BackgroundFlusher {
+    fn spawn(core: Weak<NvmeCore>) -> Self {
+        let (stop, stop_rx) = mpsc::channel::<()>();
+        let join = std::thread::Builder::new()
+            .name("myvm-nvme-flusher".into())
+            .spawn(move || run_background_flusher(&core, &stop_rx))
+            .expect("spawn NVMe background flusher thread");
+        Self { stop: Some(stop), join: Some(join) }
+    }
+}
+
+impl Drop for BackgroundFlusher {
+    fn drop(&mut self) {
+        self.stop.take(); // Disconnects the channel, which wakes the thread.
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+fn run_background_flusher(core: &Weak<NvmeCore>, stop: &mpsc::Receiver<()>) {
+    let mut last_flush: Option<Instant> = None;
+    loop {
+        match stop.recv_timeout(FLUSHER_POLL) {
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+        }
+        let Some(core) = core.upgrade() else { return };
+        let now = Instant::now();
+        if last_flush.is_some_and(|t| now.duration_since(t) < BACKGROUND_FLUSH_INTERVAL) {
+            continue;
+        }
+        // Leave `dirty` set while the previous background flush is still in flight.
+        if core.background_busy.load(Ordering::SeqCst) || !core.dirty.swap(false, Ordering::SeqCst) {
+            continue;
+        }
+        last_flush = Some(now);
+        core.submit_background_flush();
     }
 }
 
@@ -815,6 +1013,8 @@ impl MmioDevice for NvmeMmio {
 /// Multi-queue PCIe NVMe 1.4 controller (`00:03.0`).
 pub struct Nvme {
     core: Arc<NvmeCore>,
+    /// Background write-back of the dirty backlog; stopped when this handle is dropped.
+    _flusher: BackgroundFlusher,
 }
 
 impl Nvme {
@@ -852,7 +1052,11 @@ impl Nvme {
             ram,
             backend,
             irq: PciInterrupt::new(intx, msi_sink),
-            worker: IoWorker::new("myvm-nvme-io"),
+            io_worker: IoWorker::new("myvm-nvme-io"),
+            admin_worker: IoWorker::new("myvm-nvme-admin"),
+            flush_worker: IoWorker::new("myvm-nvme-flush"),
+            dirty: AtomicBool::new(false),
+            background_busy: AtomicBool::new(false),
         });
 
         let mut func = Type0Function::new(bus, config);
@@ -861,12 +1065,16 @@ impl Nvme {
         let func = Arc::new(func);
         core.irq.bind_msi(&func, msi_off);
         root.attach(addr, func as Arc<dyn PciDevice>)?;
-        Ok(Arc::new(Self { core }))
+        let flusher = BackgroundFlusher::spawn(Arc::downgrade(&core));
+        Ok(Arc::new(Self { core, _flusher: flusher }))
     }
 
-    /// Wait for all currently queued async I/O commands to complete (for tests).
+    /// Wait for all queued commands and host flushes to complete (for tests). The I/O
+    /// worker is drained first because it may still dispatch flushes.
     pub fn flush_worker(&self) {
-        self.core.worker.barrier();
+        self.core.io_worker.barrier();
+        self.core.flush_worker.barrier();
+        self.core.admin_worker.barrier();
     }
 }
 
@@ -874,8 +1082,11 @@ impl Nvme {
 mod tests {
     use super::*;
     use hv::IoHandler;
+    use std::sync::Condvar;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
     use storage::MemDisk;
+    use std::sync::atomic::AtomicUsize;
 
     struct VecRam(Mutex<Vec<u8>>);
     impl VecRam {
@@ -1070,5 +1281,325 @@ mod tests {
         let snap = disk.snapshot();
         assert!(snap[4 * 512..6 * 512].iter().all(|&b| b == 0));
         assert!(snap[6 * 512..8 * 512].iter().all(|&b| b == 0x11));
+    }
+
+    // ---- Flush isolation and queue-generation regression tests -------------
+
+    const TEST_BAR0: u64 = 0xFE03_0000;
+    const ASQ: u64 = 0x1_0000;
+    const ACQ: u64 = 0x1_1000;
+    const IOCQ: u64 = 0x3_0000;
+    const IOSQ: u64 = 0x3_1000;
+    const ID_CTRL: u64 = 0x2_0000;
+    const DATA: u64 = 0x5_0000;
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// Test-controlled gate: [`GatedDisk::flush`] parks here until `release`.
+    /// Parking is bounded so a broken implementation fails instead of hanging.
+    struct Gate {
+        open: Mutex<bool>,
+        cv: Condvar,
+        entered: AtomicBool,
+    }
+
+    impl Gate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                open: Mutex::new(false),
+                cv: Condvar::new(),
+                entered: AtomicBool::new(false),
+            })
+        }
+
+        fn release(&self) {
+            *self.open.lock().unwrap() = true;
+            self.cv.notify_all();
+        }
+
+        fn park(&self) -> std::io::Result<()> {
+            self.entered.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(std::io::Error::other("test gate was never released"));
+                }
+                open = self.cv.wait_timeout(open, deadline - now).unwrap().0;
+            }
+            Ok(())
+        }
+
+        fn wait_entered(&self) -> bool {
+            let deadline = Instant::now() + WAIT;
+            while !self.entered.load(Ordering::SeqCst) {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            true
+        }
+    }
+
+    /// Releases the gate on drop so a failing test never leaves a flush parked.
+    struct ReleaseOnDrop(Arc<Gate>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    /// `MemDisk` whose `flush()` is held by a [`Gate`], modelling a slow `FlushFileBuffers`.
+    struct GatedDisk {
+        inner: MemDisk,
+        gate: Arc<Gate>,
+    }
+
+    impl BlockBackend for GatedDisk {
+        fn size_bytes(&self) -> u64 {
+            self.inner.size_bytes()
+        }
+        fn sector_size(&self) -> u32 {
+            self.inner.sector_size()
+        }
+        fn read_only(&self) -> bool {
+            self.inner.read_only()
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+            self.inner.write_at(offset, buf)
+        }
+        fn flush(&self) -> std::io::Result<()> {
+            self.gate.park()
+        }
+    }
+
+    struct Rig {
+        bus: Arc<Bus>,
+        ram: Arc<VecRam>,
+        nvme: Arc<Nvme>,
+        _root: Arc<PciRoot>,
+    }
+
+    fn bring_up(backend: Arc<dyn BlockBackend>) -> Rig {
+        let bus = Arc::new(Bus::new());
+        let root = PciRoot::new();
+        root.map_config_ports(&bus).unwrap();
+        let ram = VecRam::new(2 << 20);
+        let irq = Arc::new(SpyIrq(AtomicBool::new(false)));
+        let nvme = Nvme::new(
+            Arc::clone(&bus),
+            &root,
+            DEFAULT_ADDRESS,
+            ram.clone(),
+            irq,
+            None,
+            backend,
+        )
+        .unwrap();
+        let cfg_addr = |reg: u32| 0x8000_0000u32 | (3 << 11) | reg;
+        bus.pio_write(0xCF8, &cfg_addr(0x10).to_le_bytes());
+        bus.pio_write(0xCFC, &(TEST_BAR0 as u32).to_le_bytes());
+        bus.pio_write(0xCF8, &cfg_addr(0x14).to_le_bytes());
+        bus.pio_write(0xCFC, &0u32.to_le_bytes());
+        bus.pio_write(0xCF8, &cfg_addr(0x04).to_le_bytes());
+        bus.pio_write(0xCFC, &0x0006u32.to_le_bytes());
+        Rig { bus, ram, nvme, _root: root }
+    }
+
+    fn enable_controller(bus: &Bus) {
+        wr32(bus, TEST_BAR0 + REG_AQA, (15 << 16) | 15);
+        wr32(bus, TEST_BAR0 + REG_ASQ_LO, ASQ as u32);
+        wr32(bus, TEST_BAR0 + REG_ASQ_HI, 0);
+        wr32(bus, TEST_BAR0 + REG_ACQ_LO, ACQ as u32);
+        wr32(bus, TEST_BAR0 + REG_ACQ_HI, 0);
+        wr32(bus, TEST_BAR0 + REG_CC, CC_EN | (6 << 16) | (4 << 20));
+        assert_eq!(rd32(bus, TEST_BAR0 + REG_CSTS), CSTS_RDY);
+    }
+
+    /// Place Create I/O CQ 1 + Create I/O SQ 1 at admin SQ slots `slot`, `slot + 1`
+    /// and ring the admin SQ tail doorbell. Does not wait for completion.
+    fn submit_io_queue_create(bus: &Bus, ram: &VecRam, slot: u64) {
+        ram.write_bytes(
+            ASQ + slot * 64,
+            &build_sqe(ADMIN_CREATE_CQ, 3, 0, IOCQ, 0, (15 << 16) | 1, 0x3, 0),
+        );
+        ram.write_bytes(
+            ASQ + (slot + 1) * 64,
+            &build_sqe(ADMIN_CREATE_SQ, 4, 0, IOSQ, 0, (15 << 16) | 1, (1 << 16) | 1, 0),
+        );
+        wr32(bus, TEST_BAR0 + DOORBELL_BASE, (slot + 2) as u32);
+    }
+
+    fn create_io_queue_pair(rig: &Rig) {
+        enable_controller(&rig.bus);
+        submit_io_queue_create(&rig.bus, &rig.ram, 0);
+        rig.nvme.flush_worker();
+        assert_eq!(read_cqe(&rig.ram, ACQ, 0), (0, 3, SC_SUCCESS, true));
+        assert_eq!(read_cqe(&rig.ram, ACQ, 1), (0, 4, SC_SUCCESS, true));
+    }
+
+    /// Wait (bounded) for the phase bit of CQ slot `idx` to be set and return the entry.
+    fn poll_cqe(ram: &VecRam, cq_base: u64, idx: u64) -> Option<(u32, u16, u16, bool)> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let cqe = read_cqe(ram, cq_base, idx);
+            if cqe.3 {
+                return Some(cqe);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn flush_in_flight_does_not_block_io_reads_or_admin_commands() {
+        let gate = Gate::new();
+        let disk = Arc::new(GatedDisk {
+            inner: MemDisk::new(64 * 1024),
+            gate: Arc::clone(&gate),
+        });
+        let rig = bring_up(disk);
+        let _release = ReleaseOnDrop(Arc::clone(&gate));
+        create_io_queue_pair(&rig);
+
+        // Flush (cid 30) followed by a Read (cid 31) on I/O SQ 1.
+        rig.ram.write_bytes(IOSQ, &build_sqe(NVM_FLUSH, 30, 1, 0, 0, 0, 0, 0));
+        rig.ram.write_bytes(IOSQ + 64, &build_sqe(NVM_READ, 31, 1, DATA, 0, 0, 0, 0));
+        wr32(&rig.bus, TEST_BAR0 + DOORBELL_BASE + 8, 2);
+        assert!(gate.wait_entered(), "flush never reached the backend");
+
+        // While the flush is parked, the Read must still complete on I/O CQ 1 ...
+        let (_, cid, status, phase) =
+            poll_cqe(&rig.ram, IOCQ, 0).expect("read was blocked behind an in-flight flush");
+        assert_eq!((cid, status, phase), (31, SC_SUCCESS, true));
+
+        // ... and the admin queue must still be serviced (Identify Controller, slot 2).
+        rig.ram.write_bytes(ASQ + 2 * 64, &build_sqe(ADMIN_IDENTIFY, 40, 0, ID_CTRL, 0, 1, 0, 0));
+        wr32(&rig.bus, TEST_BAR0 + DOORBELL_BASE, 3);
+        let (_, cid, status, _) =
+            poll_cqe(&rig.ram, ACQ, 2).expect("admin command was blocked behind an in-flight flush");
+        assert_eq!((cid, status), (40, SC_SUCCESS));
+
+        // Releasing the flush delivers its own completion.
+        gate.release();
+        rig.nvme.flush_worker();
+        assert_eq!(read_cqe(&rig.ram, IOCQ, 1), (0, 30, SC_SUCCESS, true));
+    }
+
+    #[test]
+    fn flush_retired_by_controller_reset_never_posts_a_stale_completion() {
+        let gate = Gate::new();
+        let disk = Arc::new(GatedDisk {
+            inner: MemDisk::new(64 * 1024),
+            gate: Arc::clone(&gate),
+        });
+        let rig = bring_up(disk);
+        let _release = ReleaseOnDrop(Arc::clone(&gate));
+        create_io_queue_pair(&rig);
+
+        rig.ram.write_bytes(IOSQ, &build_sqe(NVM_FLUSH, 30, 1, 0, 0, 0, 0, 0));
+        wr32(&rig.bus, TEST_BAR0 + DOORBELL_BASE + 8, 1);
+        assert!(gate.wait_entered(), "flush never reached the backend");
+
+        // Reset the controller while the flush is still in flight, bring the admin
+        // queue back up and create the I/O queue pair again (same CQ/SQ addresses).
+        wr32(&rig.bus, TEST_BAR0 + REG_CC, 0);
+        assert_eq!(rd32(&rig.bus, TEST_BAR0 + REG_CSTS) & CSTS_RDY, 0);
+        rig.ram.write_bytes(ACQ, &[0u8; 256]);
+        rig.ram.write_bytes(IOCQ, &[0u8; 256]);
+        enable_controller(&rig.bus);
+        submit_io_queue_create(&rig.bus, &rig.ram, 0);
+
+        // Let the old flush finish and drain everything.
+        gate.release();
+        rig.nvme.flush_worker();
+
+        // The new admin CQ must hold exactly the two new completions ...
+        assert_eq!(read_cqe(&rig.ram, ACQ, 0), (0, 3, SC_SUCCESS, true));
+        assert_eq!(read_cqe(&rig.ram, ACQ, 1), (0, 4, SC_SUCCESS, true));
+        // ... and no stale entry from the retired flush may appear in either CQ.
+        for idx in 2..16 {
+            assert!(!read_cqe(&rig.ram, ACQ, idx).3, "stale completion in admin CQ slot {idx}");
+        }
+        for idx in 0..16 {
+            assert!(!read_cqe(&rig.ram, IOCQ, idx).3, "stale completion in I/O CQ slot {idx}");
+        }
+    }
+
+    /// `MemDisk` that counts host `flush()` calls.
+    struct CountingDisk {
+        inner: MemDisk,
+        flushes: AtomicUsize,
+    }
+
+    impl BlockBackend for CountingDisk {
+        fn size_bytes(&self) -> u64 {
+            self.inner.size_bytes()
+        }
+        fn sector_size(&self) -> u32 {
+            self.inner.sector_size()
+        }
+        fn read_only(&self) -> bool {
+            self.inner.read_only()
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+            self.inner.write_at(offset, buf)
+        }
+        fn flush(&self) -> std::io::Result<()> {
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+            self.inner.flush()
+        }
+    }
+
+    fn counting_disk() -> Arc<CountingDisk> {
+        Arc::new(CountingDisk {
+            inner: MemDisk::new(64 * 1024),
+            flushes: AtomicUsize::new(0),
+        })
+    }
+
+    #[test]
+    fn background_flusher_writes_back_a_dirty_backlog_without_guest_flush() {
+        let disk = counting_disk();
+        let rig = bring_up(Arc::clone(&disk) as Arc<dyn BlockBackend>);
+        create_io_queue_pair(&rig);
+
+        // One write on I/O SQ 1; no guest Flush follows it.
+        rig.ram.write_bytes(DATA, &[0xAB; 512]);
+        rig.ram.write_bytes(IOSQ, &build_sqe(NVM_WRITE, 50, 1, DATA, 0, 0, 0, 0));
+        wr32(&rig.bus, TEST_BAR0 + DOORBELL_BASE + 8, 1);
+        let (_, cid, status, _) = poll_cqe(&rig.ram, IOCQ, 0).expect("write never completed");
+        assert_eq!((cid, status), (50, SC_SUCCESS));
+
+        // The background flusher must sync the backlog by itself.
+        let deadline = Instant::now() + WAIT;
+        while disk.flushes.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "background flusher never flushed the dirty backlog");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // With no further writes it must go quiet instead of flushing repeatedly.
+        let settled = disk.flushes.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(2500));
+        assert_eq!(disk.flushes.load(Ordering::SeqCst), settled, "flusher kept flushing a clean disk");
+    }
+
+    #[test]
+    fn background_flusher_stays_idle_without_writes() {
+        let disk = counting_disk();
+        let rig = bring_up(Arc::clone(&disk) as Arc<dyn BlockBackend>);
+        create_io_queue_pair(&rig);
+
+        std::thread::sleep(Duration::from_millis(2500));
+        assert_eq!(disk.flushes.load(Ordering::SeqCst), 0, "flusher synced a disk nobody wrote");
     }
 }

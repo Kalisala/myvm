@@ -61,7 +61,8 @@ pub use reset::{
 };
 pub use manual_time::{ManualClock, ManualTimers};
 pub use net_nat::{
-    DEFAULT_GUEST_MAC, DNS_IP, FrameRxCallback, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, SUBNET_MASK, UserNet,
+    DEFAULT_GUEST_MAC, DNS_IP, FrameRxCallback, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, NetControl, PortForward,
+    SUBNET_MASK, UserNet,
 };
 pub use nvme::{BAR0_SIZE as NVME_BAR0_SIZE, DEFAULT_ADDRESS as NVME_PCI_ADDRESS, Nvme};
 pub use fw_cfg::{FILE_FIRST_KEY, FW_CFG_BASE, FW_CFG_LEN, FwCfg, FwCfgBuilder, FwCfgError, KEY_FILE_DIR};

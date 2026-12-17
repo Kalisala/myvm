@@ -4,7 +4,8 @@
 //! - `myvm vm list | create | delete …`            manage TOML VM definitions
 //! - `myvm run <name|vm.toml> [--gui|--headless]`  launch a managed VM (isolated process or foreground)
 //! - `myvm snapshot list|create|restore|delete …`  manage VM disk + NVRAM snapshots
-//! - `myvm ctl <vm> status|swap-iso|eject-iso|usb-attach|usb-detach|reset|stop`
+//! - `myvm docker create|start|stop|status|env`    a Docker engine in a small Alpine VM
+//! - `myvm ctl <vm> status|swap-iso|eject-iso|usb-attach|usb-detach|forward|reset|shutdown|stop`
 //! - `myvm caps`                                   report whether a hypervisor backend is usable
 //! - `myvm hello [--stats]`                        boot the built-in real-mode test guest
 //! - `myvm disk create <path> <size>`              create a virtual disk (.raw/.qcow2/.vhdx)
@@ -17,11 +18,14 @@
 
 mod boot;
 mod console;
+mod docker;
+mod docker_panel;
 #[cfg(windows)]
 mod gui;
 mod icons;
 mod ipc;
 mod manager;
+mod manager_settings;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -37,7 +41,9 @@ const USAGE: &str = "usage:
   myvm vm list | create | delete ...     manage VM definitions (vm.toml)
   myvm run <name|vm.toml> [--headless]   boot a managed VM (GUI by default)
   myvm snapshot list|create|restore|delete <vm> ...
-  myvm ctl <vm> status|swap-iso|eject-iso|usb-attach|usb-detach|reset|stop
+  myvm ctl <vm> status|swap-iso|eject-iso|usb-attach|usb-detach|forward|reset|shutdown|stop
+  myvm docker create [--name docker] [--disk-size 32G] [--ram 4G] [--vcpus 2] [--api-port 2375] [--image <qcow2>] [--force]
+  myvm docker start|stop|status|env [--name docker]
   myvm caps
   myvm hello [--stats]
   myvm disk create <path> <size>         create a virtual disk (.raw/.qcow2/.vhdx, e.g. 4G)
@@ -59,6 +65,7 @@ fn main() -> ExitCode {
         "run" => run_vm_cmd(&args[1..]),
         "snapshot" => snapshot_cmd(&args[1..]),
         "ctl" => ctl_cmd(&args[1..]),
+        "docker" => docker::docker_cmd(&args[1..]),
         "boot" => boot::run(&args[1..]),
         "disk" => disk_cmd(&args[1..]),
         "usb" => usb_cmd(&args[1..]),
@@ -287,6 +294,11 @@ fn run_vm_cmd(args: &[String]) -> ExitCode {
             _ => extra.push(arg.clone()),
         }
     }
+    // A detached child reports bad forwards only in vm.log, so check them here first.
+    if let Err(e) = entry.def.parsed_forwards() {
+        eprintln!("run '{}': vm.toml forwards: {e}", entry.def.name);
+        return ExitCode::from(2);
+    }
     if detach {
         match ipc::spawn_vm_process(&entry, gui) {
             Ok(pid) => {
@@ -443,7 +455,7 @@ fn ctl_cmd(args: &[String]) -> ExitCode {
     let strs: Vec<&str> = args.iter().map(String::as_str).collect();
     if strs.len() < 2 {
         eprintln!(
-            "usage: myvm ctl <vm|state.json> status|swap-iso <iso>|eject-iso|usb-attach <VID:PID>|usb-detach <port>|reset|stop"
+            "usage: myvm ctl <vm|state.json> status|swap-iso <iso>|eject-iso|usb-attach <VID:PID>|usb-detach <port>|forward add|rm|list [spec]|reset|shutdown|stop"
         );
         return ExitCode::from(2);
     }
@@ -473,7 +485,11 @@ fn ctl_cmd(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         },
+        ["forward", "add", spec] => ipc::IpcRequest::AddForward { spec: (*spec).to_owned() },
+        ["forward", "rm", spec] => ipc::IpcRequest::RemoveForward { spec: (*spec).to_owned() },
+        ["forward", "list"] => ipc::IpcRequest::ListForwards,
         ["reset"] => ipc::IpcRequest::Reset,
+        ["shutdown"] => ipc::IpcRequest::Shutdown,
         ["stop"] => ipc::IpcRequest::Stop,
         _ => {
             eprintln!("unknown ctl command: {:?}", &strs[1..]);
@@ -494,6 +510,10 @@ fn ctl_cmd(args: &[String]) -> ExitCode {
                 st.iso_path.as_deref().unwrap_or("none"),
                 st.usb_devices,
             );
+            ExitCode::SUCCESS
+        }
+        Ok(ipc::IpcResponse::Ok { message }) if message.is_empty() => {
+            println!("no port forwards");
             ExitCode::SUCCESS
         }
         Ok(ipc::IpcResponse::Ok { message }) => {

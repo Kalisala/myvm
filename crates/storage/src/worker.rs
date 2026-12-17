@@ -56,7 +56,12 @@ impl Drop for IoWorker {
     fn drop(&mut self) {
         self.tx.take();
         if let Some(j) = self.join.take() {
-            let _ = j.join();
+            // The owner can be dropped from inside one of its own jobs (a job may hold the
+            // last reference). Joining our own thread would deadlock; the thread exits by
+            // itself once the job returns and the closed channel yields no more work.
+            if j.thread().id() != std::thread::current().id() {
+                let _ = j.join();
+            }
         }
     }
 }
@@ -64,7 +69,28 @@ impl Drop for IoWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn worker_dropped_by_its_own_job_does_not_join_itself() {
+        let worker = Arc::new(IoWorker::new("test-self-drop"));
+        let inner = Arc::clone(&worker);
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&finished);
+        worker.submit(move || {
+            // Last reference: IoWorker::drop runs on the worker's own thread.
+            drop(inner);
+            flag.store(true, Ordering::SeqCst);
+        });
+        drop(worker);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !finished.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "worker deadlocked joining its own thread");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     #[test]
     fn worker_executes_jobs_in_fifo_order_and_drains_on_drop() {

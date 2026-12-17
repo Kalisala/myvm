@@ -33,6 +33,7 @@ pub enum Icon {
     Check,
     Chip,
     Close,
+    Container,
     Cpu,
     Disc,
     Disk,
@@ -73,6 +74,7 @@ impl Icon {
         Icon::Check,
         Icon::Chip,
         Icon::Close,
+        Icon::Container,
         Icon::Cpu,
         Icon::Disc,
         Icon::Disk,
@@ -111,6 +113,7 @@ impl Icon {
             Icon::Check => include_str!("../../../assets/icons/check.svg"),
             Icon::Chip => include_str!("../../../assets/icons/chip.svg"),
             Icon::Close => include_str!("../../../assets/icons/close.svg"),
+            Icon::Container => include_str!("../../../assets/icons/container.svg"),
             Icon::Cpu => include_str!("../../../assets/icons/cpu.svg"),
             Icon::Disc => include_str!("../../../assets/icons/disc.svg"),
             Icon::Disk => include_str!("../../../assets/icons/disk.svg"),
@@ -484,6 +487,18 @@ pub fn status_dot(ui: &mut Ui, running: bool) -> Response {
         }
     }
     response.on_hover_text(if running { "Running" } else { "Stopped" })
+}
+
+/// A filled dot of `color` with a soft halo, for state indicators (sidebar entries, the Docker
+/// panel's status line).
+pub fn dot(ui: &mut Ui, color: Color32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.circle_filled(rect.center(), 6.0, color.gamma_multiply(0.22));
+        painter.circle_filled(rect.center(), 4.0, color);
+    }
+    response
 }
 
 /// A row with an accent icon followed by bold `text`.

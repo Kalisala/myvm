@@ -11,12 +11,17 @@
 //! - UDP NAT over non-blocking host `UdpSocket`s
 //! - TCP NAT via `smoltcp` (`Medium::Ip` + `any_ip`) proxied to non-blocking
 //!   host `TcpStream`s
+//! - Host-to-guest TCP port forwards ([`PortForward`]): host listeners are polled
+//!   by the same worker, and each accepted connection opens a smoltcp connection
+//!   from the gateway to `GUEST_IP:guest_port`
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
-use std::sync::Arc;
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::str::FromStr;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -55,36 +60,137 @@ const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKER_TICK: Duration = Duration::from_millis(2);
 const UPSTREAM_DNS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53);
+/// Gateway-side ports used for host-initiated (inbound) flows come from this range.
+const GATEWAY_PORT_FIRST: u16 = 49_152;
+const GATEWAY_PORT_LAST: u16 = 65_535;
+/// How long a control call (`remove_forward`) waits for the NAT thread to acknowledge.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Callback invoked whenever the NAT backend produces an Ethernet frame for the
 /// guest NIC to receive.
 pub type FrameRxCallback = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
 
+/// A host-to-guest TCP port forward: connections to `host_addr:host_port` on the
+/// host are relayed to `10.0.2.15:guest_port` in the guest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PortForward {
+    /// Host address to listen on (`127.0.0.1` unless the spec names another).
+    pub host_addr: Ipv4Addr,
+    /// Host TCP port to listen on.
+    pub host_port: u16,
+    /// Guest TCP port that accepted connections are relayed to.
+    pub guest_port: u16,
+}
+
+impl FromStr for PortForward {
+    type Err = String;
+
+    /// Parse `[tcp:][HOSTADDR:]HOSTPORT:GUESTPORT`, e.g. `2375:2375`, `tcp:8080:80`
+    /// or `0.0.0.0:8080:80`. The host address defaults to `127.0.0.1`.
+    fn from_str(s: &str) -> Result<Self, String> {
+        let s = s.trim();
+        let rest = match s.split_once(':') {
+            Some((proto, rest)) if proto.eq_ignore_ascii_case("tcp") => rest,
+            Some((proto, _)) if proto.eq_ignore_ascii_case("udp") => {
+                return Err(format!("'{s}': UDP forwarding not supported yet (use tcp: or no prefix)"));
+            }
+            _ => s,
+        };
+        let parts: Vec<&str> = rest.split(':').collect();
+        let (host_addr, host_port, guest_port) = match parts.as_slice() {
+            [hp, gp] => (Ipv4Addr::LOCALHOST, *hp, *gp),
+            [ha, hp, gp] => {
+                let addr = ha
+                    .parse::<Ipv4Addr>()
+                    .map_err(|_| format!("'{s}': invalid host address '{ha}'"))?;
+                (addr, *hp, *gp)
+            }
+            _ => return Err(format!("'{s}': expected [tcp:][HOSTADDR:]HOSTPORT:GUESTPORT")),
+        };
+        Ok(Self {
+            host_addr,
+            host_port: parse_port(host_port, "host port", s)?,
+            guest_port: parse_port(guest_port, "guest port", s)?,
+        })
+    }
+}
+
+fn parse_port(text: &str, what: &str, spec: &str) -> Result<u16, String> {
+    match text.parse::<u16>() {
+        Ok(port) if port != 0 => Ok(port),
+        _ => Err(format!("'{spec}': invalid {what} '{text}' (expected 1-65535)")),
+    }
+}
+
+impl fmt::Display for PortForward {
+    /// Canonical form: `tcp:HOSTADDR:HOSTPORT:GUESTPORT`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "tcp:{}:{}:{}", self.host_addr, self.host_port, self.guest_port)
+    }
+}
+
 enum NetMsg {
     GuestFrame(Vec<u8>),
+    AddForward { forward: PortForward, listener: TcpListener },
+    /// Close the listener for `host_addr:host_port`, then signal `done`.
+    RemoveForward { host_addr: Ipv4Addr, host_port: u16, done: Sender<()> },
     Shutdown,
+}
+
+/// Bind the host listener for `fwd` (non-blocking, so the NAT thread can poll it).
+fn bind_forward(fwd: &PortForward) -> io::Result<TcpListener> {
+    let addr = SocketAddrV4::new(fwd.host_addr, fwd.host_port);
+    let listener = TcpListener::bind(addr)
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot forward {fwd}: binding {addr} failed: {e}")))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+fn lock_forwards(forwards: &Mutex<Vec<PortForward>>) -> std::sync::MutexGuard<'_, Vec<PortForward>> {
+    forwards.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Handle to the running pure-Rust user-mode NAT engine.
 pub struct UserNet {
     tx: Sender<NetMsg>,
+    /// Mirror of the active forwards, kept in step with the engine's listeners.
+    forwards: Arc<Mutex<Vec<PortForward>>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl UserNet {
     /// Start the user-mode NAT worker thread. Inbound Ethernet frames destined
     /// for the guest are delivered via `on_rx`.
-    pub fn start(guest_mac: [u8; 6], on_rx: FrameRxCallback) -> io::Result<Self> {
+    ///
+    /// Every `forwards` entry is bound here, before the thread starts, so a port
+    /// already in use is returned as an error naming that port.
+    pub fn start(guest_mac: [u8; 6], on_rx: FrameRxCallback, forwards: Vec<PortForward>) -> io::Result<Self> {
+        let mut listeners = Vec::with_capacity(forwards.len());
+        for fwd in &forwards {
+            listeners.push((*fwd, bind_forward(fwd)?));
+        }
         let (tx, rx) = mpsc::channel::<NetMsg>();
         let handle = thread::Builder::new()
             .name("myvm-net-nat".into())
-            .spawn(move || run_worker(guest_mac, rx, on_rx))?;
-        Ok(Self { tx, thread: Some(handle) })
+            .spawn(move || run_worker(guest_mac, rx, on_rx, listeners))?;
+        Ok(Self {
+            tx,
+            forwards: Arc::new(Mutex::new(forwards)),
+            thread: Some(handle),
+        })
     }
 
     /// Enqueue an Ethernet frame transmitted by the guest NIC (never blocks).
     pub fn send_guest_frame(&self, frame: Vec<u8>) {
         let _ = self.tx.send(NetMsg::GuestFrame(frame));
+    }
+
+    /// Runtime control handle for this engine's port forwards.
+    pub fn control(&self) -> NetControl {
+        NetControl {
+            tx: self.tx.clone(),
+            forwards: Arc::clone(&self.forwards),
+        }
     }
 }
 
@@ -94,6 +200,67 @@ impl Drop for UserNet {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+    }
+}
+
+/// Add and remove port forwards on a running [`UserNet`]. Cheap to clone and safe
+/// to call from any thread; the NAT thread is never blocked on the caller.
+#[derive(Clone)]
+pub struct NetControl {
+    tx: Sender<NetMsg>,
+    forwards: Arc<Mutex<Vec<PortForward>>>,
+}
+
+impl NetControl {
+    /// Bind `fwd`'s host port on the calling thread, then hand the listener to the engine.
+    /// Fails if the host port is already forwarded or cannot be bound.
+    pub fn add_forward(&self, fwd: PortForward) -> io::Result<()> {
+        let mut mirror = lock_forwards(&self.forwards);
+        if mirror
+            .iter()
+            .any(|f| f.host_addr == fwd.host_addr && f.host_port == fwd.host_port)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("cannot forward {fwd}: host port already forwarded"),
+            ));
+        }
+        let listener = bind_forward(&fwd)?;
+        self.tx
+            .send(NetMsg::AddForward { forward: fwd, listener })
+            .map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "user-mode NAT is not running"))?;
+        mirror.push(fwd);
+        Ok(())
+    }
+
+    /// Stop listening on `host_addr:host_port`. Returns `false` if no such forward exists.
+    /// Connections already relayed keep running until either side closes them.
+    pub fn remove_forward(&self, host_addr: Ipv4Addr, host_port: u16) -> bool {
+        {
+            let mut mirror = lock_forwards(&self.forwards);
+            let Some(pos) = mirror
+                .iter()
+                .position(|f| f.host_addr == host_addr && f.host_port == host_port)
+            else {
+                return false;
+            };
+            mirror.remove(pos);
+        }
+        let (done_tx, done_rx) = mpsc::channel();
+        if self
+            .tx
+            .send(NetMsg::RemoveForward { host_addr, host_port, done: done_tx })
+            .is_ok()
+        {
+            // Bounded wait: once the listener is closed, the same port can be bound again.
+            let _ = done_rx.recv_timeout(CONTROL_TIMEOUT);
+        }
+        true
+    }
+
+    /// Snapshot of the active forwards.
+    pub fn list_forwards(&self) -> Vec<PortForward> {
+        lock_forwards(&self.forwards).clone()
     }
 }
 
@@ -122,6 +289,8 @@ struct ActiveTcpFlow {
     guest_eof: bool,
     pending_to_host: VecDeque<u8>,
     pending_to_guest: VecDeque<u8>,
+    /// Set for host-initiated flows: abort if the guest has not answered the SYN by then.
+    connect_deadline: Option<Instant>,
 }
 
 /// In-memory `smoltcp` IP-layer device bridged to the guest's Ethernet NIC.
@@ -202,10 +371,14 @@ struct NatEngine {
     smol_dev: VirtualIpDevice,
     smol_iface: Interface,
     smol_sockets: SocketSet<'static>,
+    /// Host listeners for port forwards, polled once per engine tick.
+    forward_listeners: Vec<(PortForward, TcpListener)>,
+    /// Next gateway-side port to try for an inbound flow (round-robin).
+    next_gateway_port: u16,
 }
 
 impl NatEngine {
-    fn new(guest_mac: [u8; 6], on_rx: FrameRxCallback) -> Self {
+    fn new(guest_mac: [u8; 6], on_rx: FrameRxCallback, forward_listeners: Vec<(PortForward, TcpListener)>) -> Self {
         let start = Instant::now();
         let mut smol_dev = VirtualIpDevice {
             rx_queue: VecDeque::new(),
@@ -236,7 +409,108 @@ impl NatEngine {
             smol_dev,
             smol_iface,
             smol_sockets: SocketSet::new(Vec::new()),
+            forward_listeners,
+            next_gateway_port: GATEWAY_PORT_FIRST,
         }
+    }
+
+    fn handle_msg(&mut self, msg: NetMsg) -> bool {
+        match msg {
+            NetMsg::GuestFrame(frame) => self.handle_guest_frame(&frame),
+            NetMsg::AddForward { forward, listener } => self.forward_listeners.push((forward, listener)),
+            NetMsg::RemoveForward { host_addr, host_port, done } => {
+                // Dropping the listener closes the host port.
+                self.forward_listeners
+                    .retain(|(f, _)| !(f.host_addr == host_addr && f.host_port == host_port));
+                let _ = done.send(());
+            }
+            NetMsg::Shutdown => return false,
+        }
+        true
+    }
+
+    /// Accept pending host connections on every forward listener and start an inbound flow for each.
+    fn accept_forwards(&mut self) {
+        let mut accepted = Vec::new();
+        for (fwd, listener) in &self.forward_listeners {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _peer)) => accepted.push((fwd.guest_port, stream)),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        log::debug!("net_nat: accept on {fwd} failed: {e}");
+                        break;
+                    }
+                }
+            }
+        }
+        for (guest_port, stream) in accepted {
+            self.open_inbound_flow(guest_port, stream);
+        }
+    }
+
+    /// Start a smoltcp connection from the gateway to `GUEST_IP:guest_port`. The guest's
+    /// SYN-ACK and later segments match the flow key and reach smoltcp via `handle_tcp`.
+    fn open_inbound_flow(&mut self, guest_port: u16, stream: TcpStream) {
+        let _ = stream.set_nonblocking(true);
+        let _ = stream.set_nodelay(true);
+        let Some(gateway_port) = self.alloc_gateway_port() else {
+            log::warn!("net_nat: no free gateway port for inbound forward to guest port {guest_port}");
+            return;
+        };
+        let mut sock = SmolTcpSocket::new(
+            SmolTcpBuffer::new(vec![0u8; TCP_BUF_SIZE]),
+            SmolTcpBuffer::new(vec![0u8; TCP_BUF_SIZE]),
+        );
+        let remote = (IpAddress::Ipv4(GUEST_IP), guest_port);
+        let local = IpListenEndpoint {
+            addr: Some(IpAddress::Ipv4(GATEWAY_IP)),
+            port: gateway_port,
+        };
+        if sock.connect(self.smol_iface.context(), remote, local).is_err() {
+            return;
+        }
+        let handle = self.smol_sockets.add(sock);
+        let key = FlowKey {
+            guest_ip: GUEST_IP,
+            guest_port,
+            remote_ip: GATEWAY_IP,
+            remote_port: gateway_port,
+        };
+        self.tcp_flows.insert(
+            key,
+            ActiveTcpFlow {
+                handle,
+                stream,
+                host_eof: false,
+                guest_eof: false,
+                pending_to_host: VecDeque::new(),
+                pending_to_guest: VecDeque::new(),
+                connect_deadline: Some(Instant::now() + TCP_CONNECT_TIMEOUT),
+            },
+        );
+    }
+
+    /// Next gateway port not used by any TCP flow toward the gateway, or `None` if all are in use.
+    fn alloc_gateway_port(&mut self) -> Option<u16> {
+        let span = usize::from(GATEWAY_PORT_LAST - GATEWAY_PORT_FIRST) + 1;
+        for _ in 0..span {
+            let candidate = self.next_gateway_port;
+            self.next_gateway_port = if candidate == GATEWAY_PORT_LAST {
+                GATEWAY_PORT_FIRST
+            } else {
+                candidate + 1
+            };
+            let in_use = self
+                .tcp_flows
+                .keys()
+                .chain(self.tcp_connecting.keys())
+                .any(|k| k.remote_ip == GATEWAY_IP && k.remote_port == candidate);
+            if !in_use {
+                return Some(candidate);
+            }
+        }
+        None
     }
 
     fn now_smol(&self) -> SmolInstant {
@@ -573,6 +847,9 @@ impl NatEngine {
     }
 
     fn poll_io(&mut self) {
+        // 0. Accept host connections on port-forward listeners.
+        self.accept_forwards();
+
         // 1. Drain completed async host TCP connects.
         while let Ok(res) = self.connect_rx.try_recv() {
             match res {
@@ -597,6 +874,7 @@ impl NatEngine {
                                 guest_eof: false,
                                 pending_to_host: VecDeque::new(),
                                 pending_to_guest: VecDeque::new(),
+                                connect_deadline: None,
                             },
                         );
                         self.smol_dev.rx_queue.push_back(syn_ip_packet);
@@ -617,8 +895,19 @@ impl NatEngine {
         // 3. Pump bytes between smoltcp sockets and non-blocking host TcpStreams.
         let mut to_remove = Vec::new();
         let mut scratch = [0u8; 16_384];
+        let now_inst = Instant::now();
         for (&key, flow) in &mut self.tcp_flows {
             let sock = self.smol_sockets.get_mut::<SmolTcpSocket>(flow.handle);
+
+            // Host-initiated flows: give up if the guest never answers the SYN.
+            if let Some(deadline) = flow.connect_deadline {
+                if sock.state() != TcpState::SynSent {
+                    flow.connect_deadline = None;
+                } else if now_inst >= deadline {
+                    flow.connect_deadline = None;
+                    sock.abort();
+                }
+            }
 
             // Guest -> Host.
             if sock.can_recv() && flow.pending_to_host.len() < TCP_BUF_SIZE {
@@ -695,7 +984,6 @@ impl NatEngine {
             .poll(now, &mut self.smol_dev, &mut self.smol_sockets);
 
         // 4. Poll non-blocking host UDP sockets for responses.
-        let now_inst = Instant::now();
         let mut udp_replies = Vec::new();
         let mut expired = Vec::new();
         for (&key, flow) in &mut self.udp_flows {
@@ -742,28 +1030,32 @@ fn map_host_tcp_target(dst_ip: Ipv4Addr, dst_port: u16) -> SocketAddrV4 {
     }
 }
 
-fn run_worker(guest_mac: [u8; 6], rx: Receiver<NetMsg>, on_rx: FrameRxCallback) {
-    let mut engine = NatEngine::new(guest_mac, on_rx);
+fn run_worker(
+    guest_mac: [u8; 6],
+    rx: Receiver<NetMsg>,
+    on_rx: FrameRxCallback,
+    forward_listeners: Vec<(PortForward, TcpListener)>,
+) {
+    let mut engine = NatEngine::new(guest_mac, on_rx, forward_listeners);
     loop {
-        let timeout = if engine.tcp_flows.is_empty()
+        // Listeners must be polled promptly, so they keep the fast tick like active flows do.
+        let idle = engine.tcp_flows.is_empty()
             && engine.udp_flows.is_empty()
             && engine.tcp_connecting.is_empty()
-        {
-            Duration::from_millis(20)
-        } else {
-            WORKER_TICK
-        };
+            && engine.forward_listeners.is_empty();
+        let timeout = if idle { Duration::from_millis(20) } else { WORKER_TICK };
         match rx.recv_timeout(timeout) {
-            Ok(NetMsg::GuestFrame(frame)) => {
-                engine.handle_guest_frame(&frame);
+            Ok(msg) => {
+                if !engine.handle_msg(msg) {
+                    return;
+                }
                 while let Ok(msg) = rx.try_recv() {
-                    match msg {
-                        NetMsg::GuestFrame(f) => engine.handle_guest_frame(&f),
-                        NetMsg::Shutdown => return,
+                    if !engine.handle_msg(msg) {
+                        return;
                     }
                 }
             }
-            Ok(NetMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {}
         }
         engine.poll_io();
@@ -849,7 +1141,7 @@ mod tests {
     #[test]
     fn arp_dhcp_and_icmp_ping_work_offline() {
         let (rx_tx, rx_rx) = mpsc::channel::<Vec<u8>>();
-        let nat = UserNet::start(DEFAULT_GUEST_MAC, Arc::new(move |f| { let _ = rx_tx.send(f); })).unwrap();
+        let nat = UserNet::start(DEFAULT_GUEST_MAC, Arc::new(move |f| { let _ = rx_tx.send(f); }), Vec::new()).unwrap();
 
         // 1. ARP request for 10.0.2.2
         let mut arp = vec![0u8; ETH_HLEN + 28];
@@ -926,7 +1218,7 @@ mod tests {
         });
 
         let (rx_tx, rx_rx) = mpsc::channel::<Vec<u8>>();
-        let nat = UserNet::start(DEFAULT_GUEST_MAC, Arc::new(move |f| { let _ = rx_tx.send(f); })).unwrap();
+        let nat = UserNet::start(DEFAULT_GUEST_MAC, Arc::new(move |f| { let _ = rx_tx.send(f); }), Vec::new()).unwrap();
         nat.send_guest_frame(build_udp_frame(GUEST_IP, 40000, GATEWAY_IP, udp_port, b"udp-ok"));
         let udp_reply = rx_rx.recv_timeout(Duration::from_secs(2)).expect("UDP NAT reply");
         assert_eq!(&udp_reply[ETH_HLEN + 20 + 8..], b"udp-ok");
@@ -1013,5 +1305,247 @@ mod tests {
         }
         assert_eq!(echoed, b"hello-nat!!");
         tcp_thread.join().unwrap();
+    }
+
+    #[test]
+    fn port_forward_parses_documented_forms() {
+        let local = |host_port, guest_port| PortForward {
+            host_addr: Ipv4Addr::LOCALHOST,
+            host_port,
+            guest_port,
+        };
+        assert_eq!("2375:2375".parse::<PortForward>().unwrap(), local(2375, 2375));
+        assert_eq!("tcp:8080:80".parse::<PortForward>().unwrap(), local(8080, 80));
+        assert_eq!(
+            "TCP:0.0.0.0:8080:80".parse::<PortForward>().unwrap(),
+            PortForward { host_addr: Ipv4Addr::UNSPECIFIED, host_port: 8080, guest_port: 80 }
+        );
+        assert_eq!(
+            " 10.1.2.3:2222:22 ".parse::<PortForward>().unwrap(),
+            PortForward { host_addr: Ipv4Addr::new(10, 1, 2, 3), host_port: 2222, guest_port: 22 }
+        );
+    }
+
+    #[test]
+    fn port_forward_rejects_bad_specs_with_reasons() {
+        let udp = "udp:53:53".parse::<PortForward>().unwrap_err();
+        assert!(udp.contains("UDP forwarding not supported yet"), "{udp}");
+        for bad in ["", "8080", "tcp:8080", "1.2.3:8080:80", "8080:0", "70000:80", "a:b", "1:2:3:4"] {
+            assert!(bad.parse::<PortForward>().is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn port_forward_displays_canonical_form() {
+        let fwd: PortForward = "8080:80".parse().unwrap();
+        assert_eq!(fwd.to_string(), "tcp:127.0.0.1:8080:80");
+        assert_eq!(fwd.to_string().parse::<PortForward>().unwrap(), fwd);
+    }
+
+    /// A smoltcp "guest" at `GUEST_IP` that exchanges Ethernet frames with `UserNet`,
+    /// with one TCP echo listener on `echo_port`.
+    struct FakeGuest {
+        dev: VirtualIpDevice,
+        iface: Interface,
+        sockets: SocketSet<'static>,
+        echo: SocketHandle,
+        pending: Vec<u8>,
+        from_nat: Receiver<Vec<u8>>,
+        to_nat: Receiver<Vec<u8>>,
+        start: Instant,
+    }
+
+    impl FakeGuest {
+        /// `from_nat` carries the frames `UserNet` delivers to the guest NIC.
+        fn new(echo_port: u16, from_nat: Receiver<Vec<u8>>) -> Self {
+            let (gtx, to_nat) = mpsc::channel::<Vec<u8>>();
+            let mut dev = VirtualIpDevice {
+                rx_queue: VecDeque::new(),
+                guest_mac: DEFAULT_GUEST_MAC,
+                on_rx: Arc::new(move |f| {
+                    let _ = gtx.send(f);
+                }),
+            };
+            let mut iface = Interface::new(IfaceConfig::new(HardwareAddress::Ip), &mut dev, SmolInstant::from_millis(0));
+            iface.update_ip_addrs(|a| {
+                let _ = a.push(IpCidr::new(IpAddress::Ipv4(GUEST_IP), 24));
+            });
+            let _ = iface.routes_mut().add_default_ipv4_route(GATEWAY_IP);
+            let mut sockets = SocketSet::new(Vec::new());
+            let echo = sockets.add(SmolTcpSocket::new(
+                SmolTcpBuffer::new(vec![0u8; 4096]),
+                SmolTcpBuffer::new(vec![0u8; 4096]),
+            ));
+            sockets
+                .get_mut::<SmolTcpSocket>(echo)
+                .listen(echo_port)
+                .expect("guest listen");
+            Self {
+                dev,
+                iface,
+                sockets,
+                echo,
+                pending: Vec::new(),
+                from_nat,
+                to_nat,
+                start: Instant::now(),
+            }
+        }
+
+        /// One pump: deliver NAT frames, poll smoltcp, echo bytes back, and send guest frames to NAT.
+        fn step(&mut self, nat: &UserNet) {
+            while let Ok(frame) = self.from_nat.try_recv() {
+                if frame.len() > ETH_HLEN && u16::from_be_bytes([frame[12], frame[13]]) == ETH_TYPE_IPV4 {
+                    self.dev.rx_queue.push_back(frame[ETH_HLEN..].to_vec());
+                }
+            }
+            let now = SmolInstant::from_millis(self.start.elapsed().as_millis() as i64);
+            self.iface.poll(now, &mut self.dev, &mut self.sockets);
+
+            let sock = self.sockets.get_mut::<SmolTcpSocket>(self.echo);
+            if sock.can_recv() {
+                let pending = &mut self.pending;
+                let _ = sock.recv(|buf| {
+                    pending.extend_from_slice(buf);
+                    (buf.len(), ())
+                });
+            }
+            if !self.pending.is_empty() && sock.can_send() && let Ok(n) = sock.send_slice(&self.pending) {
+                self.pending.drain(..n);
+            }
+            if sock.state() == TcpState::CloseWait && self.pending.is_empty() {
+                sock.close();
+            }
+
+            self.iface.poll(now, &mut self.dev, &mut self.sockets);
+            while let Ok(f) = self.to_nat.try_recv() {
+                nat.send_guest_frame(f);
+            }
+        }
+    }
+
+    fn free_host_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// Connect from the host to `host_port`, send `payload`, and read the same number of
+    /// bytes back, pumping `guest` until that finishes or 5 s pass. `None` means timed out.
+    fn host_echo(guest: &mut FakeGuest, nat: &UserNet, host_port: u16, payload: &'static [u8]) -> Option<io::Result<Vec<u8>>> {
+        let client = thread::spawn(move || -> io::Result<Vec<u8>> {
+            let mut s = TcpStream::connect(("127.0.0.1", host_port))?;
+            s.set_read_timeout(Some(Duration::from_secs(5)))?;
+            s.write_all(payload)?;
+            let mut buf = vec![0u8; payload.len()];
+            s.read_exact(&mut buf)?;
+            Ok(buf)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !client.is_finished() && Instant::now() < deadline {
+            guest.step(nat);
+            thread::sleep(Duration::from_millis(1));
+        }
+        client.is_finished().then(|| client.join().unwrap())
+    }
+
+    #[test]
+    fn inbound_forward_reaches_guest_service_and_echoes() {
+        let (rx_tx, rx_rx) = mpsc::channel::<Vec<u8>>();
+        let host_port = free_host_port();
+        let fwd = PortForward { host_addr: Ipv4Addr::LOCALHOST, host_port, guest_port: 8080 };
+        let nat = UserNet::start(
+            DEFAULT_GUEST_MAC,
+            Arc::new(move |f| {
+                let _ = rx_tx.send(f);
+            }),
+            vec![fwd],
+        )
+        .unwrap();
+        let mut guest = FakeGuest::new(8080, rx_rx);
+
+        let echoed = host_echo(&mut guest, &nat, host_port, b"ping")
+            .expect("forward timed out")
+            .expect("host I/O");
+        assert_eq!(echoed, b"ping");
+    }
+
+    #[test]
+    fn inbound_forward_to_closed_guest_port_drops_host_connection() {
+        let (rx_tx, rx_rx) = mpsc::channel::<Vec<u8>>();
+        let host_port = free_host_port();
+        // The guest listens on 8080 only, so 9999 is refused with a RST.
+        let fwd = PortForward { host_addr: Ipv4Addr::LOCALHOST, host_port, guest_port: 9999 };
+        let nat = UserNet::start(
+            DEFAULT_GUEST_MAC,
+            Arc::new(move |f| {
+                let _ = rx_tx.send(f);
+            }),
+            vec![fwd],
+        )
+        .unwrap();
+        let mut guest = FakeGuest::new(8080, rx_rx);
+
+        let client = thread::spawn(move || -> io::Result<usize> {
+            let mut s = TcpStream::connect(("127.0.0.1", host_port))?;
+            s.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let _ = s.write_all(b"x");
+            let mut buf = [0u8; 16];
+            s.read(&mut buf)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !client.is_finished() && Instant::now() < deadline {
+            guest.step(&nat);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(client.is_finished(), "host connection was not closed after guest refused");
+        // EOF or a reset error both mean the relay is gone; receiving data would be wrong.
+        assert!(!matches!(client.join().unwrap(), Ok(n) if n > 0));
+    }
+
+    #[test]
+    fn runtime_add_and_remove_forward_via_control() {
+        let (rx_tx, rx_rx) = mpsc::channel::<Vec<u8>>();
+        let nat = UserNet::start(
+            DEFAULT_GUEST_MAC,
+            Arc::new(move |f| {
+                let _ = rx_tx.send(f);
+            }),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut guest = FakeGuest::new(8080, rx_rx);
+        let ctl = nat.control();
+        let host_port = free_host_port();
+        let fwd = PortForward { host_addr: Ipv4Addr::LOCALHOST, host_port, guest_port: 8080 };
+
+        assert!(TcpStream::connect(("127.0.0.1", host_port)).is_err(), "nothing forwarded yet");
+        ctl.add_forward(fwd).unwrap();
+        assert!(ctl.add_forward(fwd).is_err(), "duplicate host port must be refused");
+        assert_eq!(ctl.list_forwards(), vec![fwd]);
+
+        let echoed = host_echo(&mut guest, &nat, host_port, b"pong")
+            .expect("runtime forward timed out")
+            .expect("host I/O");
+        assert_eq!(echoed, b"pong");
+
+        assert!(ctl.remove_forward(Ipv4Addr::LOCALHOST, host_port));
+        assert!(!ctl.remove_forward(Ipv4Addr::LOCALHOST, host_port), "already removed");
+        assert!(ctl.list_forwards().is_empty());
+        assert!(
+            TcpStream::connect(("127.0.0.1", host_port)).is_err(),
+            "removed forward must refuse new connections"
+        );
+        // The listener is closed synchronously, so the same port can be forwarded again.
+        ctl.add_forward(fwd).expect("re-add after remove");
+    }
+
+    #[test]
+    fn forward_bind_failure_names_the_host_port() {
+        let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = busy.local_addr().unwrap().port();
+        let fwd = PortForward { host_addr: Ipv4Addr::LOCALHOST, host_port: port, guest_port: 80 };
+        let err = UserNet::start(DEFAULT_GUEST_MAC, Arc::new(|_: Vec<u8>| {}), vec![fwd])
+            .err()
+            .expect("binding a busy port must fail");
+        assert!(err.to_string().contains(&format!("127.0.0.1:{port}")), "{err}");
     }
 }

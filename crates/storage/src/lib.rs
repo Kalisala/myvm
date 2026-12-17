@@ -10,6 +10,7 @@ mod mem;
 mod ops;
 mod qcow2;
 mod raw;
+mod seed;
 pub mod snapshot;
 mod vhdx;
 mod worker;
@@ -21,6 +22,7 @@ pub use mem::MemDisk;
 pub use ops::{DiskFormat, DiskInfo, convert_disk, create_disk, detect_format, disk_info, open_disk, resize_disk};
 pub use qcow2::{QCOW2_MAGIC, Qcow2Disk};
 pub use raw::RawDisk;
+pub use seed::{SeedFile, build_fat_seed, write_cidata_seed};
 pub use snapshot::{
     SnapshotEntry, SnapshotMeta, create_snapshot, delete_snapshot, list_snapshots, restore_snapshot,
     validate_snapshot_name,

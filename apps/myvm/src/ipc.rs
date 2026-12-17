@@ -10,13 +10,13 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use devices::{Ahci, Xhci};
+use devices::{AcpiPm, Ahci, NetControl, PortForward, Xhci};
 use machine::ExitStats;
 use machine::pc::{StopHandle, StopReason};
 use machine::vm_config::VmEntry;
@@ -43,6 +43,14 @@ pub enum IpcRequest {
     SwapIso { path: Option<String> },
     AttachUsb { filter: String },
     DetachUsb { port: u8 },
+    /// Start a host-to-guest TCP forward; `spec` is `[tcp:][HOSTADDR:]HOSTPORT:GUESTPORT`.
+    AddForward { spec: String },
+    /// Stop a forward; `spec` identifies it by host address and port (the guest port is ignored).
+    RemoveForward { spec: String },
+    /// Reply `Ok` with one forward per line in `message` (empty when there are none).
+    ListForwards,
+    /// Press the guest's ACPI power button (a clean shutdown request for an ACPI-aware OS).
+    Shutdown,
     Reset,
     Stop,
 }
@@ -75,6 +83,10 @@ struct ActiveHandles {
     ahci: Option<Arc<Ahci>>,
     xhci: Arc<Xhci>,
     stats: Arc<ExitStats>,
+    /// Port-forward control of the NAT NIC, when the machine has one.
+    net: Option<NetControl>,
+    /// ACPI PM block, for the power button (`Shutdown`).
+    power: Arc<AcpiPm>,
     stop: StopHandle,
 }
 
@@ -83,8 +95,12 @@ struct ActiveHandles {
     ahci: Option<Arc<Ahci>>,
     xhci: Arc<Xhci>,
     stats: Arc<ExitStats>,
+    net: Option<NetControl>,
+    power: Arc<AcpiPm>,
     stop: StopHandle,
 }
+
+const NO_FORWARD_CONTROL: &str = "VM is not running or has no network adapter";
 
 struct SharedState {
     vm_name: String,
@@ -173,9 +189,11 @@ impl IpcServer {
         ahci: Option<Arc<Ahci>>,
         xhci: Arc<Xhci>,
         stats: Arc<ExitStats>,
+        net: Option<NetControl>,
+        power: Arc<AcpiPm>,
         stop: StopHandle,
     ) {
-        *self.shared.active.write().unwrap() = Some(ActiveHandles { ahci, xhci, stats, stop });
+        *self.shared.active.write().unwrap() = Some(ActiveHandles { ahci, xhci, stats, net, power, stop });
     }
 
     /// Detach after a boot attempt ends (before reset rebuild or process exit).
@@ -336,6 +354,51 @@ fn dispatch_request(req: IpcRequest, shared: &SharedState) -> IpcResponse {
                 IpcResponse::Error { message: format!("no device attached on xHCI port {port}") }
             }
         }
+        IpcRequest::AddForward { spec } => {
+            let fwd = match spec.parse::<PortForward>() {
+                Ok(fwd) => fwd,
+                Err(e) => return IpcResponse::Error { message: e },
+            };
+            let Some(net) = forward_control(shared) else {
+                return IpcResponse::Error { message: NO_FORWARD_CONTROL.to_owned() };
+            };
+            match net.add_forward(fwd) {
+                Ok(()) => IpcResponse::Ok { message: format!("forwarding {fwd}") },
+                Err(e) => IpcResponse::Error { message: e.to_string() },
+            }
+        }
+        IpcRequest::RemoveForward { spec } => {
+            let fwd = match spec.parse::<PortForward>() {
+                Ok(fwd) => fwd,
+                Err(e) => return IpcResponse::Error { message: e },
+            };
+            let Some(net) = forward_control(shared) else {
+                return IpcResponse::Error { message: NO_FORWARD_CONTROL.to_owned() };
+            };
+            if net.remove_forward(fwd.host_addr, fwd.host_port) {
+                IpcResponse::Ok {
+                    message: format!("removed forward on {}:{}", fwd.host_addr, fwd.host_port),
+                }
+            } else {
+                IpcResponse::Error {
+                    message: format!("no forward on {}:{}", fwd.host_addr, fwd.host_port),
+                }
+            }
+        }
+        IpcRequest::ListForwards => {
+            let Some(net) = forward_control(shared) else {
+                return IpcResponse::Error { message: NO_FORWARD_CONTROL.to_owned() };
+            };
+            let lines: Vec<String> = net.list_forwards().iter().map(ToString::to_string).collect();
+            IpcResponse::Ok { message: lines.join("\n") }
+        }
+        IpcRequest::Shutdown => match shared.active.read().unwrap().as_ref() {
+            Some(a) => {
+                a.power.press_power_button();
+                IpcResponse::Ok { message: "ACPI power button pressed".to_owned() }
+            }
+            None => IpcResponse::Error { message: "VM is not running".to_owned() },
+        },
         IpcRequest::Reset => {
             if let Some(a) = shared.active.read().unwrap().as_ref() {
                 a.stop.request(StopReason::Reset);
@@ -353,6 +416,11 @@ fn dispatch_request(req: IpcRequest, shared: &SharedState) -> IpcResponse {
             }
         }
     }
+}
+
+/// Port-forward control of the running boot attempt, if it has a NAT NIC.
+fn forward_control(shared: &SharedState) -> Option<NetControl> {
+    shared.active.read().unwrap().as_ref().and_then(|a| a.net.clone())
 }
 
 /// Read the `.run.json` descriptor if present.
@@ -447,6 +515,16 @@ pub fn build_boot_args(entry: &VmEntry, gui: bool) -> Vec<String> {
     if !def.net {
         args.push("--no-net".to_owned());
     }
+    for fwd in &def.forwards {
+        args.push("--forward".to_owned());
+        args.push(fwd.clone());
+    }
+    if let Some(docker) = &def.docker
+        && docker.auto_publish
+    {
+        args.push("--docker-publish".to_owned());
+        args.push(format!("{},{}", docker.api_port, docker.publish_addr));
+    }
     if !def.audio {
         args.push("--no-audio".to_owned());
     }
@@ -473,35 +551,229 @@ pub fn vm_log_path(entry: &VmEntry) -> PathBuf {
     entry.dir.join("vm.log")
 }
 
+/// Spawn `myvm <args>` as a detached child process. `args` is the full argument vector, normally
+/// one from [`build_boot_args`] that starts with `boot`. The child is not killed when the returned
+/// handle is dropped; callers that need to stop it early keep the [`Child`].
+pub fn spawn_boot_child(args: &[String], stdout: Stdio, stderr: Stdio) -> io::Result<Child> {
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    spawn_detached(cmd, stdout, stderr)
+}
+
+/// Creation flags for a detached, long-lived child on Windows.
+///
+/// - `CREATE_NO_WINDOW` (`0x0800_0000`): `myvm.exe` is a console program. When the manager runs
+///   without a console (via `myvmw.exe`), Windows would otherwise give each VM its own visible
+///   console window.
+/// - `CREATE_NEW_PROCESS_GROUP` (`0x0000_0200`): the child becomes the root of a new process
+///   group, which has Ctrl+C disabled. A Ctrl+C in the caller's console (for example
+///   `myvm docker start` run from a shell) therefore does not kill the VM.
+///
+/// `DETACHED_PROCESS` (`0x0000_0008`) is deliberately not used. Microsoft documents that
+/// `CREATE_NO_WINDOW` is ignored when combined with `DETACHED_PROCESS`, and `DETACHED_PROCESS`
+/// removes the console altogether, which the VM's console setup would then have to tolerate.
+#[cfg(windows)]
+const DETACHED_CHILD_FLAGS: u32 = 0x0800_0000 | 0x0000_0200;
+
+/// Spawn `cmd` as a long-lived detached process: stdin is null, stdout and stderr are the given
+/// handles, and the child gets [`DETACHED_CHILD_FLAGS`] on Windows.
+///
+/// Before spawning, the parent's own standard handles are made non-inheritable (see
+/// [`detach_std_handles_from_children`]). Without that, a parent whose stdout is a pipe (for
+/// example `myvm docker start | tail`) would leak that pipe into the VM, which holds it for its
+/// whole life, so the reader never sees EOF.
+pub fn spawn_detached(mut cmd: Command, stdout: Stdio, stderr: Stdio) -> io::Result<Child> {
+    cmd.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(DETACHED_CHILD_FLAGS);
+    }
+    detach_std_handles_from_children();
+    cmd.spawn()
+}
+
+/// Make this process's standard input, output and error handles non-inheritable, so that they are
+/// not inherited by later child processes.
+///
+/// Rust's `Command` on Windows calls `CreateProcessW` with `bInheritHandles = TRUE`, so every
+/// inheritable handle in the parent is inherited, including the parent's own stdout/stderr when
+/// they are pipes. Clearing `HANDLE_FLAG_INHERIT` on them stops that leak. The parent keeps using
+/// them normally, since this changes only the inheritance flag.
+///
+/// Explicitly configured child stdio is not affected. For `Stdio::Inherit` (and `From<io::Stdout>`),
+/// std duplicates the parent's handle with `inherit = true` at spawn time, so the child still gets
+/// a usable handle after the parent's flag is cleared. `Stdio::null()`, files and `Stdio::piped()`
+/// create their own inheritable handles. Std's `File` opens and sockets are already
+/// non-inheritable by default (`OpenOptions::inherit_handle` defaults to false and sockets use
+/// `WSA_FLAG_NO_HANDLE_INHERIT`), so they never leak.
+#[cfg(windows)]
+pub fn detach_std_handles_from_children() {
+    use windows::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    let handles: Vec<windows::Win32::Foundation::HANDLE> =
+        [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+            .into_iter()
+            .filter_map(|id| unsafe { GetStdHandle(id) }.ok())
+            .collect();
+    clear_inherit(&handles);
+}
+
+/// No-op on platforms without handle inheritance hazards.
+#[cfg(not(windows))]
+pub fn detach_std_handles_from_children() {}
+
+/// Clear `HANDLE_FLAG_INHERIT` on each handle. NULL and `INVALID_HANDLE_VALUE` are skipped, since
+/// they stand for a missing standard handle (for example under `myvmw.exe`). Failures are ignored:
+/// a console handle may refuse the change, and the flag is only a best-effort guard here.
+#[cfg(windows)]
+fn clear_inherit(handles: &[windows::Win32::Foundation::HANDLE]) {
+    use windows::Win32::Foundation::{HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation};
+    for &handle in handles {
+        if handle.0.is_null() || (handle.0 as isize) == -1 {
+            continue;
+        }
+        // SAFETY: `handle` is a handle value taken from `GetStdHandle` or a test pipe. The call
+        // only changes the inheritance flag and does not close or otherwise use the handle.
+        let _ = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) };
+    }
+}
+
 /// Spawn a managed VM in its own isolated OS process (`myvm boot ...`).
 ///
 /// The VM's stderr (logs and diagnostics, including mouse stall reports) goes to
 /// [`vm_log_path`], truncated on each start. If that file cannot be created, stderr is discarded.
 /// Returns the child process PID immediately without blocking the caller.
 pub fn spawn_vm_process(entry: &VmEntry, gui: bool) -> io::Result<u32> {
-    let exe = std::env::current_exe()?;
     let args = build_boot_args(entry, gui);
     let stderr = fs::File::create(vm_log_path(entry)).map_or_else(|_| Stdio::null(), Stdio::from);
-    let mut cmd = Command::new(exe);
-    cmd.args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(stderr);
-    // `myvm.exe` is a console program: when the manager itself runs without a console (started
-    // via `myvmw.exe`), Windows would give every VM process its own black console window.
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let child = cmd.spawn()?;
+    let child = spawn_boot_child(&args, Stdio::null(), stderr)?;
     Ok(child.id())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn clear_inherit_drops_the_inherit_flag_on_a_pipe_handle() {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::{
+            GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
+        };
+
+        let (reader, writer) = std::io::pipe().expect("create anonymous pipe");
+        let handle = HANDLE(writer.as_raw_handle());
+        let mut flags = 0u32;
+
+        // Precondition: make the write end inheritable, as an inheritable parent stdout would be.
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
+            .expect("set inherit flag");
+        unsafe { GetHandleInformation(handle, &mut flags) }.expect("read handle flags");
+        assert_ne!(flags & HANDLE_FLAG_INHERIT.0, 0, "precondition: handle is inheritable");
+
+        // NULL and INVALID_HANDLE_VALUE must be skipped without error.
+        let null = HANDLE(std::ptr::null_mut());
+        let invalid = HANDLE(-1isize as *mut std::ffi::c_void);
+        clear_inherit(&[null, invalid, handle]);
+
+        unsafe { GetHandleInformation(handle, &mut flags) }.expect("read handle flags");
+        assert_eq!(flags & HANDLE_FLAG_INHERIT.0, 0, "inherit flag must be cleared");
+        drop((reader, writer));
+    }
+
+    /// Regression test for the handle-inheritance hang: a detached grandchild must not keep the
+    /// parent's stdout pipe open. The test re-runs this binary as a child whose stdout is a pipe.
+    /// The child spawns a long-lived `ping` through [`spawn_detached`] and returns. The parent must
+    /// see EOF on that pipe as soon as the child exits, not after `ping` ends (about 20 s).
+    #[cfg(windows)]
+    #[test]
+    fn detached_child_does_not_hold_the_parent_stdout_pipe() {
+        const MARK: &str = "MYVM_DETACH_PIPE_TEST_CHILD";
+        if std::env::var_os(MARK).is_some() {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/c", "ping -n 20 127.0.0.1 >nul"]);
+            // Deliberately not waited on: the grandchild must outlive this test process so that a
+            // leaked pipe handle would keep the parent's reader blocked.
+            #[allow(clippy::zombie_processes)]
+            let _grandchild = spawn_detached(cmd, Stdio::null(), Stdio::null())
+                .expect("spawn detached grandchild");
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("test binary path");
+        let mut parent = Command::new(exe)
+            .args([
+                "--exact",
+                "ipc::tests::detached_child_does_not_hold_the_parent_stdout_pipe",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(MARK, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn test child");
+        let mut stdout = parent.stdout.take().expect("child stdout pipe");
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            use std::io::Read;
+            let mut sink = Vec::new();
+            let _ = stdout.read_to_end(&mut sink);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(15))
+            .expect("stdout pipe stayed open after the detached child exited");
+        assert!(parent.wait().expect("wait for test child").success());
+    }
+
+    #[test]
+    fn forward_requests_use_snake_case_commands() {
+        let req = IpcRequest::AddForward { spec: "tcp:8080:80".into() };
+        let json = serde_json::to_string(&req).unwrap();
+        assert_eq!(json, r#"{"cmd":"add_forward","spec":"tcp:8080:80"}"#);
+        assert_eq!(serde_json::from_str::<IpcRequest>(&json).unwrap(), req);
+        assert_eq!(
+            serde_json::to_string(&IpcRequest::ListForwards).unwrap(),
+            r#"{"cmd":"list_forwards"}"#
+        );
+    }
+
+    #[test]
+    fn boot_args_carry_docker_publish_only_when_auto_publish_is_on() {
+        use machine::vm_config::{DockerSettings, GuestPreset, VmDefinition};
+
+        let mut def = VmDefinition::for_preset("docker", GuestPreset::Linux, PathBuf::from("fw"));
+        def.forwards = vec!["tcp:127.0.0.1:2375:2375".into()];
+        def.docker = Some(DockerSettings::default());
+        let mut entry = VmEntry {
+            dir: PathBuf::from("vm"),
+            config_path: PathBuf::from("vm/vm.toml"),
+            def,
+        };
+
+        let args = build_boot_args(&entry, false);
+        let at = args.iter().position(|a| a == "--docker-publish").expect("--docker-publish present");
+        assert_eq!(args[at + 1], "2375,127.0.0.1");
+        assert!(args.windows(2).any(|w| w[0] == "--forward" && w[1] == "tcp:127.0.0.1:2375:2375"));
+
+        entry.def.docker = Some(DockerSettings { auto_publish: false, ..DockerSettings::default() });
+        assert!(!build_boot_args(&entry, false).iter().any(|a| a == "--docker-publish"));
+
+        entry.def.docker = None;
+        assert!(!build_boot_args(&entry, false).iter().any(|a| a == "--docker-publish"));
+    }
+
+    #[test]
+    fn shutdown_request_is_a_plain_command() {
+        assert_eq!(serde_json::to_string(&IpcRequest::Shutdown).unwrap(), r#"{"cmd":"shutdown"}"#);
+        let parsed: IpcRequest = serde_json::from_str(r#"{"cmd":"shutdown"}"#).unwrap();
+        assert_eq!(parsed, IpcRequest::Shutdown);
+    }
 
     #[test]
     fn ipc_server_handles_status_and_cleans_up_state_file_on_drop() {

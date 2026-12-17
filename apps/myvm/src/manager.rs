@@ -19,6 +19,8 @@ use machine::vm_config::{
 };
 use storage::{DiskFormat, SnapshotEntry, create_snapshot, delete_snapshot, list_snapshots, restore_snapshot};
 
+use crate::docker::state::{find_engine, normal_vm_indices};
+use crate::docker_panel::DockerPanel;
 use crate::icons::{self, Icon, palette};
 use crate::ipc::{IpcRequest, IpcResponse, VmLiveStatus, query_status, send_request, spawn_vm_process, vm_log_path};
 
@@ -185,15 +187,26 @@ struct ManagerApp {
     snap_desc: String,
     snapshots: Vec<SnapshotEntry>,
     com2_input: String,
+    /// One editable `forwards` row per port forward (saved to vm.toml on Save).
+    forward_inputs: Vec<String>,
 
     wizard: WizardState,
     /// The file dialog currently open, if any. Only one runs at a time.
     dialog: Option<PendingDialog>,
+
+    /// The Docker panel, which manages the engine VM (the VM whose `vm.toml` has `[docker]`).
+    docker: DockerPanel,
+    /// The Docker panel is the central view. It is the default, and a VM is selected by clicking it.
+    docker_selected: bool,
+    /// The "start Docker when MyVM opens" setting has been applied (it runs once, on the first frame).
+    docker_autostart_checked: bool,
 }
 
 impl ManagerApp {
     fn new(vms_dir: PathBuf) -> Self {
         let vms = list_vms_in(&vms_dir).unwrap_or_default();
+        let mut docker = DockerPanel::new(vms_dir.clone());
+        docker.set_engine(find_engine(&vms).map(|i| vms[i].clone()));
         let initial_paths: Vec<PathBuf> = vms.iter().map(VmEntry::run_state_path).collect();
         let live_states = Arc::new(Mutex::new(HashMap::new()));
         let poll_paths = Arc::new(Mutex::new(initial_paths));
@@ -244,12 +257,18 @@ impl ManagerApp {
             snap_desc: String::new(),
             snapshots: Vec::new(),
             com2_input: String::new(),
+            forward_inputs: Vec::new(),
             wizard: WizardState::new(),
             dialog: None,
+            docker,
+            docker_selected: true,
+            docker_autostart_checked: false,
         };
-        if !app.vms.is_empty() {
-            app.select_vm(0);
+        // Keep the first ordinary VM selected behind the Docker panel, so switching back is instant.
+        if let Some(first) = normal_vm_indices(&app.vms).first().copied() {
+            app.select_vm(first);
         }
+        app.docker_selected = true;
         app
     }
 
@@ -260,18 +279,27 @@ impl ManagerApp {
             .map(|v| v.def.name.clone());
         self.vms = list_vms_in(&self.vms_dir).unwrap_or_default();
         *self.poll_paths.lock().unwrap() = self.vms.iter().map(VmEntry::run_state_path).collect();
+        self.docker.set_engine(find_engine(&self.vms).map(|i| self.vms[i].clone()));
+        if self.docker_selected {
+            // The Docker panel stays in view; a VM selection is re-resolved when a VM is shown again.
+            return;
+        }
+        let normal = normal_vm_indices(&self.vms);
         let new_idx = prev_name
-            .and_then(|name| self.vms.iter().position(|v| v.def.name == name))
-            .or_else(|| (!self.vms.is_empty()).then_some(0));
-        if let Some(i) = new_idx {
-            self.select_vm(i);
-        } else {
-            self.selected = None;
-            self.snapshots.clear();
+            .and_then(|name| normal.iter().copied().find(|&i| self.vms[i].def.name == name))
+            .or_else(|| normal.first().copied());
+        match new_idx {
+            Some(i) => self.select_vm(i),
+            None => {
+                self.selected = None;
+                self.snapshots.clear();
+                self.docker_selected = true;
+            }
         }
     }
 
     fn select_vm(&mut self, index: usize) {
+        self.docker_selected = false;
         self.selected = Some(index);
         if let Some(entry) = self.vms.get(index) {
             self.iso_input = entry
@@ -281,6 +309,7 @@ impl ManagerApp {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
             self.com2_input = entry.def.com2.clone().unwrap_or_default();
+            self.forward_inputs = entry.def.forwards.clone();
             self.snapshots = list_snapshots(&entry.snapshots_dir()).unwrap_or_default();
         }
     }
@@ -362,13 +391,23 @@ impl Drop for ManagerApp {
 
 /// A grid label with a small muted icon in front of it.
 /// Open `path` with Windows Explorer, which launches the file's associated program. Errors are ignored.
-fn open_in_explorer(path: &Path) {
+pub(crate) fn open_in_explorer(path: &Path) {
     #[cfg(windows)]
     {
         let _ = std::process::Command::new("explorer").arg(path).spawn();
     }
     #[cfg(not(windows))]
     let _ = path;
+}
+
+/// Open `url` in the default browser, through Windows Explorer. Errors are ignored.
+pub(crate) fn open_url(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(url).spawn();
+    }
+    #[cfg(not(windows))]
+    let _ = url;
 }
 
 fn icon_label(ui: &mut egui::Ui, icon: Icon, text: &str) {
@@ -383,6 +422,15 @@ impl eframe::App for ManagerApp {
         // Refresh every second so live telemetry stays crisp even when idle.
         ctx.request_repaint_after(Duration::from_secs(1));
         self.poll_dialog(ctx);
+
+        let engine_running = find_engine(&self.vms).is_some_and(|i| self.live_status_for(&self.vms[i]).is_some());
+        if self.docker.tick(ctx, engine_running) {
+            self.reload_vms();
+        }
+        if !self.docker_autostart_checked {
+            self.docker_autostart_checked = true;
+            self.docker.start_on_open(ctx);
+        }
 
         egui::SidePanel::left("vm_sidebar")
             .resizable(true)
@@ -409,15 +457,46 @@ impl eframe::App for ManagerApp {
                 );
                 ui.separator();
 
+                // The Docker entry is pinned above the VM list. Its engine VM is not listed again.
+                let (docker_color, docker_caption) = self.docker.sidebar_status();
+                let mut docker_clicked = false;
+                ui.horizontal(|ui| {
+                    icons::dot(ui, docker_color);
+                    icons::inline(ui, Icon::Container, 16.0, palette::ACCENT);
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append(
+                        "Docker",
+                        0.0,
+                        egui::TextFormat::simple(
+                            egui::FontId::proportional(14.0),
+                            ui.visuals().strong_text_color(),
+                        ),
+                    );
+                    job.append(
+                        &format!("\n{docker_caption}"),
+                        0.0,
+                        egui::TextFormat::simple(egui::FontId::proportional(11.0), palette::MUTED),
+                    );
+                    if ui.selectable_label(self.docker_selected, job).clicked() {
+                        docker_clicked = true;
+                    }
+                });
+                if docker_clicked {
+                    self.docker_selected = true;
+                }
+                ui.separator();
+
                 let mut clicked = None;
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    if self.vms.is_empty() {
+                    let normal = normal_vm_indices(&self.vms);
+                    if normal.is_empty() {
                         ui.add_space(16.0);
                         ui.label("No VMs yet. Click 'New VM' to create one.");
                     }
-                    for (idx, entry) in self.vms.iter().enumerate() {
+                    for idx in normal {
+                        let entry = &self.vms[idx];
                         let running = self.live_status_for(entry).is_some();
-                        let is_selected = self.selected == Some(idx);
+                        let is_selected = !self.docker_selected && self.selected == Some(idx);
                         ui.horizontal(|ui| {
                             icons::status_dot(ui, running);
                             icons::inline(ui, Icon::Monitor, 16.0, palette::ACCENT);
@@ -466,6 +545,11 @@ impl eframe::App for ManagerApp {
                     });
                 });
                 ui.separator();
+            }
+
+            if self.docker_selected {
+                self.docker.show(ui);
+                return;
             }
 
             let Some(sel) = self.selected else {
@@ -826,15 +910,53 @@ impl ManagerApp {
                 ui.checkbox(&mut def.hud, "Show Stats HUD on startup");
             });
             ui.end_row();
+
+            icon_label(ui, Icon::Network, "Port Forwards:");
+            ui.vertical(|ui| {
+                let mut remove = None;
+                for (i, row) in self.forward_inputs.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(row)
+                                .hint_text("tcp:127.0.0.1:2375:2375")
+                                .desired_width(220.0),
+                        );
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove {
+                    self.forward_inputs.remove(i);
+                }
+                if icons::icon_button(ui, Icon::Plus, "Add Forward", text_color).clicked() {
+                    self.forward_inputs.push(String::new());
+                }
+            });
+            ui.end_row();
         });
 
         ui.add_space(10.0);
         if icons::icon_button(ui, Icon::Save, "Save Settings", text_color).clicked() {
             let trimmed = self.com2_input.trim();
-            self.vms[sel].def.com2 = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-            match self.vms[sel].def.save(&self.vms[sel].config_path) {
-                Ok(()) => self.set_ok("Saved vm.toml"),
-                Err(e) => self.set_err(format!("Failed to save vm.toml: {e}")),
+            let mut candidate = self.vms[sel].def.clone();
+            candidate.com2 = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            candidate.forwards = self
+                .forward_inputs
+                .iter()
+                .map(|row| row.trim().to_owned())
+                .filter(|row| !row.is_empty())
+                .collect();
+            // Validate before touching the saved definition, so a bad row leaves vm.toml as it was.
+            match candidate.parsed_forwards() {
+                Err(e) => self.set_err(format!("Port forwards: {e}")),
+                Ok(_) => {
+                    self.vms[sel].def = candidate;
+                    match self.vms[sel].def.save(&self.vms[sel].config_path) {
+                        Ok(()) => self.set_ok("Saved vm.toml"),
+                        Err(e) => self.set_err(format!("Failed to save vm.toml: {e}")),
+                    }
+                }
             }
         }
     }

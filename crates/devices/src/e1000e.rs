@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use crate::bus::Bus;
 use crate::guest_ram::GuestRam;
 use crate::irq::IrqLine;
-use crate::net_nat::{DEFAULT_GUEST_MAC, UserNet, internet_checksum, udp_tcp_checksum};
+use crate::net_nat::{DEFAULT_GUEST_MAC, NetControl, PortForward, UserNet, internet_checksum, udp_tcp_checksum};
 use crate::pci::{
     BarKind, BarSpec, ConfigSpace, Header, MsiSink, PciAddress, PciDevice, PciError, PciInterrupt,
     PciRoot, Region, Type0Function,
@@ -718,7 +718,8 @@ impl E1000e {
     }
 
     /// Create an Intel 82574L NIC wired directly to a [`UserNet`] NAT worker
-    /// whose lifetime is tied to this `E1000e` instance.
+    /// whose lifetime is tied to this `E1000e` instance. `forwards` are bound
+    /// before the NIC is registered; a port already in use is an error.
     pub fn new_nat(
         bus: Arc<Bus>,
         root: &PciRoot,
@@ -726,6 +727,7 @@ impl E1000e {
         ram: Arc<dyn GuestRam>,
         irq: Arc<dyn IrqLine>,
         msi_sink: Option<MsiSink>,
+        forwards: Vec<PortForward>,
     ) -> Result<Arc<Self>, io::Error> {
         // Channel indirection lets `E1000e` own `UserNet` cleanly in `_nat`
         // without an `Arc` cycle.
@@ -751,9 +753,19 @@ impl E1000e {
                     nic.receive_frame(frame);
                 }
             }),
+            forwards,
         )?;
         *dev._nat.lock().unwrap_or_else(PoisonError::into_inner) = Some(nat);
         Ok(dev)
+    }
+
+    /// Runtime control of this NIC's host-to-guest port forwards, or `None` if it has no NAT backend.
+    pub fn net_control(&self) -> Option<NetControl> {
+        self._nat
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(UserNet::control)
     }
 
     /// Deliver an inbound Ethernet frame into the guest RX ring and signal an

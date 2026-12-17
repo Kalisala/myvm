@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::io;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,9 @@ pub struct VmDefinition {
     /// Enable Intel 82574L (`e1000e`) user-mode NAT networking.
     #[serde(default = "default_true")]
     pub net: bool,
+    /// Host-to-guest TCP port forwards in the CLI syntax `[tcp:][HOSTADDR:]HOSTPORT:GUESTPORT`.
+    #[serde(default)]
+    pub forwards: Vec<String>,
     /// Enable Intel ICH9 HDA audio.
     #[serde(default = "default_true")]
     pub audio: bool,
@@ -75,6 +79,42 @@ pub struct VmDefinition {
     /// Show the live stats HUD overlay on startup in GUI mode.
     #[serde(default)]
     pub hud: bool,
+    /// Docker engine settings (`myvm docker`). Absent for ordinary VMs; kept last so the
+    /// `[docker]` table follows every plain value when serialized.
+    #[serde(default)]
+    pub docker: Option<DockerSettings>,
+}
+
+/// Settings for a VM that runs a Docker engine, stored as `[docker]` in `vm.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockerSettings {
+    /// Host TCP port that reaches the engine's API (guest port 2375).
+    #[serde(default = "default_docker_api_port")]
+    pub api_port: u16,
+    /// Publish the TCP ports of running containers on the host automatically.
+    #[serde(default = "default_true")]
+    pub auto_publish: bool,
+    /// Host address that auto-published container ports listen on.
+    #[serde(default = "default_docker_publish_addr")]
+    pub publish_addr: Ipv4Addr,
+}
+
+fn default_docker_api_port() -> u16 {
+    2375
+}
+fn default_docker_publish_addr() -> Ipv4Addr {
+    Ipv4Addr::LOCALHOST
+}
+
+impl Default for DockerSettings {
+    fn default() -> Self {
+        Self {
+            api_port: default_docker_api_port(),
+            auto_publish: true,
+            publish_addr: default_docker_publish_addr(),
+        }
+    }
 }
 
 fn default_preset() -> GuestPreset {
@@ -113,12 +153,28 @@ impl VmDefinition {
             usb: Vec::new(),
             com2: None,
             net: true,
+            forwards: Vec::new(),
             audio: true,
             hyperv,
             tpm,
             large_pages: true,
             hud: false,
+            docker: None,
         }
+    }
+
+    /// Parse `forwards` into port forwards. Forwards need the NAT NIC, so `net` must be on.
+    pub fn parsed_forwards(&self) -> Result<Vec<devices::PortForward>, String> {
+        if self.forwards.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.net {
+            return Err("port forwards need the network adapter (set net = true)".to_owned());
+        }
+        self.forwards
+            .iter()
+            .map(|spec| spec.parse::<devices::PortForward>().map_err(|e| format!("forward: {e}")))
+            .collect()
     }
 
     /// Guest RAM in bytes.
@@ -355,11 +411,13 @@ pub fn create_vm_in(vms_dir: &Path, params: &CreateVmParams) -> io::Result<VmEnt
         usb: Vec::new(),
         com2: None,
         net: params.net,
+        forwards: Vec::new(),
         audio: params.audio,
         hyperv: params.hyperv,
         tpm: params.tpm,
         large_pages: true,
         hud: false,
+        docker: None,
     };
 
     let config_path = dir.join(VM_CONFIG_FILE);
@@ -414,6 +472,68 @@ mod tests {
 
         delete_vm_dir(&loaded).unwrap();
         assert!(list_vms_in(&tmp).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn forwards_default_empty_parse_and_require_nic() {
+        let mut def = VmDefinition::for_preset("web", GuestPreset::Linux, PathBuf::from("fw"));
+        assert!(def.forwards.is_empty());
+        assert!(def.parsed_forwards().unwrap().is_empty());
+
+        def.forwards = vec!["2375:2375".into(), "tcp:8080:80".into()];
+        let parsed = def.parsed_forwards().unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[1].host_port, 8080);
+        assert_eq!(parsed[1].guest_port, 80);
+
+        def.forwards = vec!["udp:53:53".into()];
+        assert!(def.parsed_forwards().unwrap_err().contains("UDP forwarding not supported yet"));
+
+        def.forwards = vec!["2375:2375".into()];
+        def.net = false;
+        assert!(def.parsed_forwards().unwrap_err().contains("network adapter"));
+
+        // Older vm.toml files have no `forwards` key and must still load.
+        let toml_text = "name = \"old\"\nfirmware = \"fw\"\n";
+        let old: VmDefinition = toml::from_str(toml_text).unwrap();
+        assert!(old.forwards.is_empty());
+    }
+
+    #[test]
+    fn docker_settings_default_when_missing_and_round_trip() {
+        // An old vm.toml has no [docker] table at all.
+        let old: VmDefinition = toml::from_str("name = \"old\"\nfirmware = \"fw\"\n").unwrap();
+        assert!(old.docker.is_none());
+
+        // A [docker] table with only some keys fills in the rest.
+        let partial: VmDefinition =
+            toml::from_str("name = \"d\"\nfirmware = \"fw\"\n[docker]\napi_port = 2400\n").unwrap();
+        let settings = partial.docker.clone().unwrap();
+        assert_eq!(settings.api_port, 2400);
+        assert!(settings.auto_publish);
+        assert_eq!(settings.publish_addr, Ipv4Addr::LOCALHOST);
+        assert_eq!(DockerSettings::default().api_port, 2375);
+
+        // Saving and loading keeps the table, and a VM without it still writes no [docker].
+        let tmp = std::env::temp_dir().join(format!("myvm-docker-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let mut def = VmDefinition::for_preset("d", GuestPreset::Linux, PathBuf::from("fw"));
+        def.docker = Some(DockerSettings {
+            api_port: 2376,
+            auto_publish: false,
+            publish_addr: Ipv4Addr::new(0, 0, 0, 0),
+        });
+        def.disk = Some(PathBuf::from("disk.qcow2"));
+        def.usb_disks = vec![PathBuf::from("seed.img")];
+        def.save(&tmp.join("vm.toml")).unwrap();
+        let text = fs::read_to_string(tmp.join("vm.toml")).unwrap();
+        assert!(text.contains("[docker]"), "{text}");
+        assert_eq!(VmDefinition::load(&tmp.join("vm.toml")).unwrap(), def);
+
+        let plain = VmDefinition::for_preset("p", GuestPreset::Linux, PathBuf::from("fw"));
+        plain.save(&tmp.join("plain.toml")).unwrap();
+        assert!(!fs::read_to_string(tmp.join("plain.toml")).unwrap().contains("[docker]"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }
