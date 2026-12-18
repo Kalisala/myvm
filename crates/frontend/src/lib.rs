@@ -13,7 +13,13 @@ use std::time::Instant;
 use devices::input::{KeyCode, MouseButtons};
 use thiserror::Error;
 
-pub use window::{WindowConfig, run_window};
+pub use window::{
+    CloseAction, DisplayController, DisplayState, WindowConfig, run_window,
+    run_window_with_controller,
+};
+
+/// Inner size (logical pixels) of a display window when the caller does not pick one.
+pub const DEFAULT_DISPLAY_SIZE: (u32, u32) = (1280, 800);
 
 /// Errors produced by the windowed frontend.
 #[derive(Debug, Error)]
@@ -68,6 +74,11 @@ pub trait DisplaySource: Send + Sync {
     /// Inform the display device of the host window's preferred resolution
     /// (e.g. for EDID updates).
     fn set_preferred_size(&self, width: u32, height: u32);
+
+    /// Make the next poll report the whole framebuffer, even if the guest has not drawn
+    /// since the last poll. A new window starts with no texture, and an idle guest would
+    /// otherwise leave it blank.
+    fn request_full_refresh(&self) {}
 }
 
 /// Routes host keyboard and pointer events into the guest.

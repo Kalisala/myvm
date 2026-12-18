@@ -1,8 +1,12 @@
 //! Host `winit` window event loop wired to the dedicated `wgpu` render thread,
 //! immediate input routing, and Windows keyboard grab.
+//!
+//! The window can be shown and hidden while the event loop keeps running.
+//! [`DisplayController`] is the thread-safe handle for that. It can be created and
+//! used before the loop exists, and it wakes the loop through the event loop proxy.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use devices::input::{KeyCode, MouseButtons};
 use winit::application::ApplicationHandler;
@@ -45,13 +49,185 @@ impl Default for WindowConfig {
     }
 }
 
+/// Whether a window is open, as reported by [`DisplayController::state`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DisplayState {
+    /// No window is open. The VM keeps running.
+    #[default]
+    Hidden,
+    /// A window with this inner size (logical pixels) is open or is requested.
+    Visible { width: u32, height: u32 },
+}
+
+/// What closing the window does.
+pub enum CloseAction {
+    /// Hide the window: its render thread stops and the VM keeps running. A later
+    /// [`DisplayController::show`] opens a new window.
+    Hide,
+    /// Run the callback (plain `--gui` stops the VM here) and leave the event loop.
+    Exit(Box<dyn FnOnce() + Send>),
+}
+
 #[derive(Debug)]
 enum UserEvent {
     GrabReleased,
+    /// The controller changed; the loop must compare its window with the request.
+    Reconcile,
+}
+
+/// Thread-safe handle that shows, hides and quits the host window.
+///
+/// Every call takes effect in [`DisplayController::state`] at once, and it wakes the event loop
+/// if one is running. Calls made before the loop starts are kept, and the loop opens the window
+/// when it starts. Clones share the same state.
+#[derive(Clone, Default)]
+pub struct DisplayController {
+    inner: Arc<ControllerInner>,
+}
+
+#[derive(Default)]
+struct ControllerInner {
+    model: Mutex<DisplayModel>,
+    waker: Mutex<Option<Box<dyn LoopWaker>>>,
+}
+
+/// Wakes the event loop so that it re-checks the requested display state.
+trait LoopWaker: Send {
+    fn wake(&self);
+}
+
+/// Wakes the `winit` loop through its proxy.
+struct ProxyWaker(EventLoopProxy<UserEvent>);
+
+impl LoopWaker for ProxyWaker {
+    fn wake(&self) {
+        // The send fails only after the loop has exited, when there is nothing left to wake.
+        let _ = self.0.send_event(UserEvent::Reconcile);
+    }
+}
+
+impl DisplayController {
+    /// A controller with no window requested.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Open a window of this inner size (logical pixels), or raise the open one.
+    ///
+    /// An open window keeps its size. To change the size, hide the window first.
+    pub fn show(&self, width: u32, height: u32) {
+        self.update(|model| model.show(width, height));
+    }
+
+    /// Close the window. The VM keeps running, and the window's render thread stops.
+    pub fn hide(&self) {
+        self.update(DisplayModel::hide);
+    }
+
+    /// Leave the event loop, whether or not a window is open. The VM thread calls this when it
+    /// ends, so the process exits with the VM's exit code.
+    pub fn quit(&self) {
+        self.update(DisplayModel::quit);
+    }
+
+    /// The requested window state.
+    pub fn state(&self) -> DisplayState {
+        self.inner.model.lock().unwrap().state
+    }
+
+    fn update(&self, change: impl FnOnce(&mut DisplayModel)) {
+        change(&mut self.inner.model.lock().unwrap());
+        if let Some(waker) = self.inner.waker.lock().unwrap().as_ref() {
+            waker.wake();
+        }
+    }
+
+    /// Set the wake-up the loop uses. Called once, before the loop runs.
+    fn attach_waker(&self, waker: Box<dyn LoopWaker>) {
+        *self.inner.waker.lock().unwrap() = Some(waker);
+    }
+
+    /// What the loop must do, given the size the open window was created with (`None` when no
+    /// window is open).
+    fn plan(&self, open: Option<(u32, u32)>) -> LoopAction {
+        self.inner.model.lock().unwrap().plan(open)
+    }
+
+    /// Record that the loop has no window because the user closed it, or because it could not
+    /// be opened. The loop calls this after it has dropped the window, so it does not wake it.
+    fn window_closed(&self) {
+        self.inner.model.lock().unwrap().hide();
+    }
+}
+
+/// The requested display state. It holds no winit types, so it can be tested without an event loop.
+#[derive(Debug, Default)]
+struct DisplayModel {
+    state: DisplayState,
+    /// A show was requested since the loop last opened or raised the window.
+    raise: bool,
+    quit_requested: bool,
+}
+
+/// What the event loop must do to match the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoopAction {
+    /// The window already matches the request.
+    Idle,
+    /// Open a window of this inner size.
+    Create { width: u32, height: u32 },
+    /// Drop the window and its render thread.
+    Destroy,
+    /// Bring the open window to the front.
+    Raise,
+    /// Leave the event loop.
+    Exit,
+}
+
+impl DisplayModel {
+    fn show(&mut self, width: u32, height: u32) {
+        if self.state == DisplayState::Hidden {
+            self.state = DisplayState::Visible { width, height };
+        }
+        self.raise = true;
+    }
+
+    fn hide(&mut self) {
+        self.state = DisplayState::Hidden;
+        self.raise = false;
+    }
+
+    fn quit(&mut self) {
+        self.quit_requested = true;
+    }
+
+    fn plan(&mut self, open: Option<(u32, u32)>) -> LoopAction {
+        if self.quit_requested {
+            return LoopAction::Exit;
+        }
+        match (self.state, open) {
+            (DisplayState::Visible { width, height }, None) => {
+                self.raise = false;
+                LoopAction::Create { width, height }
+            }
+            (DisplayState::Hidden, Some(_)) => LoopAction::Destroy,
+            (DisplayState::Visible { width, height }, Some(size)) if size != (width, height) => {
+                LoopAction::Destroy
+            }
+            (DisplayState::Visible { .. }, Some(_)) if self.raise => {
+                self.raise = false;
+                LoopAction::Raise
+            }
+            _ => LoopAction::Idle,
+        }
+    }
 }
 
 /// Open the host VM window and run the `winit` event loop on the calling thread
 /// until the user closes the window.
+///
+/// The window opens at once, and closing it stops the VM through `on_close`. For a
+/// window that can be shown and hidden, use [`run_window_with_controller`].
 ///
 /// The GPU presentation loop runs on a dedicated render thread; input events
 /// are injected immediately into `input` without waiting for a frame tick.
@@ -62,18 +238,56 @@ pub fn run_window(
     stats: Arc<dyn StatsProvider>,
     on_close: Box<dyn FnOnce() + Send>,
 ) -> Result<(), FrontendError> {
+    let controller = DisplayController::new();
+    controller.show(config.initial_width, config.initial_height);
+    run_window_with_controller(
+        config,
+        controller,
+        display,
+        input,
+        stats,
+        CloseAction::Exit(on_close),
+    )
+}
+
+/// Run the `winit` event loop on the calling thread until the controller quits, or until
+/// the user closes the window with [`CloseAction::Exit`].
+///
+/// No window exists until the controller asks for one, so the process can run with the
+/// display hidden. The window's inner size comes from [`DisplayController::show`]; the
+/// `initial_width` and `initial_height` of `config` are not used here. Hiding destroys the
+/// window and its render thread. Showing again creates a new window that uses the same
+/// display, input and stats sources.
+///
+/// The loop must run on the main thread on Windows.
+pub fn run_window_with_controller(
+    config: WindowConfig,
+    controller: DisplayController,
+    display: Arc<dyn DisplaySource>,
+    input: Arc<dyn InputSink>,
+    stats: Arc<dyn StatsProvider>,
+    close: CloseAction,
+) -> Result<(), FrontendError> {
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
         .map_err(|e| FrontendError::EventLoop(format!("EventLoop::build: {e}")))?;
     let proxy = event_loop.create_proxy();
+    controller.attach_waker(Box::new(ProxyWaker(proxy.clone())));
+    let (hide_on_close, on_close) = match close {
+        CloseAction::Hide => (true, None),
+        CloseAction::Exit(callback) => (false, Some(callback)),
+    };
     let mut app = VmApp {
         config,
         display,
         input,
         stats,
         proxy,
-        on_close: Some(on_close),
+        controller,
+        hide_on_close,
+        on_close,
         window: None,
+        window_size: None,
         render: None,
         grab: None,
         buttons: MouseButtons::default(),
@@ -98,8 +312,13 @@ struct VmApp {
     input: Arc<dyn InputSink>,
     stats: Arc<dyn StatsProvider>,
     proxy: EventLoopProxy<UserEvent>,
+    controller: DisplayController,
+    /// Closing the window hides it instead of ending the loop.
+    hide_on_close: bool,
     on_close: Option<Box<dyn FnOnce() + Send>>,
     window: Option<Arc<Window>>,
+    /// Inner size the open window was created with, used to notice a changed request.
+    window_size: Option<(u32, u32)>,
     render: Option<RenderThread>,
     grab: Option<KeyboardGrab>,
     buttons: MouseButtons,
@@ -134,47 +353,35 @@ impl VmApp {
         }
     }
 
-    fn shutdown(&mut self) {
-        // Drop grab and render thread before invoking `on_close`.
-        self.grab.take();
-        self.render.take();
-        self.window.take();
-        if let Some(cb) = self.on_close.take() {
-            cb();
-        }
-    }
-}
-
-impl ApplicationHandler<UserEvent> for VmApp {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
-        }
+    /// Open a window of this inner size, with its render thread and keyboard grab.
+    fn open_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        width: u32,
+        height: u32,
+    ) -> Result<(), FrontendError> {
         let mut attrs = Window::default_attributes()
             .with_title(&self.config.title)
-            .with_inner_size(LogicalSize::new(
-                f64::from(self.config.initial_width),
-                f64::from(self.config.initial_height),
-            ));
-        if let Some((rgba, width, height)) = &self.config.window_icon {
-            match Icon::from_rgba(rgba.clone(), *width, *height) {
+            .with_inner_size(LogicalSize::new(f64::from(width), f64::from(height)));
+        if let Some((rgba, icon_width, icon_height)) = &self.config.window_icon {
+            match Icon::from_rgba(rgba.clone(), *icon_width, *icon_height) {
                 Ok(icon) => attrs = attrs.with_window_icon(Some(icon)),
                 Err(e) => log::warn!("ignoring invalid window icon: {e}"),
             }
         }
 
-        let window = match event_loop.create_window(attrs) {
-            Ok(w) => Arc::new(w),
-            Err(e) => {
-                self.init_error = Some(FrontendError::WindowCreate(e.to_string()));
-                event_loop.exit();
-                return;
-            }
-        };
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .map_err(|e| FrontendError::WindowCreate(e.to_string()))?,
+        );
 
         let size = window.inner_size();
         self.display
             .set_preferred_size(size.width.max(1), size.height.max(1));
+        // A new render thread starts with no texture. An idle guest may not draw again,
+        // so ask the display for the whole framebuffer before the first poll.
+        self.display.request_full_refresh();
 
         let shared = RenderShared::new(
             size.width,
@@ -182,20 +389,13 @@ impl ApplicationHandler<UserEvent> for VmApp {
             self.config.show_hud,
             self.config.start_grabbed,
         );
-        let render = match RenderThread::spawn(
+        let render = RenderThread::spawn(
             Arc::clone(&window),
             Arc::clone(&shared),
             Arc::clone(&self.display),
             Arc::clone(&self.input),
             Arc::clone(&self.stats),
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                self.init_error = Some(e);
-                event_loop.exit();
-                return;
-            }
-        };
+        )?;
 
         let proxy_for_hook = self.proxy.clone();
         let shared_for_release = Arc::clone(&shared);
@@ -216,13 +416,79 @@ impl ApplicationHandler<UserEvent> for VmApp {
         grab.set_focused(true);
 
         self.window = Some(window);
+        self.window_size = Some((width, height));
         self.render = Some(render);
         self.grab = Some(grab);
         self.update_title();
+        Ok(())
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+    /// Drop the window and everything bound to it. Keys and buttons the guest still sees
+    /// as held are released first, since the window that held them is going away.
+    fn close_window(&mut self) {
+        self.release_all_keys();
+        if self.buttons != MouseButtons::default() {
+            self.buttons = MouseButtons::default();
+            let (tx, ty) = self.last_tablet_pos;
+            self.input.send_mouse_abs(tx, ty, self.buttons, 0);
+            self.wake_renderer();
+        }
+        // The grab and the render thread refer to the window, so they go first.
+        self.grab.take();
+        self.render.take();
+        self.window.take();
+        self.window_size = None;
+    }
+
+    /// Bring the window in line with the controller: open, raise, close, or leave the loop.
+    fn sync(&mut self, event_loop: &ActiveEventLoop) {
+        loop {
+            match self.controller.plan(self.window_size) {
+                LoopAction::Idle => return,
+                LoopAction::Exit => {
+                    event_loop.exit();
+                    return;
+                }
+                LoopAction::Raise => {
+                    if let Some(window) = &self.window {
+                        window.focus_window();
+                    }
+                }
+                LoopAction::Destroy => self.close_window(),
+                LoopAction::Create { width, height } => {
+                    if let Err(e) = self.open_window(event_loop, width, height) {
+                        if self.hide_on_close {
+                            // The VM keeps running without a window. The next show retries.
+                            log::error!("cannot open the display window: {e}");
+                            self.controller.window_closed();
+                        } else {
+                            self.init_error = Some(e);
+                            event_loop.exit();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Release the window and run the close callback, if there is one.
+    fn shutdown(&mut self) {
+        self.close_window();
+        if let Some(on_close) = self.on_close.take() {
+            on_close();
+        }
+    }
+}
+
+impl ApplicationHandler<UserEvent> for VmApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.sync(event_loop);
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            UserEvent::Reconcile => self.sync(event_loop),
             UserEvent::GrabReleased => {
                 self.release_all_keys();
                 self.update_title();
@@ -238,8 +504,13 @@ impl ApplicationHandler<UserEvent> for VmApp {
     ) {
         match event {
             WindowEvent::CloseRequested => {
-                self.shutdown();
-                event_loop.exit();
+                if self.hide_on_close {
+                    self.close_window();
+                    self.controller.window_closed();
+                } else {
+                    self.shutdown();
+                    event_loop.exit();
+                }
             }
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
@@ -402,5 +673,161 @@ impl ApplicationHandler<UserEvent> for VmApp {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Stands in for the event loop proxy and counts the wake-ups.
+    struct CountingWaker(Arc<AtomicUsize>);
+
+    impl LoopWaker for CountingWaker {
+        fn wake(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A controller whose loop is "running", with the number of wake-ups it has received.
+    fn running_controller() -> (DisplayController, Arc<AtomicUsize>) {
+        let controller = DisplayController::new();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        controller.attach_waker(Box::new(CountingWaker(Arc::clone(&wakes))));
+        (controller, wakes)
+    }
+
+    #[test]
+    fn a_new_controller_is_hidden_and_plans_nothing() {
+        let controller = DisplayController::new();
+        assert_eq!(controller.state(), DisplayState::Hidden);
+        assert_eq!(controller.plan(None), LoopAction::Idle);
+    }
+
+    #[test]
+    fn a_show_before_the_loop_starts_opens_the_window_on_the_first_plan() {
+        let controller = DisplayController::new();
+        controller.show(1280, 800);
+        assert_eq!(controller.state(), DisplayState::Visible { width: 1280, height: 800 });
+        assert_eq!(
+            controller.plan(None),
+            LoopAction::Create { width: 1280, height: 800 },
+            "a show made before the loop runs must not be lost"
+        );
+    }
+
+    #[test]
+    fn hide_destroys_the_open_window_and_then_the_loop_is_idle() {
+        let controller = DisplayController::new();
+        controller.show(1280, 800);
+        assert_eq!(controller.plan(None), LoopAction::Create { width: 1280, height: 800 });
+
+        controller.hide();
+        assert_eq!(controller.state(), DisplayState::Hidden);
+        assert_eq!(controller.plan(Some((1280, 800))), LoopAction::Destroy);
+        assert_eq!(controller.plan(None), LoopAction::Idle);
+    }
+
+    #[test]
+    fn showing_again_after_the_user_closed_the_window_creates_a_new_one() {
+        let controller = DisplayController::new();
+        controller.show(1280, 800);
+        assert_eq!(controller.plan(None), LoopAction::Create { width: 1280, height: 800 });
+
+        // The loop reports the user's close: the window is dropped and the state is hidden.
+        controller.window_closed();
+        assert_eq!(controller.state(), DisplayState::Hidden);
+        assert_eq!(controller.plan(None), LoopAction::Idle);
+
+        controller.show(1280, 800);
+        assert_eq!(controller.plan(None), LoopAction::Create { width: 1280, height: 800 });
+    }
+
+    #[test]
+    fn showing_while_open_raises_once_and_keeps_the_size() {
+        let controller = DisplayController::new();
+        controller.show(1280, 800);
+        assert_eq!(controller.plan(None), LoopAction::Create { width: 1280, height: 800 });
+
+        controller.show(1920, 1080);
+        assert_eq!(
+            controller.state(),
+            DisplayState::Visible { width: 1280, height: 800 },
+            "an open window keeps its size"
+        );
+        assert_eq!(controller.plan(Some((1280, 800))), LoopAction::Raise);
+        assert_eq!(controller.plan(Some((1280, 800))), LoopAction::Idle);
+    }
+
+    #[test]
+    fn hide_then_show_at_another_size_recreates_the_window() {
+        let controller = DisplayController::new();
+        controller.show(1280, 800);
+        assert_eq!(controller.plan(None), LoopAction::Create { width: 1280, height: 800 });
+
+        controller.hide();
+        controller.show(800, 600);
+        // The 1280x800 window is still open when the loop looks: it must not be reused.
+        assert_eq!(controller.plan(Some((1280, 800))), LoopAction::Destroy);
+        assert_eq!(controller.plan(None), LoopAction::Create { width: 800, height: 600 });
+    }
+
+    #[test]
+    fn hide_then_show_at_the_same_size_before_the_loop_looks_keeps_the_window() {
+        let controller = DisplayController::new();
+        controller.show(1280, 800);
+        assert_eq!(controller.plan(None), LoopAction::Create { width: 1280, height: 800 });
+
+        controller.hide();
+        controller.show(1280, 800);
+        assert_eq!(controller.plan(Some((1280, 800))), LoopAction::Raise);
+    }
+
+    #[test]
+    fn quit_exits_whether_or_not_a_window_is_open() {
+        let controller = DisplayController::new();
+        controller.quit();
+        assert_eq!(controller.plan(None), LoopAction::Exit);
+        assert_eq!(controller.plan(Some((1280, 800))), LoopAction::Exit);
+
+        let shown = DisplayController::new();
+        shown.show(1280, 800);
+        shown.quit();
+        assert_eq!(shown.plan(Some((1280, 800))), LoopAction::Exit);
+    }
+
+    #[test]
+    fn calls_wake_the_loop_only_once_it_is_attached() {
+        let controller = DisplayController::new();
+        controller.show(1280, 800);
+        controller.hide();
+        controller.quit();
+
+        let (attached, wakes) = running_controller();
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        attached.show(1280, 800);
+        attached.hide();
+        attached.quit();
+        assert_eq!(wakes.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn clones_share_the_same_state() {
+        let controller = DisplayController::new();
+        let other = controller.clone();
+        other.show(640, 480);
+        assert_eq!(controller.state(), DisplayState::Visible { width: 640, height: 480 });
+    }
+
+    #[test]
+    fn the_controller_can_be_used_from_other_threads() {
+        fn assert_send_sync_clone<T: Send + Sync + Clone>() {}
+        assert_send_sync_clone::<DisplayController>();
+
+        let controller = DisplayController::new();
+        let worker = controller.clone();
+        std::thread::spawn(move || worker.show(1024, 768)).join().unwrap();
+        assert_eq!(controller.state(), DisplayState::Visible { width: 1024, height: 768 });
     }
 }

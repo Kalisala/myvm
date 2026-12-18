@@ -523,6 +523,12 @@ impl BochsDisplay {
         self.lock_core().edid = generate_edid(width, height);
     }
 
+    /// Make the next [`BochsDisplay::poll_frame`] report the whole framebuffer, even if the guest
+    /// has not written to it since the last poll. Used when a host window is created afresh.
+    pub fn request_full_refresh(&self) {
+        self.lock_core().full_refresh = true;
+    }
+
     /// Poll for framebuffer changes and invoke `f` with a zero-copy slice of
     /// the guest's active VRAM region.
     ///
