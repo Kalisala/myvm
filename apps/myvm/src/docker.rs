@@ -46,7 +46,7 @@ pub const USAGE: &str = "usage:
   myvm docker run <app-or-image> [--port HOST:CONTAINER] [--env NAME=VALUE]
                      [--name <container>] [--engine docker]
   myvm docker shell <container> [--cmd <program>] [--name docker]
-  myvm docker desktop enable|disable|status|term <container> [--name docker]";
+  myvm docker desktop enable|disable|status|open|term <container> [--name docker]";
 
 /// Alpine cloud image the engine VM is built from (x86_64, tiny, qcow2).
 const ALPINE_VERSION: &str = "3.25.1";
@@ -600,7 +600,7 @@ pub enum DesktopCommand {
     Disable,
     /// Print the setting and what the desktop is doing.
     Status,
-    /// Show the desktop window. Not available yet: it needs the window IPC.
+    /// Show the desktop window, starting the engine first when it is stopped.
     Open,
     /// Open a terminal on the desktop, attached to this container.
     Term(String),
@@ -698,11 +698,11 @@ fn run_desktop(opts: &DesktopOpts) -> Result<(), String> {
             }
             Ok(())
         }
-        DesktopCommand::Open => Err(
-            "open is not available yet: the display window needs the window IPC, which is still in progress. \
-             Use `myvm docker desktop term <container>` for a terminal."
-                .to_owned(),
-        ),
+        DesktopCommand::Open => {
+            open_desktop(&entry, &mut print_cli)?;
+            println!("desktop: window opened");
+            Ok(())
+        }
         DesktopCommand::Term(container) => {
             if !answering {
                 return Err(format!(
@@ -714,6 +714,30 @@ fn run_desktop(opts: &DesktopOpts) -> Result<(), String> {
             println!("desktop: opened a terminal attached to {container}");
             Ok(())
         }
+    }
+}
+
+/// Show the desktop window, starting the engine and the desktop first when they are not up.
+/// Blocks for as long as an engine start takes, so the manager calls it from a background thread.
+pub fn open_desktop(entry: &VmEntry, progress: &mut dyn FnMut(DockerProgress)) -> Result<(), String> {
+    let settings = docker_settings(entry)?;
+    if !settings.desktop {
+        return Err("the desktop is off for this engine; turn it on with `myvm docker desktop enable`".to_owned());
+    }
+    start_engine(entry, progress)?;
+    match ipc::show_display(&entry.run_state_path(), None)? {
+        ipc::IpcResponse::Error { message } => Err(display_error_hint(&message)),
+        _ => Ok(()),
+    }
+}
+
+/// A running engine that was started before the desktop was turned on has no display window to
+/// show; say how to fix that instead of repeating the bare IPC error.
+fn display_error_hint(message: &str) -> String {
+    if message.contains("no display window") {
+        format!("{message}; restart the engine once (`myvm docker stop`, then `myvm docker start`) so it starts with a display")
+    } else {
+        message.to_owned()
     }
 }
 

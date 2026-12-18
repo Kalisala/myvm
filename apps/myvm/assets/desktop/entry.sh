@@ -18,6 +18,8 @@ chmod +x /usr/local/bin/xwayland-ac
 export WLR_XWAYLAND=/usr/local/bin/xwayland-ac
 labwc &
 LAB=$!
+# PID 1 ignores SIGTERM unless it traps it, which would add Docker's 10 s grace to every engine stop.
+trap 'kill $LAB 2>/dev/null; exit 0' TERM INT
 for i in $(seq 1 100); do [ -S $XDG_RUNTIME_DIR/wayland-0 ] && break; sleep 0.1; done
 chmod 666 $XDG_RUNTIME_DIR/wayland-0
 chmod 1777 /tmp/.X11-unix 2>/dev/null; chmod 666 /tmp/.X11-unix/X0 2>/dev/null

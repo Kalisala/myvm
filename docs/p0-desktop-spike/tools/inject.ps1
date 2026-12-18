@@ -35,5 +35,6 @@ switch ($Action) {
   'type'  { foreach ($ch in $Text.ToCharArray()) { $k = "$ch".ToLower(); if ($sc.ContainsKey($k)) { Key ([int][char]$k.ToUpper()) $sc[$k] } } }
   'enter' { Key 0x0D 0x1C }
   'f12'   { Key 0x7B 0x58 }
+  'close' { [void][I]::PostMessage($script:hwnd, 0x10, [IntPtr]0, [IntPtr]0) }
 }
 Write-Output "$Action done"
