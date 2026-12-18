@@ -26,6 +26,9 @@ pub struct HostActions {
     pub prepare_desktop: fn(u16) -> Result<(), String>,
     /// Show the desktop window, where the apps draw.
     pub show_desktop: fn(),
+    /// Whether the desktop is turned on, so an app can draw on it. The Windows manager answers with the
+    /// engine's setting; the Linux dock runs on the desktop, so it answers yes.
+    pub desktop_available: fn() -> bool,
 }
 
 static HOST: OnceLock<HostActions> = OnceLock::new();
@@ -56,6 +59,12 @@ pub fn prepare_desktop(api_port: u16) -> Result<(), String> {
 /// Show the desktop window through the installed host. Does nothing without a host.
 pub fn show_desktop() {
     show_desktop_in(&HOST);
+}
+
+/// Whether the desktop is turned on through the installed host. Without a host there is no desktop, so
+/// this is `false`.
+pub fn desktop_available() -> bool {
+    desktop_available_in(&HOST)
 }
 
 // The `*_in` functions take the slot as a parameter so the tests can use their own slot. The
@@ -95,6 +104,10 @@ fn show_desktop_in(slot: &OnceLock<HostActions>) {
     if let Some(host) = slot.get() {
         (host.show_desktop)();
     }
+}
+
+fn desktop_available_in(slot: &OnceLock<HostActions>) -> bool {
+    slot.get().is_some_and(|host| (host.desktop_available)())
 }
 
 #[cfg(test)]
@@ -148,7 +161,13 @@ mod tests {
 
         install_in(
             &slot,
-            HostActions { open_url: record_url, open_shell: record_shell, prepare_desktop: record_prepare, show_desktop: record_show },
+            HostActions {
+                open_url: record_url,
+                open_shell: record_shell,
+                prepare_desktop: record_prepare,
+                show_desktop: record_show,
+                desktop_available: || true,
+            },
         );
         DESKTOP_CALLS.lock().unwrap().clear();
         assert_eq!(prepare_desktop_in(&slot, 2375), Ok(()));
@@ -167,6 +186,7 @@ mod tests {
                 open_shell: record_shell,
                 prepare_desktop: |_| Ok(()),
                 show_desktop: || {},
+                desktop_available: || true,
             },
         );
         // A later install must be ignored: the wrappers still reach the first host.
@@ -177,6 +197,7 @@ mod tests {
                 open_shell: |_, _, _, _| Err(io::Error::other("the second host must not be called")),
                 prepare_desktop: |_| Err("the second host must not be called".to_owned()),
                 show_desktop: || panic!("the second host must not be called"),
+                desktop_available: || panic!("the second host must not be called"),
             },
         );
 
@@ -194,5 +215,45 @@ mod tests {
                 "shell:docker|db||db".to_owned(),
             ]
         );
+    }
+
+    fn desktop_off() -> bool {
+        false
+    }
+
+    fn desktop_on() -> bool {
+        true
+    }
+
+    #[test]
+    fn desktop_availability_is_off_without_a_host_and_follows_the_installed_host() {
+        let empty = OnceLock::new();
+        assert!(!desktop_available_in(&empty), "no host means no desktop");
+
+        let off = OnceLock::new();
+        install_in(
+            &off,
+            HostActions {
+                open_url: record_url,
+                open_shell: record_shell,
+                prepare_desktop: |_| Ok(()),
+                show_desktop: || {},
+                desktop_available: desktop_off,
+            },
+        );
+        assert!(!desktop_available_in(&off));
+
+        let on = OnceLock::new();
+        install_in(
+            &on,
+            HostActions {
+                open_url: record_url,
+                open_shell: record_shell,
+                prepare_desktop: |_| Ok(()),
+                show_desktop: || {},
+                desktop_available: desktop_on,
+            },
+        );
+        assert!(desktop_available_in(&on));
     }
 }

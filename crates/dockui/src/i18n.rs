@@ -224,6 +224,11 @@ pub fn desktop_turn_on_label(l: Locale) -> &'static str {
     l.pick("Turn the desktop on with the engine", "隨引擎一併開啟桌面")
 }
 
+/// The checkbox on the Configure form that shows an image's windows on the desktop.
+pub fn desktop_show_windows_label(l: Locale) -> &'static str {
+    l.pick("Show windows on the desktop", "在桌面上顯示視窗")
+}
+
 /// The checkbox for X11 compatibility, and its tooltip.
 pub fn desktop_x11_label(l: Locale) -> &'static str {
     l.pick("X11 compatibility for containers", "容器的 X11 相容性")
@@ -308,6 +313,7 @@ pub fn category_label(l: Locale, category: &str) -> &'static str {
         "Databases" => l.pick("Databases", "資料庫"),
         "Tools" => l.pick("Tools", "工具"),
         "Linux" => l.pick("Linux", "Linux"),
+        "Desktop" => l.pick("Desktop apps", "桌面應用程式"),
         _ => l.pick("Other", "其他"),
     }
 }
@@ -329,6 +335,13 @@ pub fn template_title(l: Locale, t: &AppTemplate) -> &'static str {
         "portainer" => "Portainer（Docker 管理介面）",
         "ubuntu" => "Ubuntu 終端環境",
         "alpine" => "Alpine 終端環境",
+        "firefox" => "Firefox 網頁瀏覽器",
+        "chromium" => "Chromium 網頁瀏覽器",
+        "gimp" => "GIMP 影像編輯器",
+        "libreoffice" => "LibreOffice 辦公室套件",
+        "vlc" => "VLC 媒體播放器",
+        "mousepad" => "Mousepad 文字編輯器",
+        "pcmanfm" => "PCManFM 檔案管理員",
         _ => t.title,
     }
 }
@@ -350,6 +363,13 @@ pub fn template_description(l: Locale, t: &AppTemplate) -> &'static str {
         "portainer" => "用於管理容器、映像檔與儲存區的網頁控制面板。",
         "ubuntu" => "乾淨的 Ubuntu 24.04 bash 環境，適合安全測試各種指令。",
         "alpine" => "極輕量的 Linux 終端環境，數秒內即可啟動。",
+        "firefox" => "在 MyVM 桌面的視窗中開啟的網頁瀏覽器。",
+        "chromium" => "在 MyVM 桌面的視窗中開啟的 Chromium 網頁瀏覽器。",
+        "gimp" => "在 MyVM 桌面的視窗中編輯相片與圖片的影像編輯器。",
+        "libreoffice" => "在 MyVM 桌面的視窗中開啟的文件、試算表與簡報套件。",
+        "vlc" => "在 MyVM 桌面的視窗中播放影片與音樂的媒體播放器。",
+        "mousepad" => "在 MyVM 桌面的視窗中使用的簡易文字編輯器。",
+        "pcmanfm" => "在 MyVM 桌面的視窗中瀏覽檔案的檔案管理員。",
         _ => t.description,
     }
 }
@@ -470,6 +490,20 @@ mod tests {
         let hint = Hint::RestartEngineOnce;
         assert_ne!(desktop_hint(Locale::EnUs, hint), desktop_hint(Locale::ZhTw, hint));
         assert_eq!(desktop_open_label(Locale::EnUs, OpenLabel::Open), "Open desktop");
+    }
+
+    #[test]
+    fn the_desktop_category_its_apps_and_the_custom_checkbox_are_translated() {
+        assert_eq!(category_label(Locale::EnUs, "Desktop"), "Desktop apps");
+        assert_eq!(category_label(Locale::ZhTw, "Desktop"), "桌面應用程式");
+        assert_eq!(desktop_show_windows_label(Locale::EnUs), "Show windows on the desktop");
+        assert_eq!(desktop_show_windows_label(Locale::ZhTw), "在桌面上顯示視窗");
+        let desktop: Vec<_> = CATALOGUE.iter().filter(|t| t.category == "Desktop").collect();
+        assert_eq!(desktop.len(), 7);
+        for t in desktop {
+            assert_ne!(template_title(Locale::ZhTw, t), t.title, "zh-TW title for {}", t.id);
+            assert_ne!(template_description(Locale::ZhTw, t), t.description, "zh-TW description for {}", t.id);
+        }
     }
 
     #[test]

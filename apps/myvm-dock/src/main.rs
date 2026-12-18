@@ -40,6 +40,7 @@ fn main() -> ExitCode {
         open_shell: host::open_shell,
         prepare_desktop: |_| Ok(()),
         show_desktop: || {},
+        desktop_available: || true,
     });
 
     let cache_dir = logic::cache_dir(env::var("XDG_CACHE_HOME").ok().as_deref());

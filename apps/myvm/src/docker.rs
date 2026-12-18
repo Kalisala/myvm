@@ -724,6 +724,12 @@ pub(crate) fn host_show_desktop() {
     }
 }
 
+/// Whether the desktop is turned on for the default engine, for the shared Docker UI's "Show windows on the
+/// desktop" option. An engine that cannot be read counts as having no desktop.
+pub(crate) fn host_desktop_available() -> bool {
+    load_entry(DEFAULT_VM_NAME).and_then(|entry| docker_settings(&entry)).is_ok_and(|settings| settings.desktop)
+}
+
 /// Show the desktop window of an engine that is running.
 pub(crate) fn show_desktop_window(entry: &VmEntry) -> Result<(), String> {
     match ipc::show_display(&entry.run_state_path(), None)? {

@@ -8,11 +8,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 use super::api::{self, ContainerSpec, PortEntry, PortMap, Proto, SearchResult};
+use super::desktop_access::apply_desktop_access;
 use super::run::{self, RunProgress};
 use super::templates::{self, AppLaunch, AppTemplate, Open, WEB_PORTS};
 
-/// Category headers of the app gallery, in display order.
-pub const CATEGORIES: &[&str] = &["Web", "Programming", "Databases", "Tools", "Linux"];
+/// Category headers of the app gallery, in display order. The desktop apps come first.
+pub const CATEGORIES: &[&str] = &["Desktop", "Web", "Programming", "Databases", "Tools", "Linux"];
 
 /// The apps shown as quick-pick tiles on an empty container list: catalogue id and tile caption.
 pub const QUICK_PICKS: &[(&str, &str)] =
@@ -343,6 +344,9 @@ pub struct ImageDraft {
     pub base: Option<AppLaunch>,
     /// The user has edited a field, so reading the image later does not overwrite it.
     pub touched: bool,
+    /// Show the container's windows on the MyVM desktop. The container then gets the desktop's socket,
+    /// environment and shared memory (see [`apply_desktop_access`]). The caller sets it when the desktop is on.
+    pub desktop: bool,
 }
 
 impl ImageDraft {
@@ -350,7 +354,16 @@ impl ImageDraft {
     pub fn pending(image: &str) -> Self {
         let image = image.trim().to_owned();
         let name = format!("myvm-{}", templates::name_stem(&image));
-        Self { image, name, ports: Vec::new(), env: Vec::new(), keep_running: false, base: None, touched: false }
+        Self {
+            image,
+            name,
+            ports: Vec::new(),
+            env: Vec::new(),
+            keep_running: false,
+            base: None,
+            touched: false,
+            desktop: false,
+        }
     }
 
     /// Fold in the defaults from reading the image (see [`templates::custom_spec`]). Fields the user
@@ -410,6 +423,9 @@ impl ImageDraft {
         container.labels.insert(LABEL_TITLE.to_owned(), image.to_owned());
         container.labels.insert(LABEL_OPEN.to_owned(), launch.open.to_label());
         launch.hint = None;
+        if self.desktop {
+            apply_desktop_access(&mut launch.container, true);
+        }
         Ok(launch)
     }
 }
@@ -755,6 +771,32 @@ mod tests {
     }
 
     #[test]
+    fn the_desktop_flag_gives_a_draft_the_desktop_access_and_only_then() {
+        use crate::desktop_access::{APP_RUN_DIR, APP_SHM_BYTES, APP_XDG_RUNTIME_DIR, LABEL_DESKTOP, RUN_VOLUME};
+
+        let info = ImageInfo { exposed_ports: vec![(80, P::Tcp)], ..Default::default() };
+        let mut draft = ImageDraft::pending("nginx:alpine");
+        assert!(!draft.desktop, "the flag is off until the caller turns it on");
+        draft.apply_detection(templates::custom_spec("nginx:alpine", &info, &Taken::default()));
+
+        let off = draft.to_launch().unwrap();
+        assert!(!off.container.labels.contains_key(LABEL_DESKTOP));
+        assert!(off.container.volumes.iter().all(|(_, target)| target != APP_RUN_DIR));
+        assert!(off.container.env.iter().all(|e| !e.starts_with("XDG_RUNTIME_DIR=")));
+        assert_eq!(off.container.shm_size, None);
+
+        draft.desktop = true;
+        let on = draft.to_launch().unwrap();
+        assert_eq!(on.container.labels.get(LABEL_DESKTOP).map(String::as_str), Some("1"));
+        assert!(on.container.volumes.contains(&(RUN_VOLUME.to_owned(), APP_RUN_DIR.to_owned())));
+        assert!(on.container.env.contains(&format!("XDG_RUNTIME_DIR={APP_XDG_RUNTIME_DIR}")));
+        assert_eq!(on.container.shm_size, Some(APP_SHM_BYTES));
+        assert_eq!(on.open, off.open, "the open action stays the image's own");
+        assert_eq!(on.container.image, off.container.image);
+        assert_eq!(on.container.ports, off.container.ports);
+    }
+
+    #[test]
     fn a_draft_with_no_ports_and_a_shell_keeps_running() {
         let mut draft = ImageDraft::pending("python:3-alpine");
         draft.apply_detection(templates::custom_spec("python:3-alpine", &shell_info(), &Taken::default()));
@@ -866,6 +908,7 @@ mod tests {
             assert!(templates::find(id).is_some(), "quick pick {id} is not in the catalogue");
         }
         assert_eq!(QUICK_PICKS.len(), 4);
+        assert_eq!(CATEGORIES[0], "Desktop", "the desktop apps come first in the gallery");
     }
 
     #[test]

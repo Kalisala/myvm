@@ -1712,6 +1712,7 @@ pub fn run_manager(vms_dir: Option<PathBuf>) -> Result<(), String> {
         open_shell: crate::docker::shell::launch_shell_window,
         prepare_desktop: crate::docker::host_prepare_desktop,
         show_desktop: crate::docker::host_show_desktop,
+        desktop_available: crate::docker::host_desktop_available,
     });
     eframe::run_native(
         "MyVM Manager",

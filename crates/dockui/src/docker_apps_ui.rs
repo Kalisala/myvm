@@ -266,6 +266,7 @@ pub struct AppsUi {
 
 fn category_icon(category: &str) -> Icon {
     match category {
+        "Desktop" => Icon::Monitor,
         "Web" => Icon::Globe,
         "Programming" => Icon::Code,
         "Databases" => Icon::Database,
@@ -759,8 +760,18 @@ impl AppsUi {
                 Ok(launch) => {
                     self.image_error = None;
                     let title = draft.image.trim().to_owned();
+                    let on_desktop = draft.desktop;
                     let task = Task::spawn(ctx, move |progress| {
+                        if on_desktop {
+                            // The windows draw on the desktop, so it must be up before the container starts.
+                            progress(RunProgress::Info("Preparing the desktop".to_owned()));
+                            host::prepare_desktop(port)?;
+                        }
                         let result = run::run_app(port, &launch, progress)?;
+                        // `run_app` returns once the container runs, so a failed start shows no window.
+                        if on_desktop {
+                            host::show_desktop();
+                        }
                         Ok(RunOutcome { result, secret: None, kept: None })
                     });
                     self.start_run(title, task);
@@ -842,7 +853,10 @@ impl AppsUi {
     /// Select an image for configuration, optionally starting `DetectImage` when the engine is ready.
     fn select_image(&mut self, ctx: &egui::Context, image: &str, detect_now: bool) -> Option<AppsRequest> {
         let trimmed = image.trim().to_owned();
-        self.draft = Some(ImageDraft::pending(&trimmed));
+        let mut draft = ImageDraft::pending(&trimmed);
+        // Windows of an image show on the desktop by default, whenever the desktop is available.
+        draft.desktop = host::desktop_available();
+        self.draft = Some(draft);
         self.image_error = None;
         self.detect = None;
         self.tags_repo = None;
@@ -1783,6 +1797,9 @@ impl AppsUi {
                     ),
                 )
                 .changed();
+            if host::desktop_available() {
+                touched |= ui.checkbox(&mut draft.desktop, i18n::desktop_show_windows_label(l)).changed();
+            }
             draft.touched |= touched;
 
             ui.add_space(8.0);

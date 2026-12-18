@@ -113,7 +113,7 @@ pub struct AppTemplate {
     pub title: &'static str,
     /// One friendly sentence.
     pub description: &'static str,
-    /// One of "Web", "Programming", "Databases", "Tools", "Linux".
+    /// One of "Desktop", "Web", "Programming", "Databases", "Tools", "Linux" (the gallery's `CATEGORIES`).
     pub category: &'static str,
     /// Image reference with a tag, such as `nginx:alpine`.
     pub image: &'static str,
@@ -142,8 +142,143 @@ pub struct AppTemplate {
 const PASSWORD_PROMPT: EnvVar =
     EnvVar { name: "", default: "", prompt: Some("Password"), secret: true, random: true };
 
-/// The curated apps, in the order the UI shows them.
+/// The curated apps, in the order the UI shows them. The apps of one category are kept together: the
+/// gallery starts a new header at each change of category. The desktop apps come first.
 pub const CATALOGUE: &[AppTemplate] = &[
+    AppTemplate {
+        id: "firefox",
+        title: "Firefox",
+        description: "A web browser in a window on the MyVM desktop.",
+        category: "Desktop",
+        image: "alpine:3.25",
+        ports: &[],
+        env: &[],
+        cmd: None,
+        volumes: &[("profile", "/home/app")],
+        binds: &[],
+        open: OpenSpec::Desktop { cmd: &["firefox"] },
+        tty: false,
+        open_stdin: false,
+        approx_download_mb: 110,
+        gui: Some(GuiSpec { packages: &["firefox", "font-noto-cjk"], x11: false }),
+        connection_hint: None,
+    },
+    AppTemplate {
+        id: "chromium",
+        title: "Chromium",
+        description: "The Chromium web browser, in a window on the MyVM desktop.",
+        category: "Desktop",
+        image: "alpine:3.25",
+        ports: &[],
+        env: &[],
+        cmd: None,
+        volumes: &[("profile", "/home/app")],
+        binds: &[],
+        // The container runs as root, and Chromium refuses to start as root with its sandbox on.
+        open: OpenSpec::Desktop {
+            cmd: &["chromium", "--no-sandbox", "--ozone-platform=wayland", "--disable-gpu"],
+        },
+        tty: false,
+        open_stdin: false,
+        approx_download_mb: 150,
+        gui: Some(GuiSpec { packages: &["chromium", "font-noto-cjk"], x11: false }),
+        connection_hint: None,
+    },
+    AppTemplate {
+        id: "gimp",
+        title: "GIMP image editor",
+        description: "A photo and image editor, in a window on the MyVM desktop.",
+        category: "Desktop",
+        image: "alpine:3.25",
+        ports: &[],
+        env: &[],
+        cmd: None,
+        volumes: &[("profile", "/home/app")],
+        binds: &[],
+        open: OpenSpec::Desktop { cmd: &["gimp"] },
+        tty: false,
+        open_stdin: false,
+        approx_download_mb: 250,
+        gui: Some(GuiSpec { packages: &["gimp", "font-noto-cjk"], x11: false }),
+        connection_hint: None,
+    },
+    AppTemplate {
+        id: "libreoffice",
+        title: "LibreOffice",
+        description: "Writer, Calc and Impress for documents, spreadsheets and slides, in a window on the MyVM desktop.",
+        category: "Desktop",
+        image: "alpine:3.25",
+        ports: &[],
+        env: &[],
+        cmd: None,
+        volumes: &[("profile", "/home/app")],
+        binds: &[],
+        // `soffice` is LibreOffice's own launcher; with no file it opens the Start Center, where the three
+        // programs are chosen. I believe Alpine's libreoffice packages install /usr/bin/soffice. Not verified.
+        open: OpenSpec::Desktop { cmd: &["soffice"] },
+        tty: false,
+        open_stdin: false,
+        approx_download_mb: 350,
+        gui: Some(GuiSpec {
+            packages: &["libreoffice-writer", "libreoffice-calc", "libreoffice-impress", "font-noto-cjk"],
+            x11: false,
+        }),
+        connection_hint: None,
+    },
+    AppTemplate {
+        id: "vlc",
+        title: "VLC media player",
+        description: "A media player for videos and music, in a window on the MyVM desktop.",
+        category: "Desktop",
+        image: "alpine:3.25",
+        ports: &[],
+        env: &[],
+        cmd: None,
+        volumes: &[("profile", "/home/app")],
+        binds: &[],
+        open: OpenSpec::Desktop { cmd: &["vlc"] },
+        tty: false,
+        open_stdin: false,
+        approx_download_mb: 120,
+        gui: Some(GuiSpec { packages: &["vlc", "font-noto-cjk"], x11: false }),
+        connection_hint: None,
+    },
+    AppTemplate {
+        id: "mousepad",
+        title: "Mousepad text editor",
+        description: "A simple text editor, in a window on the MyVM desktop.",
+        category: "Desktop",
+        image: "alpine:3.25",
+        ports: &[],
+        env: &[],
+        cmd: None,
+        volumes: &[("profile", "/home/app")],
+        binds: &[],
+        open: OpenSpec::Desktop { cmd: &["mousepad"] },
+        tty: false,
+        open_stdin: false,
+        approx_download_mb: 30,
+        gui: Some(GuiSpec { packages: &["mousepad", "font-noto-cjk"], x11: false }),
+        connection_hint: None,
+    },
+    AppTemplate {
+        id: "pcmanfm",
+        title: "PCManFM file manager",
+        description: "A file manager, in a window on the MyVM desktop.",
+        category: "Desktop",
+        image: "alpine:3.25",
+        ports: &[],
+        env: &[],
+        cmd: None,
+        volumes: &[("profile", "/home/app")],
+        binds: &[],
+        open: OpenSpec::Desktop { cmd: &["pcmanfm"] },
+        tty: false,
+        open_stdin: false,
+        approx_download_mb: 30,
+        gui: Some(GuiSpec { packages: &["pcmanfm", "font-noto-cjk"], x11: false }),
+        connection_hint: None,
+    },
     AppTemplate {
         id: "nginx",
         title: "Web server (nginx)",
@@ -716,7 +851,11 @@ mod tests {
         for t in CATALOGUE {
             assert!(ids.insert(t.id), "duplicate id {}", t.id);
             assert!(!t.title.is_empty() && !t.description.is_empty(), "{} needs text", t.id);
-            assert!(["Web", "Programming", "Databases", "Tools", "Linux"].contains(&t.category), "{}: category", t.id);
+            assert!(
+                ["Desktop", "Web", "Programming", "Databases", "Tools", "Linux"].contains(&t.category),
+                "{}: category",
+                t.id
+            );
             assert!(t.image.contains(':'), "{}: image needs a tag", t.id);
             for (container, host) in t.ports {
                 assert!(*container > 0 && *host > 0, "{}: ports must be non-zero", t.id);
@@ -740,6 +879,31 @@ mod tests {
             assert!(find(t.id).is_some());
         }
         assert!(CATALOGUE.len() >= 10);
+    }
+
+    #[test]
+    fn desktop_apps_are_consistent_and_come_first() {
+        let desktop: Vec<&AppTemplate> = CATALOGUE.iter().filter(|t| t.category == "Desktop").collect();
+        assert_eq!(desktop.len(), 7, "the desktop apps: firefox, chromium, gimp, libreoffice, vlc, mousepad, pcmanfm");
+        let block = CATALOGUE.iter().take_while(|t| t.category == "Desktop").count();
+        assert_eq!(block, desktop.len(), "the desktop apps are one block at the start of the catalogue");
+        for t in &desktop {
+            assert!(t.gui.is_some(), "{}: a desktop app is a GUI app", t.id);
+        }
+        for t in CATALOGUE.iter().filter(|t| t.gui.is_some()) {
+            assert_eq!(t.category, "Desktop", "{}: a GUI app is in the Desktop category", t.id);
+            let Some(gui) = t.gui else { unreachable!() };
+            match t.open {
+                OpenSpec::Desktop { cmd } => {
+                    assert!(!cmd.is_empty() && cmd.iter().all(|word| !word.is_empty()), "{}: a command to run", t.id);
+                }
+                _ => panic!("{}: a GUI app opens on the desktop", t.id),
+            }
+            assert!(!gui.packages.is_empty(), "{}: a GUI app installs packages", t.id);
+            let unique: HashSet<&str> = gui.packages.iter().copied().collect();
+            assert_eq!(unique.len(), gui.packages.len(), "{}: a package is listed twice", t.id);
+            assert!(t.ports.is_empty(), "{}: a desktop app publishes no port", t.id);
+        }
     }
 
     #[test]
