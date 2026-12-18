@@ -5,7 +5,9 @@ person run containers without a terminal, but every app is still a web page or a
 half gives containers a **graphical desktop** on Windows: GUI apps open as windows, and an image
 that only has a shell (`ubuntu`, `python`, `node`) can still be used graphically.
 
-Status: **plan, nothing implemented.** Written 2026-12-18 on `docker-apps` (HEAD 5f4ce7a).
+Status: **phase 0 (spike) done 2026-12-18, go for the container design.** Phases 1 to 5 are not
+started. Plan written on `docker-apps`; spike run on `docker-desktop` (from 0.2.2). Results are in
+section 10; the spike's working files are in `docs/p0-desktop-spike/`.
 
 ## 1. Goals and non-goals
 
@@ -179,7 +181,7 @@ Each phase ends with something a person can use and with all checks green
 is exploratory, so the primary session does it; phases 1 to 5 are implementation briefs for
 Haiku 5.5 high subagents (see the delegation memory), one per bullet group.
 
-### Phase 0. Spike: prove a desktop on Bochs (about 1 day, no product code merged)
+### Phase 0. Spike: prove a desktop on Bochs (done, see section 10)
 
 By hand on the live engine, with `myvm run docker --gui` (the existing flag) and a throwaway
 script.
@@ -211,6 +213,16 @@ worked, measured numbers for section 6, and the answer to R2.
 - Manager: Docker panel gains a **Desktop** card (status, Open desktop, Settings: size,
   start with the engine, X11 compatibility). CLI: `myvm docker desktop enable|disable|open|status`.
   Tray entry "Open desktop".
+- Productise the spike files in `docs/p0-desktop-spike/` (entrypoint, poller, Dockerfile) and
+  slim the image from 567 MB: the pixman compositor probably needs neither the Mesa gallium
+  drivers nor LLVM (189 MB). Keep `xwayland`, `seatd`, `eudev`, `kmod`, `labwc`, `foot`,
+  `wlr-randr`, `grim`, `lswt`.
+- Fix the window lifecycle gaps the spike found: the window and process now outlive a guest
+  power-off (`boot_gui` waits for the event loop), and closing the window stops the VM. For the
+  engine the window must close when the VM stops, and closing it must only hide it.
+- Quiet the mouse-stall watchdog when no guest process has the tablet open. It logged a
+  55 s "stall" (injected 244, consumed 1) on an idle guest that simply had nothing reading
+  `/dev/input`.
 - Tests: spec/Dockerfile generators; the IPC request round trip; a state-machine test for the
   card (engine off, desktop off, building, ready, failed); window hide/show unit test through a
   fake `DisplaySource`.
@@ -297,9 +309,9 @@ manager, and drag-and-drop file copy through the archive endpoint.
 
 | # | Risk | Mitigation |
 |---|---|---|
-| R1 | Compositor cannot become DRM master from a container (VT, seat, permissions) | Spike first; fallback A (OpenRC service) with the same contract |
-| R2 | The guest does not follow window resizes: bochs polls connectors but may not reread EDID | Poller writing `status=detect` plus `wlr-randr --custom-mode`, then the phase-4 agent. Worst case: fixed size with scale-to-fit |
-| R3 | Absolute pointer through libinput/wlroots maps wrongly on multi-output or scaled setups | Single output only; check in the spike |
+| R1 | Compositor cannot become DRM master from a container (VT, seat, permissions) | **Resolved (phase 0).** labwc + `seatd` in a privileged container works. No fallback needed |
+| R2 | The guest does not follow window resizes | **Resolved (phase 0).** The kernel re-reads the new EDID on `detect`; a 250 ms poller applies it with `wlr-randr --custom-mode`. The phase-4 agent can replace the poller with a push |
+| R3 | Absolute pointer through libinput/wlroots maps wrongly | **Resolved for one output.** The tablet maps 1:1 (500/1280 px reported as 39.06 %). Scaled (HiDPI) setups still need a check in phase 3 |
 | R4 | Software rendering is slow for video and WebGL | Documented limitation; llvmpipe thread count tied to vCPUs; virtio-gpu 2D later |
 | R5 | RAM pressure (4 GiB default) | Raise suggestion to 6 GiB with the desktop on; show guest memory in the card |
 | R6 | CJK input does not work through scancodes | Guest IME add-on (phase 3); fonts bundled with the desktop image |
@@ -334,3 +346,83 @@ Defaults chosen here; the first three are worth a conscious yes or no:
   failed, so the proof of drawing must come from the guest or the framebuffer, not from a desktop
   screenshot.
 - Update README.md (Docker section) and this document's status block at the end of each phase.
+
+## 10. Phase 0 results (2026-12-18)
+
+Run on the dev host (WHPX) with the 0.2.2 release build, `myvm run docker --gui`, the existing
+engine VM (Alpine 3.25, kernel 7.3.9-virt, 4 GiB, 2 vCPUs). Files: `docs/p0-desktop-spike/`.
+
+**Verdict: go.** A labwc desktop in a privileged container draws on the Bochs display, takes
+keyboard and pointer input from the host window, follows window resizes, hosts Wayland and X11
+containers (including Firefox with Traditional Chinese, Japanese and Korean text), and stays far
+inside the latency budget. The native OpenRC fallback (3.2 option A) is not needed.
+
+### What worked
+
+| Check | Result |
+|---|---|
+| Compositor | `labwc` 0.20.3, `WLR_RENDERER=pixman`, DRM master on `Virtual-1` through a `seatd` VT-bound seat, all inside `--privileged` with `/lib/modules` mounted read-only |
+| Display | 1280x800 chosen from the EDID at start; `wlr-randr` lists the Bochs modes |
+| Input | libinput sees the USB tablet (absolute pointer), the AT keyboard, the PS/2 mouse and the power button. Posting window messages to the MyVM window delivered a click and the text `echo hello from host` into `foot`; the tablet reported 39.06 % / 37.50 % for a click at 500,300 in a 1280x800 window |
+| Resize | Window resized to 1100x700, 900x620, 1280x820 and 1000x700 (outer): the kernel re-read the EDID on `echo detect > .../status` and `wlr-randr --custom-mode` made the guest fill the new client area 1:1 (1084x661, 884x581, 1264x781, 984x661). The 250 ms poller in `poller.sh` does this unattended |
+| Container clients | A separate container, uid 1000, with the socket volume mounted, drew a `foot` window with `中文 繁體 測試 日本語` |
+| Firefox | Alpine `firefox` image, uid 1000, `--shm-size=1g`: first window about 12 s after `docker start` (warm image), full UI and a local page with CJK text and a CSS gradient rendered correctly |
+| X11 | `xterm` from another non-root container showed up as a toplevel through Xwayland (`lswt` lists it) |
+| Proof of drawing | `grim` screenshots from inside the guest and `PrintWindow` of the host window both showed the desktop. Neither needs the window to be on top |
+
+### Measured
+
+| Metric | Result | Budget |
+|---|---|---|
+| Input to photon, idle desktop | 2.7 to 3.3 ms, p95 13.2 to 13.8 ms | under 25 ms |
+| Input to photon, full-window scrolling terminal | 4.6 ms, p95 13.2 ms, 60 FPS, frame 16.3 ms | under 25 ms, steady 60 fps |
+| Host CPU, desktop idle | 5.5 to 7.3 % of one core (window open) | under 5 %, see open items |
+| Host CPU, scrolling load | about 250 % of one core (two vCPUs painting in software plus the render thread) | none |
+| Extra guest RAM, idle desktop | about 25 to 30 MB (container 25 MB; guest used 175 MB before, 198 MB after) | under 300 MB |
+| Firefox | +about 630 MB guest RAM (container 654 MiB), 862 MB used of 3920 MB with the desktop | n/a |
+| Desktop image | 567 MB as built in the spike (Mesa and LLVM still to trim) | slim in phase 1 |
+| Firefox + noto-cjk app image | 1.17 GB, built in 2 min 15 s | n/a |
+
+### Gotchas to build in
+
+1. **libseat `builtin` is missing in Alpine.** Run the `seatd` daemon and set `LIBSEAT_BACKEND=seatd`.
+2. **The Wayland socket is mode 755.** A non-root client in another container fails with "failed to
+   connect to wayland; no compositor running?". `chmod 666` the socket after the compositor starts
+   (verified: uid 1000 then connects).
+3. **Xwayland drops X access control on every restart**, so `xhost +local:` does not stick. Wrap
+   Xwayland (`WLR_XWAYLAND=/usr/local/bin/xwayland-ac`, `exec Xwayland "$@" -ac`), and `chmod 666`
+   `X0`. X11 stays opt-in per container (3.4).
+4. **Mount the shared volumes at the same path in both containers**: the Wayland dir (set
+   `XDG_RUNTIME_DIR` to its path in the app) and `/tmp/.X11-unix`.
+5. **Kernel modules** load with `modprobe` against the bind-mounted `/lib/modules`; `usbhid` and
+   `hid-generic` already auto-load at boot (dmesg shows `hid-generic` bound to "MyVM USB Tablet").
+6. **Firefox needs `--shm-size=1g`** and its own profile directory; the unencoded `data:` URL I
+   tried first rendered a blank page, a real file rendered fine, so test with files.
+7. **Do not poll `grim`.** One capture took 11 s while Firefox loaded both vCPUs. Use `lswt`
+   (`wlr-foreign-toplevel`) for cheap window lists and time-to-first-window checks.
+8. **Piping from PowerShell sends CRLF** into `docker exec ... sh -s` and breaks scripts. The
+   product code builds scripts and specs as strings with `\n` and passes them through the API.
+9. The window and process **stay open after a guest power-off** (`boot_gui` runs the event loop
+   until the window closes), and **closing the window stops the VM**. A silent exit during the
+   spike was most likely someone closing the window: GUI mode reports a `Requested` stop as a
+   success without printing anything. Both are phase 1 work (3.3).
+10. The mouse-stall watchdog logs a long "stall" when the guest has not opened `/dev/input`.
+    Harmless but noisy; quiet it (phase 1).
+11. `wgpu_hal::vulkan` logs "Unrecognized present mode" about every 12 s. Cosmetic.
+
+### Changes to the plan
+
+- 3.2: **container design confirmed**; option A dropped.
+- R1, R2, R3 resolved (section 7). Poller first, agent later for R2.
+- Phase 1 gains the image slimming, the window lifecycle fix and the watchdog change (section 4).
+- Budgets: heavy apps get 15 s to first window instead of 5 s; "idle under 5 %" needs a headless
+  baseline (below) before it is enforced.
+
+### Still open for later phases
+
+- Host CPU baseline of the engine with **no** window attached, to see what the desktop really costs
+  (the 14.1 % fbcon-only reading right after stopping the container was noisy).
+- HiDPI scale, scale-to-fit, fullscreen.
+- Whether the `gles2` renderer on llvmpipe beats pixman for heavy apps; GL for WebGL in app images.
+- Exact resize latency (busybox `date` has no nanoseconds; log from the poller with `/proc/uptime`).
+- Clipboard, audio, drag-and-drop, guest IME (phases 3 to 5).
