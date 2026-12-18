@@ -7,6 +7,7 @@
 //! platform actions the UI needs, opening a URL and opening a terminal, come from the host through
 //! [`host`].
 
+pub mod container_editor;
 pub mod docker_apps_ui;
 pub mod host;
 pub mod i18n;

@@ -12,7 +12,13 @@ use std::sync::Arc;
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, Id};
 use serde::{Deserialize, Serialize};
 
+use dockerkit::api::Proto;
 use dockerkit::desktop_ui_state::{CardStatus, Hint, OpenLabel};
+use dockerkit::edit::{
+    CommandChange, CommandField, DiffItem, FormField, PortRow, ProblemKind, RestartChoice, VolumeKind, VolumeRow,
+};
+use dockerkit::editor_state::LossWarning;
+use dockerkit::recreate::RecreateStep;
 use dockerkit::state::EngineView;
 use dockerkit::templates::{AppTemplate, OpenSpec};
 use dockerkit::ui_state::RunStage;
@@ -436,6 +442,182 @@ pub fn relative_age(l: Locale, secs: u64) -> String {
     }
 }
 
+// ----- container editor --------------------------------------------------------------------------
+
+/// The text of a form problem (see [`ProblemKind`]). English is the engine's own text.
+pub fn problem_text(l: Locale, kind: &ProblemKind) -> String {
+    if l == Locale::EnUs {
+        return kind.english();
+    }
+    match kind {
+        ProblemKind::NameEmpty => "請輸入容器名稱".to_owned(),
+        ProblemKind::NameInvalid => "請使用 2 個以上的字母、數字、「_」「-」或「.」，並以字母或數字開頭".to_owned(),
+        ProblemKind::NameTaken(name) => format!("已有名為 {name} 的容器"),
+        ProblemKind::ImageEmpty => "請輸入映像檔".to_owned(),
+        ProblemKind::ImageInvalid => "映像檔名稱無效".to_owned(),
+        ProblemKind::EnvNameInvalid => "變數名稱不可為空，也不可包含「=」或空白".to_owned(),
+        ProblemKind::EnvNameRepeated(name) => format!("變數 {name} 設定了兩次"),
+        ProblemKind::PortContainerRange => "容器連接埠必須介於 1 到 65535 之間".to_owned(),
+        ProblemKind::PortHostRange => "主機連接埠必須介於 1 到 65535 之間".to_owned(),
+        ProblemKind::PortHostUsedByOther(port) => format!("主機連接埠 {port} 已被其他容器使用"),
+        ProblemKind::PortHostRepeated(port) => format!("主機連接埠 {port} 已被另一列使用"),
+        ProblemKind::VolumeTargetNotAbsolute => "容器內的路徑必須以 / 開頭".to_owned(),
+        ProblemKind::VolumeTargetRepeated(target) => format!("{target} 已經掛載"),
+        ProblemKind::VolumeNameInvalid => "磁碟區名稱無效".to_owned(),
+        ProblemKind::VolumeHostPathNotAbsolute => "主機路徑必須是絕對路徑（以 / 開頭）".to_owned(),
+        ProblemKind::CommandUnclosedQuote => "引號沒有關閉".to_owned(),
+        ProblemKind::CommandTrailingBackslash => "文字結尾不可以是反斜線".to_owned(),
+    }
+}
+
+/// The name of the row or field a problem is about, such as `Environment, row 2`.
+pub fn field_label(l: Locale, field: &FormField) -> String {
+    match (l, field) {
+        (_, FormField::Name) => l.pick("Name", "名稱").to_owned(),
+        (_, FormField::Image) => l.pick("Image", "映像檔").to_owned(),
+        (_, FormField::Entrypoint) => l.pick("Entrypoint", "進入點").to_owned(),
+        (_, FormField::Command) => l.pick("Command", "指令").to_owned(),
+        (Locale::EnUs, FormField::Env(row)) => format!("Environment, row {}", row + 1),
+        (Locale::ZhTw, FormField::Env(row)) => format!("環境變數第 {} 列", row + 1),
+        (Locale::EnUs, FormField::Port(row)) => format!("Ports, row {}", row + 1),
+        (Locale::ZhTw, FormField::Port(row)) => format!("連接埠第 {} 列", row + 1),
+        (Locale::EnUs, FormField::Volume(row)) => format!("Volumes, row {}", row + 1),
+        (Locale::ZhTw, FormField::Volume(row)) => format!("磁碟區第 {} 列", row + 1),
+    }
+}
+
+/// The name of a restart policy choice.
+pub fn restart_label(l: Locale, choice: RestartChoice) -> &'static str {
+    match choice {
+        RestartChoice::No => l.pick("No", "否"),
+        RestartChoice::UnlessStopped => l.pick("Unless stopped", "除非手動停止"),
+        RestartChoice::Always => l.pick("Always", "總是"),
+        RestartChoice::OnFailure => l.pick("On failure", "失敗時"),
+    }
+}
+
+/// One change of the confirm step. English is the engine's own line (see [`DiffItem::english`]).
+pub fn diff_text(l: Locale, item: &DiffItem) -> String {
+    if l == Locale::EnUs {
+        return item.english();
+    }
+    match item {
+        DiffItem::Name { from, to } => format!("名稱：{from} → {to}"),
+        DiffItem::Image { from, to } => format!("映像檔：{from} → {to}"),
+        DiffItem::Environment { added, removed, changed } => {
+            let parts: Vec<String> = added
+                .iter()
+                .map(|n| format!("+{n}"))
+                .chain(removed.iter().map(|n| format!("-{n}")))
+                .chain(changed.iter().map(|n| format!("~{n}")))
+                .collect();
+            format!("環境變數：{}", parts.join("、"))
+        }
+        DiffItem::Command { field, change } => {
+            let label = match field {
+                CommandField::Entrypoint => "進入點",
+                CommandField::Command => "指令",
+            };
+            let what = match change {
+                CommandChange::Overridden => "已覆寫",
+                CommandChange::BackToImageDefault => "已恢復為映像檔的預設值",
+                CommandChange::Changed => "已變更",
+            };
+            format!("{label}：{what}")
+        }
+        DiffItem::PortAdded(port) => format!("已新增連接埠 {}", port_text_zh(port)),
+        DiffItem::PortRemoved(port) => format!("已移除連接埠 {}", port_text_zh(port)),
+        DiffItem::VolumeAdded(volume) => format!("已新增{}", volume_text_zh(volume)),
+        DiffItem::VolumeRemoved(volume) => format!("已移除{}", volume_text_zh(volume)),
+        DiffItem::Tty { from, to } => format!("終端機 (TTY)：{} → {}", yes_no_zh(*from), yes_no_zh(*to)),
+        DiffItem::OpenStdin { from, to } => format!("保持標準輸入開啟：{} → {}", yes_no_zh(*from), yes_no_zh(*to)),
+        DiffItem::Restart { from, to } => {
+            format!("重新啟動原則：{} → {}", restart_label(l, *from), restart_label(l, *to))
+        }
+        DiffItem::Privileged { from, to } => format!("特權模式：{} → {}", yes_no_zh(*from), yes_no_zh(*to)),
+        DiffItem::Network { from, to } => format!("網路：{from} → {to}"),
+        DiffItem::LabelAdded(key) => format!("已新增標籤 {key}"),
+        DiffItem::LabelRemoved(key) => format!("已移除標籤 {key}"),
+        DiffItem::SharedMemory { from, to } => format!("共享記憶體：{} → {}", shm_text_zh(*from), shm_text_zh(*to)),
+    }
+}
+
+fn port_text_zh(port: &PortRow) -> String {
+    let host = port.host.map_or_else(|| "隨機".to_owned(), |h| h.to_string());
+    let proto = if port.proto == Proto::Udp { "/udp" } else { "" };
+    let address = if port.host_ip.is_empty() || port.host_ip == "0.0.0.0" {
+        String::new()
+    } else {
+        format!("，綁定 {}", port.host_ip)
+    };
+    format!("{host} → {}{proto}{address}", port.container)
+}
+
+fn volume_text_zh(volume: &VolumeRow) -> String {
+    let kind = match volume.kind {
+        VolumeKind::Named => "具名磁碟區",
+        VolumeKind::Bind => "綁定掛載",
+    };
+    let read_only = if volume.read_only { "（唯讀）" } else { "" };
+    format!("{kind} {} → {}{read_only}", volume.source, volume.target)
+}
+
+fn yes_no_zh(flag: bool) -> &'static str {
+    if flag { "是" } else { "否" }
+}
+
+fn shm_text_zh(bytes: Option<u64>) -> String {
+    match bytes {
+        None => "預設".to_owned(),
+        Some(b) if b % (1 << 30) == 0 => format!("{} GiB", b >> 30),
+        Some(b) if b % (1 << 20) == 0 => format!("{} MiB", b >> 20),
+        Some(b) => format!("{b} 位元組"),
+    }
+}
+
+/// The warning before a recreate: what the user would lose.
+pub fn loss_warning_text(l: Locale, warning: &LossWarning) -> String {
+    match warning {
+        LossWarning::ChangedFiles { count } => changed_files_text(l, *count),
+        LossWarning::AnonymousVolumes { paths } => anonymous_volumes_text(l, paths),
+        LossWarning::ChangedFilesAndAnonymousVolumes { count, paths } => {
+            format!("{} {}", changed_files_text(l, *count), anonymous_volumes_text(l, paths))
+        }
+    }
+}
+
+fn changed_files_text(l: Locale, count: usize) -> String {
+    match l {
+        Locale::EnUs if count == 1 => "1 file changed inside this container will be lost.".to_owned(),
+        Locale::EnUs => format!("{count} files changed inside this container will be lost."),
+        Locale::ZhTw => format!("容器內有 {count} 個檔案被變更，這些變更將會遺失。"),
+    }
+}
+
+fn anonymous_volumes_text(l: Locale, paths: &[String]) -> String {
+    let list = paths.join(", ");
+    match l {
+        Locale::EnUs => format!(
+            "The data in these anonymous volumes stays with the old container and is not attached to the new one: {list}."
+        ),
+        Locale::ZhTw => format!("這些匿名磁碟區的資料會留在舊容器，不會接到新容器：{list}。"),
+    }
+}
+
+/// The name of a recreate step, as the window lists it.
+pub fn recreate_step_label(l: Locale, step: RecreateStep) -> &'static str {
+    match step {
+        RecreateStep::Stopping => l.pick("Stopping the container", "正在停止容器"),
+        RecreateStep::Renaming => l.pick("Setting the old container aside", "正在將舊容器改名備用"),
+        RecreateStep::Creating => l.pick("Creating the new container", "正在建立新容器"),
+        RecreateStep::Starting => l.pick("Starting the new container", "正在啟動新容器"),
+        RecreateStep::WaitingRunning => l.pick("Waiting for the new container to run", "等待新容器執行"),
+        RecreateStep::RemovingOld => l.pick("Removing the old container", "正在移除舊容器"),
+        RecreateStep::RollingBack => l.pick("Putting the old container back", "正在還原舊容器"),
+        RecreateStep::Done => l.pick("Done", "完成"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,5 +715,149 @@ mod tests {
                 assert!(w > 80.0, "expected rendered zh-TW text width > 80px, got {w}");
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod editor_text_tests {
+    use super::*;
+    use dockerkit::api::Proto;
+    use dockerkit::edit::{CommandChange, CommandField, DiffItem, FormField, PortRow, ProblemKind, RestartChoice, VolumeKind, VolumeRow};
+    use dockerkit::editor_state::LossWarning;
+    use dockerkit::recreate::RecreateStep;
+
+    #[test]
+    fn every_problem_kind_has_a_zh_tw_text() {
+        let kinds = [
+            ProblemKind::NameEmpty,
+            ProblemKind::NameInvalid,
+            ProblemKind::NameTaken("db".into()),
+            ProblemKind::ImageEmpty,
+            ProblemKind::ImageInvalid,
+            ProblemKind::EnvNameInvalid,
+            ProblemKind::EnvNameRepeated("KEY".into()),
+            ProblemKind::PortContainerRange,
+            ProblemKind::PortHostRange,
+            ProblemKind::PortHostUsedByOther(9000),
+            ProblemKind::PortHostRepeated(9000),
+            ProblemKind::VolumeTargetNotAbsolute,
+            ProblemKind::VolumeTargetRepeated("/x".into()),
+            ProblemKind::VolumeNameInvalid,
+            ProblemKind::VolumeHostPathNotAbsolute,
+            ProblemKind::CommandUnclosedQuote,
+            ProblemKind::CommandTrailingBackslash,
+        ];
+        for kind in &kinds {
+            let (en, zh) = (problem_text(Locale::EnUs, kind), problem_text(Locale::ZhTw, kind));
+            assert_eq!(en, kind.english());
+            assert!(!zh.is_empty(), "{kind:?}");
+            assert_ne!(en, zh, "{kind:?}");
+        }
+        assert_eq!(problem_text(Locale::ZhTw, &ProblemKind::PortHostUsedByOther(9000)), "主機連接埠 9000 已被其他容器使用");
+    }
+
+    #[test]
+    fn every_diff_item_has_a_zh_tw_text() {
+        let port = PortRow { host: None, container: 53, proto: Proto::Udp, host_ip: "127.0.0.1".into() };
+        let volume = VolumeRow { kind: VolumeKind::Bind, source: "/srv/x".into(), target: "/x".into(), read_only: true };
+        let items = [
+            DiffItem::Name { from: "a".into(), to: "b".into() },
+            DiffItem::Image { from: "nginx".into(), to: "redis".into() },
+            DiffItem::Environment { added: vec!["A".into()], removed: vec!["B".into()], changed: vec!["C".into()] },
+            DiffItem::Command { field: CommandField::Entrypoint, change: CommandChange::Overridden },
+            DiffItem::Command { field: CommandField::Command, change: CommandChange::BackToImageDefault },
+            DiffItem::Command { field: CommandField::Command, change: CommandChange::Changed },
+            DiffItem::PortAdded(port.clone()),
+            DiffItem::PortRemoved(port),
+            DiffItem::VolumeAdded(volume.clone()),
+            DiffItem::VolumeRemoved(volume),
+            DiffItem::Tty { from: false, to: true },
+            DiffItem::OpenStdin { from: false, to: true },
+            DiffItem::Restart { from: RestartChoice::No, to: RestartChoice::Always },
+            DiffItem::Privileged { from: false, to: true },
+            DiffItem::Network { from: "bridge".into(), to: "host".into() },
+            DiffItem::LabelAdded("io.myvm.desktop".into()),
+            DiffItem::LabelRemoved("io.myvm.desktop".into()),
+            DiffItem::SharedMemory { from: None, to: Some(1 << 30) },
+        ];
+        for item in &items {
+            let (en, zh) = (diff_text(Locale::EnUs, item), diff_text(Locale::ZhTw, item));
+            assert_eq!(en, item.english());
+            assert_ne!(en, zh, "{item:?}");
+        }
+        assert_eq!(diff_text(Locale::ZhTw, &items[0]), "名稱：a → b");
+        assert_eq!(diff_text(Locale::ZhTw, &items[8]), "已新增綁定掛載 /srv/x → /x（唯讀）");
+    }
+
+    #[test]
+    fn every_loss_warning_reads_in_both_locales() {
+        let paths = vec!["/var/lib/cache".to_owned()];
+        let warnings = [
+            LossWarning::ChangedFiles { count: 1 },
+            LossWarning::ChangedFiles { count: 3 },
+            LossWarning::AnonymousVolumes { paths: paths.clone() },
+            LossWarning::ChangedFilesAndAnonymousVolumes { count: 2, paths },
+        ];
+        for warning in &warnings {
+            let (en, zh) = (loss_warning_text(Locale::EnUs, warning), loss_warning_text(Locale::ZhTw, warning));
+            assert!(en.ends_with('.'), "{en}");
+            assert!(zh.ends_with('。'), "{zh}");
+            assert_ne!(en, zh, "{warning:?}");
+        }
+        assert_eq!(
+            loss_warning_text(Locale::EnUs, &LossWarning::ChangedFiles { count: 1 }),
+            "1 file changed inside this container will be lost."
+        );
+        assert_eq!(
+            loss_warning_text(Locale::EnUs, &LossWarning::ChangedFiles { count: 3 }),
+            "3 files changed inside this container will be lost."
+        );
+        assert_eq!(
+            loss_warning_text(Locale::ZhTw, &LossWarning::ChangedFiles { count: 3 }),
+            "容器內有 3 個檔案被變更，這些變更將會遺失。"
+        );
+    }
+
+    #[test]
+    fn every_recreate_step_has_a_zh_tw_label() {
+        let steps = [
+            RecreateStep::Stopping,
+            RecreateStep::Renaming,
+            RecreateStep::Creating,
+            RecreateStep::Starting,
+            RecreateStep::WaitingRunning,
+            RecreateStep::RemovingOld,
+            RecreateStep::RollingBack,
+            RecreateStep::Done,
+        ];
+        for step in steps {
+            assert_ne!(recreate_step_label(Locale::EnUs, step), recreate_step_label(Locale::ZhTw, step), "{step:?}");
+        }
+        assert_eq!(recreate_step_label(Locale::EnUs, RecreateStep::WaitingRunning), "Waiting for the new container to run");
+    }
+
+    #[test]
+    fn every_form_field_kind_has_a_zh_tw_label() {
+        let fields = [
+            FormField::Name,
+            FormField::Image,
+            FormField::Entrypoint,
+            FormField::Command,
+            FormField::Env(0),
+            FormField::Port(0),
+            FormField::Volume(0),
+        ];
+        for field in &fields {
+            assert_ne!(field_label(Locale::EnUs, field), field_label(Locale::ZhTw, field), "{field:?}");
+        }
+        assert_eq!(field_label(Locale::EnUs, &FormField::Port(1)), "Ports, row 2");
+        assert_eq!(field_label(Locale::ZhTw, &FormField::Env(0)), "環境變數第 1 列");
+    }
+
+    #[test]
+    fn every_restart_choice_has_a_zh_tw_label() {
+        for choice in [RestartChoice::No, RestartChoice::UnlessStopped, RestartChoice::Always, RestartChoice::OnFailure] {
+            assert_ne!(restart_label(Locale::EnUs, choice), restart_label(Locale::ZhTw, choice), "{choice:?}");
+        }
     }
 }

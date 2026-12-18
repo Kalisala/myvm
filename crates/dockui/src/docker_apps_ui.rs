@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke};
 
 use dockerkit::api::{self, ContainerAction, ContainerSummary, ImageSummary};
+use dockerkit::editor_state::is_on_desktop;
 use dockerkit::hub::{
     self, DEFAULT_CATALOG_LIMIT, HubCatalogCache, HubRepo, HubTag, format_compact_count, format_mb, now_unix,
     official_repo_key, short_date,
@@ -27,6 +28,7 @@ use dockerkit::ui_state::{
     SearchDebounce, check_env_rows, check_port_rows, delete_target, image_label, logs_refresh_due, resolve_open,
     size_mib,
 };
+use crate::container_editor::ContainerEditor;
 use crate::host;
 use crate::i18n::{self, Locale};
 use crate::icons::{self, Icon};
@@ -42,12 +44,12 @@ enum TaskMsg<P, T> {
 
 /// A background job that reports progress items of type `P` and one result of type `T`. Each
 /// message asks egui to repaint, and [`drain`](Task::drain) collects them on the UI thread.
-struct Task<P, T> {
+pub(crate) struct Task<P, T> {
     rx: mpsc::Receiver<TaskMsg<P, T>>,
 }
 
 impl<P: Send + 'static, T: Send + 'static> Task<P, T> {
-    fn spawn<F>(ctx: &egui::Context, work: F) -> Self
+    pub(crate) fn spawn<F>(ctx: &egui::Context, work: F) -> Self
     where
         F: FnOnce(&mut dyn FnMut(P)) -> Result<T, String> + Send + 'static,
     {
@@ -64,7 +66,7 @@ impl<P: Send + 'static, T: Send + 'static> Task<P, T> {
         Self { rx }
     }
 
-    fn drain(&mut self) -> (Vec<P>, Option<Result<T, String>>) {
+    pub(crate) fn drain(&mut self) -> (Vec<P>, Option<Result<T, String>>) {
         let mut progress = Vec::new();
         loop {
             match self.rx.try_recv() {
@@ -98,6 +100,10 @@ pub enum AppsRequest {
     OpenUrl(String),
     /// Open (or raise) the logs window of a container.
     Logs { id: String, name: String },
+    /// Open the edit window of a container. The window does the work itself (see `container_editor`).
+    Edit { id: String, name: String },
+    /// Open the edit window of a container with the desktop settings applied: it goes straight to the confirm step.
+    RecreateWithDesktop { id: String, name: String },
     /// Delete an image, after the user confirmed.
     DeleteImage { target: String, label: String },
     /// Start, stop or the like for a container. The panel handles it directly.
@@ -262,6 +268,7 @@ pub struct AppsUi {
     delete_task: Option<(String, Task<(), ()>)>,
     logs: LogsRegistry,
     log_views: Vec<LogsView>,
+    editors: Vec<ContainerEditor>,
 }
 
 fn category_icon(category: &str) -> Icon {
@@ -346,7 +353,7 @@ fn needs_attention(job: &RunJob) -> bool {
     job.state.is_active() || job.state.stage == RunStage::Failed || details || problem
 }
 
-fn accent_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+pub(crate) fn accent_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let pal = theme::palette(ui);
     ui.add(
         egui::Button::new(RichText::new(text).strong().color(pal.on_accent))
@@ -524,6 +531,21 @@ fn container_buttons(
     };
     if button(ui, !is_busy, icon, text, tint).clicked() {
         requests.push(AppsRequest::ContainerAction { id: c.id.clone(), name: name.clone(), action: toggle });
+    }
+    // Edit sits between Stop and Terminal. Its icon-only neighbour (recreate with desktop) is offered only when
+    // the desktop can take the container, which keeps the row short at 1000 px.
+    if button(ui, !is_busy, Icon::Sliders, l.pick("Edit", "編輯"), pal.accent).clicked() {
+        requests.push(AppsRequest::Edit { id: c.id.clone(), name: name.clone() });
+    }
+    if host::desktop_available() && !is_on_desktop(&c.labels) {
+        let tooltip = l.pick("Recreate with desktop", "以桌面重建");
+        let clicked = ui
+            .add_enabled_ui(!is_busy, |ui| icons::ghost_button(ui, Icon::Monitor, 14.0, tooltip))
+            .inner
+            .clicked();
+        if clicked {
+            requests.push(AppsRequest::RecreateWithDesktop { id: c.id.clone(), name: name.clone() });
+        }
     }
     if button(ui, running && !is_busy, Icon::Terminal, l.pick("Terminal", "終端機"), pal.accent).clicked() {
         requests.push(AppsRequest::Terminal { name: name.clone() });
@@ -718,6 +740,9 @@ impl AppsUi {
         self.poll_images(ctx, port, l);
         self.poll_delete(l);
         self.poll_logs(ctx, port);
+        for editor in &mut self.editors {
+            editor.poll(ctx);
+        }
         if let Some(wake) = self.debounce.wake_in(Instant::now()) {
             ctx.request_repaint_after(wake.max(Duration::from_millis(20)));
         }
@@ -823,9 +848,20 @@ impl AppsUi {
                 let task = Task::spawn(ctx, move |_| api::remove_image(port, &target, false));
                 self.delete_task = Some((label, task));
             }
+            AppsRequest::Edit { id, name } => self.open_editor(ctx, port, id, &name, false),
+            AppsRequest::RecreateWithDesktop { id, name } => self.open_editor(ctx, port, id, &name, true),
             other @ (AppsRequest::ContainerAction { .. } | AppsRequest::AskRemove { .. }) => return Some(other),
         }
         None
+    }
+
+    /// Open the edit window of container `id`, or show the one already open. A window that is already open
+    /// keeps its edits, so a second request does not reset them.
+    fn open_editor(&mut self, ctx: &egui::Context, port: u16, id: String, name: &str, desktop: bool) {
+        match self.editors.iter_mut().find(|editor| editor.id() == id) {
+            Some(editor) => editor.raise(),
+            None => self.editors.push(ContainerEditor::start(ctx, port, id, name, desktop)),
+        }
     }
 
     fn start_run(&mut self, title: String, task: Task<RunProgress, RunOutcome>) {
@@ -1079,7 +1115,16 @@ impl AppsUi {
             self.window_open = open;
         }
         self.show_logs(ctx);
+        self.show_editors(ctx);
         requests
+    }
+
+    /// Draw the edit windows, and drop the ones the user closed.
+    fn show_editors(&mut self, ctx: &egui::Context) {
+        for editor in &mut self.editors {
+            editor.show(ctx);
+        }
+        self.editors.retain(ContainerEditor::is_open);
     }
 
     fn window_body(&mut self, ui: &mut egui::Ui, ready: bool, starting: bool, requests: &mut Vec<AppsRequest>) {

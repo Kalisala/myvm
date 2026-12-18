@@ -9,6 +9,7 @@ pub mod desktop_status;
 pub mod desktop_ui_state;
 pub mod display;
 pub mod edit;
+pub mod editor_state;
 pub mod hub;
 pub mod publish;
 pub mod recreate;
@@ -18,3 +19,7 @@ pub mod templates;
 pub mod tar;
 pub mod terminal;
 pub mod ui_state;
+
+/// Re-exported so the UI crate can build engine JSON in its tests without a dependency of its own.
+#[doc(hidden)]
+pub use serde_json;

@@ -90,13 +90,17 @@ pub enum FormField {
     Env(usize),
     Port(usize),
     Volume(usize),
+    /// The entrypoint text, when it cannot be read (an unclosed quote). Set by the editor state.
+    Entrypoint,
+    /// The command text, when it cannot be read (an unclosed quote). Set by the editor state.
+    Command,
 }
 
-/// One thing that must be fixed before the form can be applied. The message is English and short.
+/// One thing that must be fixed before the form can be applied. The UI translates `kind`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormProblem {
     pub field: FormField,
-    pub message: String,
+    pub kind: ProblemKind,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -433,183 +437,315 @@ fn endpoints(old: &Value, form: &ContainerForm) -> Map<String, Value> {
 // Checking and describing an edit
 // ---------------------------------------------------------------------------------------------
 
+/// What is wrong with a row or a field. The UI translates the kind; [`ProblemKind::english`] is the English text,
+/// which the tests and logs use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProblemKind {
+    NameEmpty,
+    NameInvalid,
+    /// Another container already has this name (set by the editor state).
+    NameTaken(String),
+    ImageEmpty,
+    ImageInvalid,
+    EnvNameInvalid,
+    EnvNameRepeated(String),
+    PortContainerRange,
+    PortHostRange,
+    /// The host port is published by another container.
+    PortHostUsedByOther(u16),
+    PortHostRepeated(u16),
+    VolumeTargetNotAbsolute,
+    VolumeTargetRepeated(String),
+    VolumeNameInvalid,
+    VolumeHostPathNotAbsolute,
+    /// The entrypoint or command text has a quote that is not closed (set by the editor state).
+    CommandUnclosedQuote,
+    /// The entrypoint or command text ends with a backslash (set by the editor state).
+    CommandTrailingBackslash,
+}
+
+impl ProblemKind {
+    /// The English text of the problem.
+    pub fn english(&self) -> String {
+        match self {
+            Self::NameEmpty => "Enter a name for the container".to_owned(),
+            Self::NameInvalid => {
+                "Use 2 or more letters, digits, '_', '-' or '.', starting with a letter or digit".to_owned()
+            }
+            Self::NameTaken(name) => format!("A container named {name} already exists"),
+            Self::ImageEmpty => "Enter an image".to_owned(),
+            Self::ImageInvalid => "The image name is not valid".to_owned(),
+            Self::EnvNameInvalid => "A variable name cannot be empty or contain '=' or spaces".to_owned(),
+            Self::EnvNameRepeated(name) => format!("Variable {name} is set twice"),
+            Self::PortContainerRange => "The container port must be from 1 to 65535".to_owned(),
+            Self::PortHostRange => "The host port must be from 1 to 65535".to_owned(),
+            Self::PortHostUsedByOther(port) => format!("Host port {port} is used by another container"),
+            Self::PortHostRepeated(port) => format!("Host port {port} is used by another row"),
+            Self::VolumeTargetNotAbsolute => "The path inside the container must start with /".to_owned(),
+            Self::VolumeTargetRepeated(target) => format!("{target} is already mounted"),
+            Self::VolumeNameInvalid => "The volume name is not valid".to_owned(),
+            Self::VolumeHostPathNotAbsolute => "The host path must be absolute (start with /)".to_owned(),
+            Self::CommandUnclosedQuote => "a double quote is not closed".to_owned(),
+            Self::CommandTrailingBackslash => "the text ends with a backslash".to_owned(),
+        }
+    }
+}
+
 /// Every problem that stops the form from being applied. `taken_host_ports` are the host ports that OTHER
 /// containers publish: the container's own ports are not in it, so keeping them is not a conflict.
 pub fn validate_form(form: &ContainerForm, taken_host_ports: &HashSet<u16>) -> Vec<FormProblem> {
     let mut problems = Vec::new();
 
     if form.name.is_empty() {
-        problems.push(FormProblem { field: FormField::Name, message: "Enter a name for the container".to_owned() });
+        problems.push(FormProblem { field: FormField::Name, kind: ProblemKind::NameEmpty });
     } else if !valid_container_ref(&form.name)
         || form.name.len() < 2
         || !form.name.starts_with(|c: char| c.is_ascii_alphanumeric())
     {
-        problems.push(FormProblem {
-            field: FormField::Name,
-            message: "Use 2 or more letters, digits, '_', '-' or '.', starting with a letter or digit".to_owned(),
-        });
+        problems.push(FormProblem { field: FormField::Name, kind: ProblemKind::NameInvalid });
     }
 
     if form.image.trim().is_empty() {
-        problems.push(FormProblem { field: FormField::Image, message: "Enter an image".to_owned() });
+        problems.push(FormProblem { field: FormField::Image, kind: ProblemKind::ImageEmpty });
     } else if parse_image_ref(&form.image).is_err() {
-        problems.push(FormProblem { field: FormField::Image, message: "The image name is not valid".to_owned() });
+        problems.push(FormProblem { field: FormField::Image, kind: ProblemKind::ImageInvalid });
     }
 
     let mut seen_env = HashSet::new();
     for (index, (name, _)) in form.env.iter().enumerate() {
-        let message = if name.is_empty() || name.contains('=') || name.chars().any(char::is_whitespace) {
-            Some("A variable name cannot be empty or contain '=' or spaces".to_owned())
+        let kind = if name.is_empty() || name.contains('=') || name.chars().any(char::is_whitespace) {
+            Some(ProblemKind::EnvNameInvalid)
         } else if !seen_env.insert(name.as_str()) {
-            Some(format!("Variable {name} is set twice"))
+            Some(ProblemKind::EnvNameRepeated(name.clone()))
         } else {
             None
         };
-        if let Some(message) = message {
-            problems.push(FormProblem { field: FormField::Env(index), message });
+        if let Some(kind) = kind {
+            problems.push(FormProblem { field: FormField::Env(index), kind });
         }
     }
 
     let mut seen_host_ports = HashSet::new();
     for (index, port) in form.ports.iter().enumerate() {
-        let message = if port.container == 0 {
-            Some("The container port must be from 1 to 65535".to_owned())
+        let kind = if port.container == 0 {
+            Some(ProblemKind::PortContainerRange)
         } else if port.host == Some(0) {
-            Some("The host port must be from 1 to 65535".to_owned())
+            Some(ProblemKind::PortHostRange)
         } else if let Some(host) = port.host {
             if taken_host_ports.contains(&host) {
-                Some(format!("Host port {host} is used by another container"))
+                Some(ProblemKind::PortHostUsedByOther(host))
             } else if !seen_host_ports.insert(host) {
-                Some(format!("Host port {host} is used by another row"))
+                Some(ProblemKind::PortHostRepeated(host))
             } else {
                 None
             }
         } else {
             None
         };
-        if let Some(message) = message {
-            problems.push(FormProblem { field: FormField::Port(index), message });
+        if let Some(kind) = kind {
+            problems.push(FormProblem { field: FormField::Port(index), kind });
         }
     }
 
     let mut seen_targets = HashSet::new();
     for (index, volume) in form.volumes.iter().enumerate() {
-        let message = if !volume.target.starts_with('/') {
-            Some("The path inside the container must start with /".to_owned())
+        let kind = if !volume.target.starts_with('/') {
+            Some(ProblemKind::VolumeTargetNotAbsolute)
         } else if !seen_targets.insert(volume.target.as_str()) {
-            Some(format!("{} is already mounted", volume.target))
+            Some(ProblemKind::VolumeTargetRepeated(volume.target.clone()))
         } else {
             match volume.kind {
-                VolumeKind::Named if !valid_volume_name(&volume.source) => {
-                    Some("The volume name is not valid".to_owned())
-                }
-                VolumeKind::Bind if !volume.source.starts_with('/') => {
-                    Some("The host path must be absolute (start with /)".to_owned())
-                }
+                VolumeKind::Named if !valid_volume_name(&volume.source) => Some(ProblemKind::VolumeNameInvalid),
+                VolumeKind::Bind if !volume.source.starts_with('/') => Some(ProblemKind::VolumeHostPathNotAbsolute),
                 _ => None,
             }
         };
-        if let Some(message) = message {
-            problems.push(FormProblem { field: FormField::Volume(index), message });
+        if let Some(kind) = kind {
+            problems.push(FormProblem { field: FormField::Volume(index), kind });
         }
     }
     problems
 }
 
-/// One line per change between two forms, for the confirm step. Environment values are never printed,
-/// because they may be secrets: only the names appear.
-pub fn diff_forms(before: &ContainerForm, after: &ContainerForm) -> Vec<String> {
-    let mut lines = Vec::new();
+/// Which command a [`DiffItem::Command`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandField {
+    Entrypoint,
+    Command,
+}
+
+/// How an entrypoint or command changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandChange {
+    /// The image's value was replaced.
+    Overridden,
+    /// The override was removed, so the image's value applies again.
+    BackToImageDefault,
+    /// The override was replaced by another one.
+    Changed,
+}
+
+/// One change between two forms. [`DiffItem::english`] is the English line; the UI translates the item itself.
+/// Environment values never appear here, because they may be secrets: only the names do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffItem {
+    Name { from: String, to: String },
+    Image { from: String, to: String },
+    Environment { added: Vec<String>, removed: Vec<String>, changed: Vec<String> },
+    Command { field: CommandField, change: CommandChange },
+    PortAdded(PortRow),
+    PortRemoved(PortRow),
+    VolumeAdded(VolumeRow),
+    VolumeRemoved(VolumeRow),
+    Tty { from: bool, to: bool },
+    OpenStdin { from: bool, to: bool },
+    Restart { from: RestartChoice, to: RestartChoice },
+    Privileged { from: bool, to: bool },
+    Network { from: String, to: String },
+    LabelAdded(String),
+    LabelRemoved(String),
+    SharedMemory { from: Option<u64>, to: Option<u64> },
+}
+
+impl DiffItem {
+    /// The English line for this change.
+    pub fn english(&self) -> String {
+        match self {
+            Self::Name { from, to } => format!("Name: {from} -> {to}"),
+            Self::Image { from, to } => format!("Image: {from} -> {to}"),
+            Self::Environment { added, removed, changed } => {
+                let parts: Vec<String> = added
+                    .iter()
+                    .map(|n| format!("+{n}"))
+                    .chain(removed.iter().map(|n| format!("-{n}")))
+                    .chain(changed.iter().map(|n| format!("~{n}")))
+                    .collect();
+                format!("Environment: {}", parts.join(", "))
+            }
+            Self::Command { field, change } => {
+                let label = match field {
+                    CommandField::Entrypoint => "Entrypoint",
+                    CommandField::Command => "Command",
+                };
+                let what = match change {
+                    CommandChange::Overridden => "overridden",
+                    CommandChange::BackToImageDefault => "back to the image default",
+                    CommandChange::Changed => "changed",
+                };
+                format!("{label}: {what}")
+            }
+            Self::PortAdded(port) => format!("Port {} added", port_text(port)),
+            Self::PortRemoved(port) => format!("Port {} removed", port_text(port)),
+            Self::VolumeAdded(volume) => format!("{} added", volume_text(volume)),
+            Self::VolumeRemoved(volume) => format!("{} removed", volume_text(volume)),
+            Self::Tty { from, to } => format!("Terminal (TTY): {} -> {}", yes_no(*from), yes_no(*to)),
+            Self::OpenStdin { from, to } => format!("Keep stdin open: {} -> {}", yes_no(*from), yes_no(*to)),
+            Self::Restart { from, to } => format!("Restart policy: {} -> {}", restart_text(*from), restart_text(*to)),
+            Self::Privileged { from, to } => format!("Privileged: {} -> {}", yes_no(*from), yes_no(*to)),
+            Self::Network { from, to } => format!("Network: {from} -> {to}"),
+            Self::LabelAdded(key) => format!("Label {key} added"),
+            Self::LabelRemoved(key) => format!("Label {key} removed"),
+            Self::SharedMemory { from, to } => format!("Shared memory: {} -> {}", shm_text(*from), shm_text(*to)),
+        }
+    }
+}
+
+/// The changes between two forms, in the order the confirm step shows them.
+pub fn diff_items(before: &ContainerForm, after: &ContainerForm) -> Vec<DiffItem> {
+    let mut items = Vec::new();
     if before.name != after.name {
-        lines.push(format!("Name: {} -> {}", before.name, after.name));
+        items.push(DiffItem::Name { from: before.name.clone(), to: after.name.clone() });
     }
     if before.image != after.image {
-        lines.push(format!("Image: {} -> {}", before.image, after.image));
+        items.push(DiffItem::Image { from: before.image.clone(), to: after.image.clone() });
     }
-    lines.extend(env_diff(before, after));
-    lines.extend(command_diff("Entrypoint", before.entrypoint.as_ref(), after.entrypoint.as_ref()));
-    lines.extend(command_diff("Command", before.cmd.as_ref(), after.cmd.as_ref()));
+    items.extend(env_diff(before, after));
+    let entrypoint = command_change(before.entrypoint.as_ref(), after.entrypoint.as_ref());
+    items.extend(entrypoint.map(|change| DiffItem::Command { field: CommandField::Entrypoint, change }));
+    let command = command_change(before.cmd.as_ref(), after.cmd.as_ref());
+    items.extend(command.map(|change| DiffItem::Command { field: CommandField::Command, change }));
     for port in &after.ports {
         if !before.ports.contains(port) {
-            lines.push(format!("Port {} added", port_text(port)));
+            items.push(DiffItem::PortAdded(port.clone()));
         }
     }
     for port in &before.ports {
         if !after.ports.contains(port) {
-            lines.push(format!("Port {} removed", port_text(port)));
+            items.push(DiffItem::PortRemoved(port.clone()));
         }
     }
     for volume in &after.volumes {
         if !before.volumes.contains(volume) {
-            lines.push(format!("{} added", volume_text(volume)));
+            items.push(DiffItem::VolumeAdded(volume.clone()));
         }
     }
     for volume in &before.volumes {
         if !after.volumes.contains(volume) {
-            lines.push(format!("{} removed", volume_text(volume)));
+            items.push(DiffItem::VolumeRemoved(volume.clone()));
         }
     }
     if before.tty != after.tty {
-        lines.push(format!("Terminal (TTY): {} -> {}", yes_no(before.tty), yes_no(after.tty)));
+        items.push(DiffItem::Tty { from: before.tty, to: after.tty });
     }
     if before.open_stdin != after.open_stdin {
-        lines.push(format!("Keep stdin open: {} -> {}", yes_no(before.open_stdin), yes_no(after.open_stdin)));
+        items.push(DiffItem::OpenStdin { from: before.open_stdin, to: after.open_stdin });
     }
     if before.restart != after.restart {
-        lines.push(format!("Restart policy: {} -> {}", restart_text(before.restart), restart_text(after.restart)));
+        items.push(DiffItem::Restart { from: before.restart, to: after.restart });
     }
     if before.privileged != after.privileged {
-        lines.push(format!("Privileged: {} -> {}", yes_no(before.privileged), yes_no(after.privileged)));
+        items.push(DiffItem::Privileged { from: before.privileged, to: after.privileged });
     }
     if before.network_mode != after.network_mode {
-        lines.push(format!("Network: {} -> {}", before.network_mode, after.network_mode));
+        items.push(DiffItem::Network { from: before.network_mode.clone(), to: after.network_mode.clone() });
     }
     for key in after.labels_add.keys() {
         if !before.labels_add.contains_key(key) {
-            lines.push(format!("Label {key} added"));
+            items.push(DiffItem::LabelAdded(key.clone()));
         }
     }
     for key in before.labels_add.keys() {
         if !after.labels_add.contains_key(key) {
-            lines.push(format!("Label {key} removed"));
+            items.push(DiffItem::LabelRemoved(key.clone()));
         }
     }
     if before.shm_size != after.shm_size {
-        lines.push(format!("Shared memory: {} -> {}", shm_text(before.shm_size), shm_text(after.shm_size)));
+        items.push(DiffItem::SharedMemory { from: before.shm_size, to: after.shm_size });
     }
-    lines
+    items
 }
 
-/// `+NAME` for a variable added, `-NAME` for one removed and `~NAME` for one whose value changed, on one line.
-fn env_diff(before: &ContainerForm, after: &ContainerForm) -> Option<String> {
+/// One English line per change between two forms (see [`diff_items`]).
+pub fn diff_forms(before: &ContainerForm, after: &ContainerForm) -> Vec<String> {
+    diff_items(before, after).iter().map(DiffItem::english).collect()
+}
+
+/// The variables added (`+NAME`), removed (`-NAME`) or with a changed value (`~NAME`), or `None` when none are.
+fn env_diff(before: &ContainerForm, after: &ContainerForm) -> Option<DiffItem> {
     let old: BTreeMap<&str, &str> = before.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let new: BTreeMap<&str, &str> = after.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let mut parts = Vec::new();
-    for (name, _) in &after.env {
-        if !old.contains_key(name.as_str()) {
-            parts.push(format!("+{name}"));
-        }
-    }
-    for (name, _) in &before.env {
-        if !new.contains_key(name.as_str()) {
-            parts.push(format!("-{name}"));
-        }
-    }
-    for (name, value) in &after.env {
-        if old.get(name.as_str()).is_some_and(|old_value| *old_value != value.as_str()) {
-            parts.push(format!("~{name}"));
-        }
-    }
-    (!parts.is_empty()).then(|| format!("Environment: {}", parts.join(", ")))
+    let added: Vec<String> =
+        after.env.iter().filter(|(name, _)| !old.contains_key(name.as_str())).map(|(name, _)| name.clone()).collect();
+    let removed: Vec<String> =
+        before.env.iter().filter(|(name, _)| !new.contains_key(name.as_str())).map(|(name, _)| name.clone()).collect();
+    let changed: Vec<String> = after
+        .env
+        .iter()
+        .filter(|(name, value)| old.get(name.as_str()).is_some_and(|old_value| *old_value != value.as_str()))
+        .map(|(name, _)| name.clone())
+        .collect();
+    (!(added.is_empty() && removed.is_empty() && changed.is_empty()))
+        .then_some(DiffItem::Environment { added, removed, changed })
 }
 
-fn command_diff(label: &str, before: Option<&Vec<String>>, after: Option<&Vec<String>>) -> Option<String> {
+/// How a command changed, or `None` when it did not.
+fn command_change(before: Option<&Vec<String>>, after: Option<&Vec<String>>) -> Option<CommandChange> {
     match (before, after) {
         (None, None) => None,
         (Some(a), Some(b)) if a == b => None,
-        (None, Some(_)) => Some(format!("{label}: overridden")),
-        (Some(_), None) => Some(format!("{label}: back to the image default")),
-        (Some(_), Some(_)) => Some(format!("{label}: changed")),
+        (None, Some(_)) => Some(CommandChange::Overridden),
+        (Some(_), None) => Some(CommandChange::BackToImageDefault),
+        (Some(_), Some(_)) => Some(CommandChange::Changed),
     }
 }
 
