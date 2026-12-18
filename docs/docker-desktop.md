@@ -727,3 +727,25 @@ setting, because a console is the better default for a Windows user. Not done ye
 desktop" for old containers (it is the recreate flow of phase 2b slice A), audio (phase 5), and clicking
 the gallery in the Windows manager was not driven by hand: the CLI path and the unit tests cover the
 same launch code.
+
+## 15. Phase 2b slice A results (2026-12-18): edit a container by recreating it
+
+Delivered: `dockerkit::{edit, recreate, editor_state}` and the Edit window in `dockui`
+(`container_editor.rs`), shared by the Windows manager and the dock. An Edit button on every row opens
+tabs for General (name, restart policy, tty), Environment (masked secrets, Paste .env), Command
+(entrypoint and command), Ports and Volumes (named volumes from the engine, binds). Review shows the
+diff and the warning about files that live only in the container; apply runs stop, rename aside,
+create, start, wait, remove old, with a rollback at every failure point. "Recreate with desktop" adds
+the desktop mounts, environment, shared memory and label to an existing container.
+
+Checked live on the real Docker 29 engine: an ignored test (`crates/dockerkit/tests/live_recreate.rs`)
+changes env and a port, keeps the named volume, labels and restart policy, and rolls a bad image back to
+the same running container; then, in the dock window on the desktop, a container was edited by mouse
+(Edit, Environment, Add variable, Review changes, Recreate: the new variable and the kept volume and port
+are on the new container) and "Recreate with desktop" added the Wayland environment (the review listed the
+variables, the two volumes, the label and 1 GiB of shared memory).
+
+Known limits: the form shows only the variables a container sets itself (the image's are inherited);
+anonymous volumes are not re-attached (they stay behind as dangling volumes); taken host ports come from
+running containers only (a clash on a stopped one is caught by the rollback); the window cannot reorder
+rows; engine error text is English. Commit-before-recreate arrives with slice C.
