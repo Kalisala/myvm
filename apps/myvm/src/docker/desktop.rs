@@ -320,7 +320,7 @@ pub fn ensure_desktop(port: u16, x11: bool, progress: &mut dyn FnMut(DockerProgr
 
 /// Stop the desktop container if it runs. Its image and volumes stay.
 ///
-/// Not used yet: the manager's desktop card (phase 1, next slice) calls it.
+/// Kept for a plain "stop the desktop" action; the manager card removes the container instead.
 #[allow(dead_code)]
 pub fn stop_desktop(port: u16) -> Result<(), String> {
     match find_desktop(port)? {

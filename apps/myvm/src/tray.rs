@@ -19,6 +19,8 @@ pub enum TrayEvent {
     StopDockerAndQuit,
     /// Exit the Manager process immediately without stopping running VMs/Docker.
     QuitKeepDocker,
+    /// Open the Docker engine's desktop window, starting the engine if needed.
+    OpenDesktop,
 }
 
 /// Snapshot mirrored into the tray thread for tooltip and localized menu labels.
@@ -29,6 +31,10 @@ pub struct TrayStatus {
     pub docker_can_start: bool,
     pub docker_busy: bool,
     pub status_text: String,
+    /// The engine's desktop setting is on, so the tray offers "Open desktop".
+    pub desktop_on: bool,
+    /// "Open desktop" can run now. When false the entry is shown greyed out.
+    pub desktop_can_open: bool,
 }
 
 impl TrayStatus {
@@ -71,7 +77,8 @@ mod imp {
     use windows::core::{BOOL, PCWSTR, w};
 
     use super::{TrayEvent, TrayStatus};
-    use crate::i18n::Locale;
+    use crate::docker::desktop_ui_state::OpenLabel;
+    use crate::i18n::{self, Locale};
     use crate::icons;
 
     const TRAY_ICON_ID: u32 = 1;
@@ -85,6 +92,7 @@ mod imp {
     const CMD_STOP_DOCKER: u32 = 1004;
     const CMD_STOP_AND_QUIT: u32 = 1005;
     const CMD_QUIT_ONLY: u32 = 1006;
+    const CMD_OPEN_DESKTOP: u32 = 1007;
 
     const HOST_CLASS_NAME: PCWSTR = w!("MyVM_TrayHost_Window");
 
@@ -438,6 +446,12 @@ mod imp {
                 let _ = AppendMenuW(menu, MF_STRING, CMD_START_DOCKER as usize, PCWSTR(start_label.as_ptr()));
             }
 
+            if st.desktop_on {
+                let desktop_label = to_wide(i18n::desktop_open_label(l, OpenLabel::Open));
+                let flags = if st.desktop_can_open { MF_STRING } else { MF_STRING | MF_GRAYED };
+                let _ = AppendMenuW(menu, flags, CMD_OPEN_DESKTOP as usize, PCWSTR(desktop_label.as_ptr()));
+            }
+
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
             if st.docker_running || st.docker_busy {
@@ -485,6 +499,11 @@ mod imp {
                 CMD_STOP_AND_QUIT => {
                     show_window_raw(raw_main);
                     let _ = ctx.tx.send(TrayEvent::StopDockerAndQuit);
+                    ctx.egui_ctx.request_repaint();
+                }
+                CMD_OPEN_DESKTOP => {
+                    show_window_raw(raw_main);
+                    let _ = ctx.tx.send(TrayEvent::OpenDesktop);
                     ctx.egui_ctx.request_repaint();
                 }
                 CMD_QUIT_ONLY => {
@@ -606,6 +625,8 @@ mod tests {
             docker_can_start: false,
             docker_busy: false,
             status_text: "Running".into(),
+            desktop_on: false,
+            desktop_can_open: false,
         };
         assert_eq!(en.tooltip(), "MyVM — Docker: Running");
 
@@ -615,6 +636,8 @@ mod tests {
             docker_can_start: true,
             docker_busy: false,
             status_text: "已停止".into(),
+            desktop_on: false,
+            desktop_can_open: false,
         };
         assert_eq!(zh.tooltip(), "MyVM — Docker：已停止");
     }
@@ -629,6 +652,8 @@ mod tests {
             docker_can_start: true,
             docker_busy: false,
             status_text: "Stopped".into(),
+            desktop_on: false,
+            desktop_can_open: false,
         };
         let tray = TrayHandle::spawn(ctx, initial).expect("tray icon spawns on Windows");
         tray.update_status(TrayStatus {
@@ -637,6 +662,8 @@ mod tests {
             docker_can_start: false,
             docker_busy: false,
             status_text: "執行中".into(),
+            desktop_on: true,
+            desktop_can_open: true,
         });
         assert!(tray.poll_events().is_empty());
         drop(tray);

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, Id};
 use serde::{Deserialize, Serialize};
 
+use crate::docker::desktop_ui_state::{CardStatus, Hint, OpenLabel};
 use crate::docker::state::EngineView;
 use crate::docker::templates::{AppTemplate, OpenSpec};
 use crate::docker::ui_state::RunStage;
@@ -164,6 +165,104 @@ pub fn engine_header_title(l: Locale, view: EngineView, version: Option<&str>) -
         (EngineView::NotSetUp, _) => l.pick("Docker engine — Not set up", "Docker 引擎 — 尚未設定").to_owned(),
         (EngineView::Stopped, _) => l.pick("Docker engine — Stopped", "Docker 引擎 — 已停止").to_owned(),
     }
+}
+
+// ----- Desktop card (Docker panel and tray) -------------------------------------------------------
+
+/// The Desktop card's heading.
+pub fn desktop_card_title(l: Locale) -> &'static str {
+    l.pick("Desktop", "桌面")
+}
+
+/// The Desktop card's status line.
+pub fn desktop_status_line(l: Locale, status: &CardStatus) -> String {
+    match status {
+        CardStatus::Off => l.pick("Off", "已關閉").to_owned(),
+        CardStatus::NeedsSetup => l.pick("Set up Docker first", "請先設定 Docker").to_owned(),
+        CardStatus::EngineStopped => {
+            l.pick("Engine stopped. Opening the desktop starts it.", "引擎已停止。開啟桌面會一併啟動引擎。").to_owned()
+        }
+        CardStatus::EngineStarting => l.pick("Engine starting…", "引擎啟動中…").to_owned(),
+        CardStatus::EngineStopping => l.pick("Engine stopping…", "引擎停止中…").to_owned(),
+        CardStatus::Checking => l.pick("Checking the desktop…", "正在檢查桌面…").to_owned(),
+        CardStatus::NotBuilt => {
+            l.pick("Not built yet. The first open builds it, which takes a few minutes.", "尚未建置。第一次開啟時會建置，約需數分鐘。")
+                .to_owned()
+        }
+        CardStatus::Stopped => l.pick("Stopped. Opening it starts it again.", "已停止。開啟時會重新啟動。").to_owned(),
+        CardStatus::Starting => l.pick("Starting…", "啟動中…").to_owned(),
+        CardStatus::Ready => l.pick("Ready", "就緒").to_owned(),
+        CardStatus::WindowOpen => l.pick("Ready, window open", "就緒，視窗已開啟").to_owned(),
+        CardStatus::Failed(reason) => match l {
+            Locale::EnUs => format!("Failed: {reason}"),
+            Locale::ZhTw => format!("失敗：{reason}"),
+        },
+    }
+}
+
+/// The text of the card's button, and of the tray entry that opens the desktop.
+pub fn desktop_open_label(l: Locale, label: OpenLabel) -> &'static str {
+    match label {
+        OpenLabel::Open => l.pick("Open desktop", "開啟桌面"),
+        OpenLabel::Starting => l.pick("Starting…", "啟動中…"),
+        OpenLabel::TurnOnFirst => l.pick("Turn on desktop first", "請先開啟桌面"),
+    }
+}
+
+/// The note shown under the status line when a hint applies.
+pub fn desktop_hint(l: Locale, hint: Hint) -> &'static str {
+    match hint {
+        Hint::RestartEngineOnce => l.pick(
+            "This engine started without a desktop window. Stop it, then start it once, and the window will work.",
+            "此引擎啟動時沒有桌面視窗。請先停止，再啟動一次，之後視窗即可使用。",
+        ),
+    }
+}
+
+/// The checkbox that turns the desktop on with the engine.
+pub fn desktop_turn_on_label(l: Locale) -> &'static str {
+    l.pick("Turn the desktop on with the engine", "隨引擎一併開啟桌面")
+}
+
+/// The checkbox for X11 compatibility, and its tooltip.
+pub fn desktop_x11_label(l: Locale) -> &'static str {
+    l.pick("X11 compatibility for containers", "容器的 X11 相容性")
+}
+
+pub fn desktop_x11_tooltip(l: Locale) -> &'static str {
+    l.pick(
+        "Old apps that only speak X11 need this. It takes effect the next time the desktop starts: Open desktop, or the next engine start.",
+        "只支援 X11 的舊應用程式需要此選項。下次桌面啟動時生效：按「開啟桌面」，或下次啟動引擎。",
+    )
+}
+
+/// Shown while a desktop checkbox or button is disabled because a task is still running.
+pub fn desktop_busy_text(l: Locale) -> &'static str {
+    l.pick("Wait for the current task to finish first.", "請等待目前的作業完成。")
+}
+
+/// The result lines of the desktop's background tasks and saved settings.
+pub fn desktop_opened(l: Locale) -> &'static str {
+    l.pick("The desktop window is open.", "桌面視窗已開啟。")
+}
+
+pub fn desktop_on_and_ready(l: Locale) -> &'static str {
+    l.pick("The desktop is on and ready.", "桌面已開啟並就緒。")
+}
+
+pub fn desktop_turned_on_later(l: Locale) -> &'static str {
+    l.pick("Turned on. It starts with the engine.", "已開啟。下次啟動引擎時會一併啟動。")
+}
+
+pub fn desktop_turned_off(l: Locale) -> &'static str {
+    l.pick("Turned off. Its image and saved data are kept.", "已關閉。映像檔與保存的資料都會保留。")
+}
+
+pub fn desktop_x11_saved(l: Locale) -> &'static str {
+    l.pick(
+        "Saved. It applies the next time the desktop starts.",
+        "已儲存。下次桌面啟動時生效。",
+    )
 }
 
 /// Localized setup stepper captions.
@@ -337,6 +436,39 @@ mod tests {
             assert!(!desc.is_empty(), "missing description for {}", t.id);
             assert_ne!(desc, t.description, "expected zh-TW description for {}", t.id);
         }
+    }
+
+    #[test]
+    fn every_desktop_card_string_has_a_zh_tw_translation() {
+        let statuses = [
+            CardStatus::Off,
+            CardStatus::NeedsSetup,
+            CardStatus::EngineStopped,
+            CardStatus::EngineStarting,
+            CardStatus::EngineStopping,
+            CardStatus::Checking,
+            CardStatus::NotBuilt,
+            CardStatus::Stopped,
+            CardStatus::Starting,
+            CardStatus::Ready,
+            CardStatus::WindowOpen,
+        ];
+        for status in statuses {
+            let (en, zh) = (desktop_status_line(Locale::EnUs, &status), desktop_status_line(Locale::ZhTw, &status));
+            assert!(!en.is_empty() && !zh.is_empty(), "{status:?}");
+            assert_ne!(en, zh, "{status:?}");
+        }
+        let failed = CardStatus::Failed("the engine is not answering".to_owned());
+        assert_eq!(desktop_status_line(Locale::EnUs, &failed), "Failed: the engine is not answering");
+        assert_eq!(desktop_status_line(Locale::ZhTw, &failed), "失敗：the engine is not answering");
+
+        for label in [OpenLabel::Open, OpenLabel::Starting, OpenLabel::TurnOnFirst] {
+            let (en, zh) = (desktop_open_label(Locale::EnUs, label), desktop_open_label(Locale::ZhTw, label));
+            assert_ne!(en, zh, "{label:?}");
+        }
+        let hint = Hint::RestartEngineOnce;
+        assert_ne!(desktop_hint(Locale::EnUs, hint), desktop_hint(Locale::ZhTw, hint));
+        assert_eq!(desktop_open_label(Locale::EnUs, OpenLabel::Open), "Open desktop");
     }
 
     #[test]

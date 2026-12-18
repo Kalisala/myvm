@@ -11,6 +11,7 @@
 
 pub mod api;
 pub mod desktop;
+pub mod desktop_ui_state;
 pub mod hub;
 pub mod publish;
 pub mod run;
@@ -742,9 +743,19 @@ fn display_error_hint(message: &str) -> String {
 }
 
 /// Save `desktop` in the engine's `[docker]` settings, keeping everything else.
-fn set_desktop(entry: &VmEntry, on: bool) -> Result<(), String> {
+pub(crate) fn set_desktop(entry: &VmEntry, on: bool) -> Result<(), String> {
+    save_docker_settings(entry, |settings| settings.desktop = on)
+}
+
+/// Save `desktop_x11` in the engine's `[docker]` settings, keeping everything else. It takes effect the
+/// next time the desktop container is created (`ensure_desktop` recreates it when the setting changed).
+pub(crate) fn set_desktop_x11(entry: &VmEntry, on: bool) -> Result<(), String> {
+    save_docker_settings(entry, |settings| settings.desktop_x11 = on)
+}
+
+fn save_docker_settings(entry: &VmEntry, change: impl FnOnce(&mut DockerSettings)) -> Result<(), String> {
     let mut settings = docker_settings(entry)?;
-    settings.desktop = on;
+    change(&mut settings);
     let mut def = entry.def.clone();
     def.docker = Some(settings);
     def.save(&entry.config_path).map_err(|e| format!("write {}: {e}", entry.config_path.display()))

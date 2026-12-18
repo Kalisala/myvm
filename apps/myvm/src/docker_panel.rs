@@ -19,6 +19,8 @@ use eframe::egui::{self, Align2, Color32, RichText};
 use machine::vm_config::VmEntry;
 
 use crate::docker::api::{self, ContainerAction, ContainerSummary};
+use crate::docker::desktop::{self as desktop, DesktopStatus};
+use crate::docker::desktop_ui_state::{self, CardStatus, ToggleStep};
 use crate::docker::hub;
 use crate::docker::state::{self, EngineView, SetupForm, SetupTracker, StepState, ViewInputs, Work};
 use crate::docker::{self, DEFAULT_VM_NAME, DockerProgress};
@@ -48,6 +50,19 @@ enum JobKind {
     Work(Work),
     Container { id: String, action: ContainerAction },
     SetDefaultContext,
+    /// A task of the Desktop card. It does not count as engine work, so the engine view is unchanged.
+    Desktop(DesktopTask),
+}
+
+/// The tasks the Desktop card runs in the background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopTask {
+    /// Start the engine if needed, then show the desktop window.
+    Open,
+    /// The engine answers and the desktop was turned on: make sure its container runs.
+    Enable,
+    /// The engine answers and the desktop was turned off: remove its container.
+    Disable,
 }
 
 enum JobEvent {
@@ -85,6 +100,8 @@ where
 struct WatchSnapshot {
     version: Option<String>,
     containers: Option<Result<Vec<ContainerSummary>, String>>,
+    /// The desktop's status. Read only while the desktop setting is on, so it is `None` otherwise.
+    desktop: Option<DesktopStatus>,
 }
 
 struct ContainerWatch {
@@ -93,7 +110,9 @@ struct ContainerWatch {
 }
 
 impl ContainerWatch {
-    fn spawn(ctx: egui::Context, port: u16) -> Option<Self> {
+    /// Poll the engine every [`WATCH_INTERVAL`]. `desktop_wanted` is set while the desktop setting is on;
+    /// the desktop's status is read in the same poll, so it adds no extra cadence.
+    fn spawn(ctx: egui::Context, port: u16, desktop_wanted: Arc<AtomicBool>) -> Option<Self> {
         let snapshot = Arc::new(Mutex::new(WatchSnapshot::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let (snapshot_bg, stop_bg) = (Arc::clone(&snapshot), Arc::clone(&stop));
@@ -103,10 +122,12 @@ impl ContainerWatch {
                 while !stop_bg.load(Ordering::Acquire) {
                     let version = api::version(port).ok();
                     let containers = api::all_containers(port);
+                    let status = desktop_wanted.load(Ordering::Acquire).then(|| desktop::desktop_status(port));
                     {
                         let mut snap = snapshot_bg.lock().unwrap_or_else(PoisonError::into_inner);
                         snap.version = version;
                         snap.containers = Some(containers);
+                        snap.desktop = status;
                     }
                     ctx.request_repaint();
                     sleep_unless_stopped(&stop_bg, WATCH_INTERVAL);
@@ -167,6 +188,14 @@ pub struct DockerPanel {
     provision_tail: String,
     tail_read_at: Option<Instant>,
     apps: AppsUi,
+    /// The engine's display window, from its last status. `None` when it runs without one.
+    display: Option<ipc::DisplayStatus>,
+    /// Set while the desktop setting is on; read by the container watcher.
+    desktop_wanted: Arc<AtomicBool>,
+    /// The last progress line of a Desktop task, shown on the card while it runs.
+    desktop_activity: Option<String>,
+    /// The outcome of the last Desktop task or desktop setting change.
+    desktop_notice: Option<(bool, String)>,
 }
 
 impl DockerPanel {
@@ -202,6 +231,10 @@ impl DockerPanel {
             provision_tail: String::new(),
             tail_read_at: None,
             apps,
+            display: None,
+            desktop_wanted: Arc::new(AtomicBool::new(false)),
+            desktop_activity: None,
+            desktop_notice: None,
         }
     }
 
@@ -297,10 +330,20 @@ impl DockerPanel {
                 EngineView::SettingUp | EngineView::Starting | EngineView::Stopping
             ),
             status_text: i18n::engine_status_label(locale, view).to_owned(),
+            desktop_on: self.desktop_on(),
+            desktop_can_open: self.desktop_card().open_enabled,
         }
     }
 
-    pub fn tick(&mut self, ctx: &egui::Context, live_running: bool) -> bool {
+    /// The tray's "Open desktop" entry: the same action as the card's button, when the card allows it.
+    pub fn trigger_open_desktop(&mut self, ctx: &egui::Context) {
+        if self.desktop_card().open_enabled {
+            self.request_open_desktop(ctx);
+        }
+    }
+
+    /// `display` is the engine's display window from its status, `None` when there is none.
+    pub fn tick(&mut self, ctx: &egui::Context, live_running: bool, display: Option<ipc::DisplayStatus>) -> bool {
         let l = i18n::locale_ctx(ctx);
         let reload = self.poll_jobs(l);
         if !self.jobs.is_empty() {
@@ -311,13 +354,15 @@ impl DockerPanel {
             self.start_grace_until = None;
         }
         self.vm_running = live_running || self.start_grace_until.is_some();
+        self.display = display;
+        self.desktop_wanted.store(self.desktop_on(), Ordering::Release);
 
         if !self.vm_running {
             self.watch = None;
         } else if self.watch.is_none()
             && let Some(port) = self.api_port()
         {
-            self.watch = ContainerWatch::spawn(ctx.clone(), port);
+            self.watch = ContainerWatch::spawn(ctx.clone(), port, Arc::clone(&self.desktop_wanted));
         }
 
         self.run_deferred_apps(ctx);
@@ -402,6 +447,40 @@ impl DockerPanel {
             .unwrap_or((None, None))
     }
 
+    fn desktop_snapshot(&self) -> Option<DesktopStatus> {
+        self.watch
+            .as_ref()
+            .and_then(|w| w.snapshot.lock().ok().and_then(|s| s.desktop.clone()))
+    }
+
+    /// The desktop setting in the engine's `vm.toml`, as last loaded.
+    fn desktop_on(&self) -> bool {
+        self.engine.as_ref().and_then(|e| e.def.docker.as_ref()).is_some_and(|d| d.desktop)
+    }
+
+    fn desktop_x11(&self) -> bool {
+        self.engine.as_ref().and_then(|e| e.def.docker.as_ref()).is_some_and(|d| d.desktop_x11)
+    }
+
+    fn desktop_busy(&self) -> bool {
+        self.jobs.iter().any(|job| matches!(job.kind, JobKind::Desktop(_)))
+    }
+
+    /// Whether the card must not start anything else: an engine start or stop, or a desktop task, is running.
+    fn card_busy(&self) -> bool {
+        self.work().is_some() || self.desktop_busy()
+    }
+
+    fn desktop_card(&self) -> desktop_ui_state::CardModel {
+        desktop_ui_state::card_model(
+            self.view(),
+            self.desktop_on(),
+            self.desktop_snapshot().as_ref(),
+            self.display,
+            self.card_busy(),
+        )
+    }
+
     // ----- background jobs ---------------------------------------------------------------
 
     fn poll_jobs(&mut self, l: Locale) -> bool {
@@ -438,6 +517,11 @@ impl DockerPanel {
             JobKind::Work(_) => {
                 if let DockerProgress::Info(line) | DockerProgress::Log(line) = event {
                     self.activity = Some(line.clone());
+                }
+            }
+            JobKind::Desktop(_) => {
+                if let DockerProgress::Info(line) | DockerProgress::Log(line) = event {
+                    self.desktop_activity = Some(line.clone());
                 }
             }
             JobKind::Container { .. } | JobKind::SetDefaultContext => {}
@@ -498,6 +582,15 @@ impl DockerPanel {
                 self.context_notice = Some((false, e));
                 false
             }
+            (JobKind::Desktop(task), result) => {
+                self.desktop_activity = None;
+                self.desktop_notice = Some(match result {
+                    Ok(message) => (true, message),
+                    Err(e) => (false, e),
+                });
+                // Enable and Disable change vm.toml's desktop setting or the container; reload the VMs.
+                matches!(task, DesktopTask::Enable | DesktopTask::Disable)
+            }
         }
     }
 
@@ -541,6 +634,11 @@ impl DockerPanel {
     fn request_start(&mut self, ctx: &egui::Context) {
         let Some(engine) = self.engine.clone() else { return };
         let l = i18n::locale_ctx(ctx);
+        if self.desktop_busy() {
+            // A desktop task may be starting the engine right now; a second start would race it.
+            self.desktop_notice = Some((false, i18n::desktop_busy_text(l).to_owned()));
+            return;
+        }
         self.start_error = None;
         self.notice = None;
         self.just_set_up = false;
@@ -559,6 +657,12 @@ impl DockerPanel {
 
     fn request_stop(&mut self, ctx: &egui::Context) {
         let Some(engine) = self.engine.clone() else { return };
+        if self.desktop_busy() {
+            // Stopping now would cut a desktop start short.
+            let l = i18n::locale_ctx(ctx);
+            self.desktop_notice = Some((false, i18n::desktop_busy_text(l).to_owned()));
+            return;
+        }
         self.notice = None;
         self.spawn(ctx, JobKind::Work(Work::Stop), move |progress| {
             docker::stop_engine(&engine, progress).map(|()| "Docker engine stopped.".to_owned())
@@ -661,8 +765,74 @@ impl DockerPanel {
             }
         } else if let Some(error) = self.start_error.clone() {
             self.apps.fail_deferred(&error, l);
-        } else if self.work().is_none() && self.provisioned && self.engine.is_some() {
+        } else if self.work().is_none() && !self.desktop_busy() && self.provisioned && self.engine.is_some() {
             self.request_start(ctx);
+        }
+    }
+
+    /// Open the desktop window. Starts the engine first when it is stopped (`open_desktop` does that).
+    fn request_open_desktop(&mut self, ctx: &egui::Context) {
+        let Some(engine) = self.engine.clone() else { return };
+        let l = i18n::locale_ctx(ctx);
+        self.desktop_notice = None;
+        if !self.vm_running {
+            let port = engine.def.docker.as_ref().map_or(docker::DEFAULT_API_PORT, |d| d.api_port);
+            if let Err(e) = docker::check_api_port(port) {
+                self.desktop_notice = Some((false, e));
+                return;
+            }
+        }
+        self.spawn(ctx, JobKind::Desktop(DesktopTask::Open), move |progress| {
+            docker::open_desktop(&engine, progress).map(|()| i18n::desktop_opened(l).to_owned())
+        });
+    }
+
+    /// Save the desktop checkbox. With the engine answering, also make the container match it, in a job.
+    fn set_desktop_on(&mut self, ctx: &egui::Context, on: bool) {
+        let l = i18n::locale_ctx(ctx);
+        self.desktop_notice = None;
+        let Some(engine) = self.engine.as_mut() else { return };
+        if let Err(e) = docker::set_desktop(engine, on) {
+            self.desktop_notice = Some((false, e));
+            return;
+        }
+        if let Some(settings) = engine.def.docker.as_mut() {
+            settings.desktop = on;
+        }
+        let answering = self.engine_ready();
+        match desktop_ui_state::toggle_step(on, answering) {
+            ToggleStep::Save => {
+                let text = if on { i18n::desktop_turned_on_later(l) } else { i18n::desktop_turned_off(l) };
+                self.desktop_notice = Some((true, text.to_owned()));
+            }
+            ToggleStep::SaveAndEnsure => {
+                let Some(port) = self.api_port() else { return };
+                let x11 = self.desktop_x11();
+                self.spawn(ctx, JobKind::Desktop(DesktopTask::Enable), move |progress| {
+                    desktop::ensure_desktop(port, x11, progress).map(|()| i18n::desktop_on_and_ready(l).to_owned())
+                });
+            }
+            ToggleStep::SaveAndRemove => {
+                let Some(port) = self.api_port() else { return };
+                self.spawn(ctx, JobKind::Desktop(DesktopTask::Disable), move |_| {
+                    desktop::remove_desktop(port).map(|()| i18n::desktop_turned_off(l).to_owned())
+                });
+            }
+        }
+    }
+
+    /// Save the X11 checkbox. The container picks it up the next time the desktop starts.
+    fn set_desktop_x11(&mut self, l: Locale, on: bool) {
+        self.desktop_notice = None;
+        let Some(engine) = self.engine.as_mut() else { return };
+        match docker::set_desktop_x11(engine, on) {
+            Ok(()) => {
+                if let Some(settings) = engine.def.docker.as_mut() {
+                    settings.desktop_x11 = on;
+                }
+                self.desktop_notice = Some((true, i18n::desktop_x11_saved(l).to_owned()));
+            }
+            Err(e) => self.desktop_notice = Some((false, e)),
         }
     }
 
@@ -895,6 +1065,8 @@ impl DockerPanel {
             });
         });
         ui.add_space(8.0);
+        self.show_desktop_card(ui, ctx);
+        ui.add_space(10.0);
 
         match view {
             EngineView::Stopped => {
@@ -1021,6 +1193,70 @@ impl DockerPanel {
             });
         }
         self.show_footer(ui);
+    }
+
+    /// The Desktop card: status, the "Open desktop" button, and the two desktop settings. Drawn only
+    /// for an engine that is set up (see `show_engine`).
+    fn show_desktop_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = theme::palette(ui);
+        let l = i18n::locale(ui);
+        let model = self.desktop_card();
+        let busy = self.card_busy();
+        let activity = self.desktop_activity.clone();
+        let notice = self.desktop_notice.clone();
+        let mut turn_on = self.desktop_on();
+        let mut x11 = self.desktop_x11();
+        let mut open_clicked = false;
+
+        let (turn_changed, x11_changed) = egui::Frame::group(ui.style())
+            .show(ui, |ui| {
+                icons::section_header(ui, Icon::Monitor, i18n::desktop_card_title(l));
+                let status_color = match model.status {
+                    CardStatus::Failed(_) => pal.red,
+                    CardStatus::Ready | CardStatus::WindowOpen => pal.green,
+                    CardStatus::Off => pal.muted,
+                    _ => pal.secondary,
+                };
+                ui.label(RichText::new(i18n::desktop_status_line(l, &model.status)).color(status_color));
+                if let Some(hint) = model.hint {
+                    ui.label(RichText::new(i18n::desktop_hint(l, hint)).small().color(pal.amber));
+                }
+                if let Some(activity) = &activity {
+                    ui.label(RichText::new(activity).small().color(pal.secondary));
+                }
+                if let Some((ok, text)) = &notice {
+                    notice_line(ui, *ok, text);
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let label = i18n::desktop_open_label(l, model.open_label);
+                    let enabled = model.open_enabled;
+                    open_clicked = ui
+                        .add_enabled_ui(enabled, |ui| icons::icon_button(ui, Icon::Play, label, pal.accent).clicked())
+                        .inner;
+                });
+                ui.add_space(4.0);
+                ui.add_enabled_ui(!busy, |ui| {
+                    let turn = ui.checkbox(&mut turn_on, i18n::desktop_turn_on_label(l)).changed();
+                    let x11_changed = ui
+                        .checkbox(&mut x11, i18n::desktop_x11_label(l))
+                        .on_hover_text(i18n::desktop_x11_tooltip(l))
+                        .changed();
+                    (turn, x11_changed)
+                })
+                .inner
+            })
+            .inner;
+
+        if open_clicked {
+            self.request_open_desktop(ctx);
+        }
+        if turn_changed {
+            self.set_desktop_on(ctx, turn_on);
+        }
+        if x11_changed {
+            self.set_desktop_x11(l, x11);
+        }
     }
 
     fn show_connect(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, port: u16) {

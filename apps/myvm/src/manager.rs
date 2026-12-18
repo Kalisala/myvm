@@ -433,6 +433,11 @@ impl ManagerApp {
                     self.allow_close = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+                TrayEvent::OpenDesktop => {
+                    self.hidden_in_tray = false;
+                    self.docker_selected = true;
+                    self.docker.trigger_open_desktop(ctx);
+                }
             }
         }
     }
@@ -681,8 +686,10 @@ impl eframe::App for ManagerApp {
         let l = self.locale;
         let pal = theme::palette_for(self.theme);
 
-        let engine_running = find_engine(&self.vms).is_some_and(|i| self.live_status_for(&self.vms[i]).is_some());
-        if self.docker.tick(ctx, engine_running) {
+        let engine_live = find_engine(&self.vms).and_then(|i| self.live_status_for(&self.vms[i]));
+        let engine_running = engine_live.is_some();
+        let display = engine_live.and_then(|live| live.display);
+        if self.docker.tick(ctx, engine_running, display) {
             self.reload_vms();
         }
         if !self.docker_autostart_checked {
