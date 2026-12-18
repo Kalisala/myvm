@@ -5,7 +5,7 @@ person run containers without a terminal, but every app is still a web page or a
 half gives containers a **graphical desktop** on Windows: GUI apps open as windows, and an image
 that only has a shell (`ubuntu`, `python`, `node`) can still be used graphically.
 
-Status: **phases 0, 0b and 1 done 2026-12-18** (phase 1 results in section 12). Phases 1b to 5
+Status: **phases 0, 0b, 1 and 1b done 2026-12-18** (results in sections 12 and 13). Phases 2 to 5
 (including 2b) are not started. Plan written on `docker-apps`; spikes run on
 `docker-desktop` (from 0.2.2). Results are in sections 10 and 11; the spikes' working files are in
 `docs/p0-desktop-spike/`. On 2026-12-18 the user also chose a native GUI Docker manager on the
@@ -668,3 +668,31 @@ that deleted them gave a 243 MB image, but `libEGL` failed to load ("symbol not 
 never started. Revisit only with a wlroots built without EGL, which Alpine does not ship.
 
 Still open: plain `--gui` mode was not re-run after the window change; Chinese input in the dock (R13).
+
+## 13. Phase 1b results (2026-12-18)
+
+Delivered: `crates/dockerkit` (portable client, state, run, publish planner, terminal helpers),
+`crates/dockui` (theme, icons, i18n, the apps gallery and container list, behind `dockui::host`),
+`apps/myvm-dock` (the Linux Wayland client), `scripts/build-dock.ps1`, the `myvm/dock` image on top of
+the desktop image, and `docker/dock.rs`, which starts the dock with the desktop.
+
+Checked live on the real engine: the Linux binary built inside Alpine on the first try (14.7 MiB, about
+25 min cold); the dock window lists containers with the same look as the Windows manager; Terminal on a
+container opens `foot -e docker exec -it ...` on the desktop; the dock idles at 0.03 % guest CPU and
+63 MiB, which is about one point of host CPU; the dock image adds 144 MB to the shared desktop base; it
+starts with the engine and the desktop (`dock: running`), with no restart loop.
+
+Found and fixed: the dock raced the entrypoint's `chmod` on the Wayland socket and restarted three times
+("Could not find wayland compositor"). The desktop now writes `/run/myvm/wl/ready` after the chmod, and
+the host waits for that file instead of for the socket.
+
+Known gaps, none blocking:
+
+- The dock's restart policy is `unless-stopped`, so closing its window re-opens it within a second. A way
+  to reopen a closed dock belongs with the launcher in phase 3.
+- No browser in the dock image: "Open" on a web link does nothing. Phase 2 adds Firefox as an app.
+- The gallery says "Docker is stopped. Running an app starts it automatically" when the engine is
+  unreachable; inside the dock that wording is wrong. Needs a `dockui` flag.
+- The dock is dark only, and Chinese input (R13) is untested.
+- A change to `dock_spec` alone does not recreate a running dock (the tag covers Dockerfile, base and binary).
+- Not run end to end: the WiX build, and `build-dock.ps1 -Image`.
