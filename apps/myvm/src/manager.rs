@@ -24,8 +24,9 @@ use crate::docker_panel::DockerPanel;
 use crate::i18n::{self, Locale};
 use crate::icons::{self, Icon};
 use crate::ipc::{IpcRequest, IpcResponse, VmLiveStatus, query_status, send_request, spawn_vm_process, vm_log_path};
-use crate::manager_settings::{self, ManagerSettings};
+use crate::manager_settings::{self, CloseAction, ManagerSettings};
 use crate::theme::{self, Theme};
+use crate::tray::{self, TrayEvent, TrayHandle};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DetailTab {
@@ -190,6 +191,13 @@ struct ManagerApp {
     docker: DockerPanel,
     docker_selected: bool,
     docker_autostart_checked: bool,
+
+    tray: Option<TrayHandle>,
+    hidden_in_tray: bool,
+    close_prompt_open: bool,
+    close_prompt_remember: bool,
+    stopping_to_quit: bool,
+    allow_close: bool,
 }
 
 impl ManagerApp {
@@ -258,6 +266,12 @@ impl ManagerApp {
             docker,
             docker_selected: true,
             docker_autostart_checked: false,
+            tray: None,
+            hidden_in_tray: false,
+            close_prompt_open: false,
+            close_prompt_remember: false,
+            stopping_to_quit: false,
+            allow_close: false,
         };
         if let Some(first) = normal_vm_indices(&app.vms).first().copied() {
             app.select_vm(first);
@@ -387,6 +401,229 @@ impl ManagerApp {
             Err(mpsc::TryRecvError::Disconnected) => self.dialog = None,
         }
     }
+
+    fn handle_tray_events(&mut self, ctx: &egui::Context) {
+        let events = match &self.tray {
+            Some(tray) => tray.poll_events(),
+            None => return,
+        };
+        for ev in events {
+            match ev {
+                TrayEvent::Show => {
+                    self.hidden_in_tray = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayEvent::StartDocker => {
+                    self.hidden_in_tray = false;
+                    self.docker_selected = true;
+                    self.docker.trigger_start(ctx);
+                }
+                TrayEvent::StopDocker => {
+                    self.hidden_in_tray = false;
+                    self.docker_selected = true;
+                    self.docker.trigger_stop(ctx);
+                }
+                TrayEvent::StopDockerAndQuit => {
+                    self.hidden_in_tray = false;
+                    self.docker_selected = true;
+                    self.begin_stop_and_quit(ctx);
+                }
+                TrayEvent::QuitKeepDocker => {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn minimize_to_tray(&mut self, ctx: &egui::Context) {
+        self.close_prompt_open = false;
+        if let Some(tray) = &self.tray
+            && tray.has_main_hwnd()
+        {
+            self.hidden_in_tray = true;
+            tray.hide_main_window();
+        } else {
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn begin_stop_and_quit(&mut self, ctx: &egui::Context) {
+        self.close_prompt_open = false;
+        self.stopping_to_quit = true;
+        self.docker.trigger_stop(ctx);
+    }
+
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if self.stopping_to_quit && self.docker.is_stopped_for_exit() {
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if !ctx.input(|i| i.viewport().close_requested()) || self.allow_close {
+            return;
+        }
+        if self.stopping_to_quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
+        if !self.docker.is_active_for_close() {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if self.docker.ask_on_close() {
+            self.close_prompt_open = true;
+            self.close_prompt_remember = false;
+        } else {
+            match self.docker.close_action() {
+                CloseAction::MinimizeToTray => self.minimize_to_tray(ctx),
+                CloseAction::StopAndQuit => self.begin_stop_and_quit(ctx),
+            }
+        }
+    }
+
+    fn show_close_prompt(&mut self, ctx: &egui::Context) {
+        if !self.close_prompt_open {
+            return;
+        }
+        let l = self.locale;
+        let pal = theme::palette_for(self.theme);
+        let text_color = ctx.style().visuals.text_color();
+        let has_tray = self.tray.as_ref().is_some_and(TrayHandle::has_main_hwnd);
+        let mut stop_quit = false;
+        let mut keep_bg = false;
+        let mut cancel = false;
+
+        egui::Window::new(l.pick("Docker engine is running", "Docker 引擎正在執行"))
+            .id(egui::Id::new("myvm_close_prompt"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([430.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(if has_tray {
+                        l.pick(
+                            "The Docker engine VM is still running in the background. You can cleanly stop it now to free memory, or minimize MyVM to the system tray.",
+                            "Docker 引擎虛擬機仍在背景執行。您可以立即安全停止引擎以釋放記憶體，或將 MyVM 縮小至系統匣繼續執行。",
+                        )
+                    } else {
+                        l.pick(
+                            "The Docker engine VM is still running in the background. You can cleanly stop it now to free memory, or exit the manager while Docker keeps running.",
+                            "Docker 引擎虛擬機仍在背景執行。您可以立即安全停止引擎以釋放記憶體，或僅關閉管理員並保留 Docker 執行。",
+                        )
+                    })
+                    .color(pal.secondary),
+                );
+                ui.add_space(8.0);
+                ui.checkbox(
+                    &mut self.close_prompt_remember,
+                    l.pick("Remember my choice (don't ask again)", "記住我的選擇（不再詢問）"),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if icons::icon_button(ui, Icon::Power, l.pick("Stop Docker & Quit", "停止 Docker 並結束"), pal.red)
+                        .clicked()
+                    {
+                        stop_quit = true;
+                    }
+                    let bg_label = if has_tray {
+                        l.pick("Minimize to tray", "縮小至系統匣")
+                    } else {
+                        l.pick("Keep running", "保留於背景")
+                    };
+                    if icons::icon_button(ui, Icon::Container, bg_label, pal.accent).clicked() {
+                        keep_bg = true;
+                    }
+                    if icons::icon_button(ui, Icon::Close, l.pick("Cancel", "取消"), text_color).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if stop_quit {
+            if self.close_prompt_remember {
+                self.docker.set_close_preferences(false, CloseAction::StopAndQuit, l);
+            }
+            self.begin_stop_and_quit(ctx);
+        } else if keep_bg {
+            if self.close_prompt_remember {
+                self.docker.set_close_preferences(false, CloseAction::MinimizeToTray, l);
+            }
+            self.minimize_to_tray(ctx);
+        } else if cancel {
+            self.close_prompt_open = false;
+        }
+    }
+
+    fn show_stopping_modal(&mut self, ctx: &egui::Context) {
+        if !self.stopping_to_quit {
+            return;
+        }
+        let l = self.locale;
+        let pal = theme::palette_for(self.theme);
+        let text_color = ctx.style().visuals.text_color();
+        let stopping = self.docker.is_stopping();
+        let elapsed = self.docker.stop_elapsed().map_or(0, |d| d.as_secs());
+        let err = (!stopping).then(|| self.docker.last_error().map(str::to_owned)).flatten();
+
+        let mut retry = false;
+        let mut exit_anyway = false;
+        let mut cancel = false;
+
+        egui::Window::new(l.pick("Stopping Docker…", "正在停止 Docker…"))
+            .id(egui::Id::new("myvm_stopping_to_quit"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([400.0, 0.0])
+            .show(ctx, |ui| {
+                if stopping || err.is_none() {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        let text = match l {
+                            Locale::EnUs => format!("Shutting down the Docker engine cleanly… {elapsed}s"),
+                            Locale::ZhTw => format!("正在安全關閉 Docker 引擎… {elapsed} 秒"),
+                        };
+                        ui.label(text);
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.small_button(l.pick("Exit without waiting", "直接結束（不等待）")).clicked() {
+                            exit_anyway = true;
+                        }
+                        if ui.small_button(l.pick("Cancel", "取消")).clicked() {
+                            cancel = true;
+                        }
+                    });
+                } else if let Some(error) = &err {
+                    ui.colored_label(pal.red, error);
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if icons::icon_button(ui, Icon::Reset, l.pick("Try again", "重試"), pal.accent).clicked() {
+                            retry = true;
+                        }
+                        if icons::icon_button(ui, Icon::Close, l.pick("Exit anyway", "仍然結束"), pal.red).clicked() {
+                            exit_anyway = true;
+                        }
+                        if icons::icon_button(ui, Icon::Close, l.pick("Cancel", "取消"), text_color).clicked() {
+                            cancel = true;
+                        }
+                    });
+                }
+            });
+
+        if retry {
+            self.docker.trigger_stop(ctx);
+        } else if exit_anyway {
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if cancel {
+            self.stopping_to_quit = false;
+        }
+    }
 }
 
 impl Drop for ManagerApp {
@@ -430,6 +667,17 @@ impl eframe::App for ManagerApp {
         i18n::set_locale(ctx, self.locale);
         self.poll_dialog(ctx);
 
+        if let Some(tray) = &self.tray
+            && !tray.has_main_hwnd()
+            && !self.hidden_in_tray
+        {
+            let hwnd = tray::capture_current_thread_window();
+            if hwnd != 0 {
+                tray.set_main_hwnd(hwnd);
+            }
+        }
+        self.handle_tray_events(ctx);
+
         let l = self.locale;
         let pal = theme::palette_for(self.theme);
 
@@ -441,6 +689,10 @@ impl eframe::App for ManagerApp {
             self.docker_autostart_checked = true;
             self.docker.start_on_open(ctx);
         }
+        if let Some(tray) = &self.tray {
+            tray.update_status(self.docker.tray_status(self.locale));
+        }
+        self.handle_close_request(ctx);
 
         egui::SidePanel::left("vm_sidebar")
             .resizable(true)
@@ -781,6 +1033,8 @@ impl eframe::App for ManagerApp {
         });
 
         self.show_wizard_window(ctx);
+        self.show_close_prompt(ctx);
+        self.show_stopping_modal(ctx);
     }
 }
 
@@ -1432,6 +1686,9 @@ impl ManagerApp {
 
 /// Launch the desktop `egui` VM Manager window.
 pub fn run_manager(vms_dir: Option<PathBuf>) -> Result<(), String> {
+    if tray::try_activate_existing() {
+        return Ok(());
+    }
     let dir = vms_dir.unwrap_or_else(default_vms_dir);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1446,9 +1703,10 @@ pub fn run_manager(vms_dir: Option<PathBuf>) -> Result<(), String> {
         options,
         Box::new(move |cc| {
             i18n::install_cjk_fonts(&cc.egui_ctx);
-            let app = ManagerApp::new(dir);
+            let mut app = ManagerApp::new(dir);
             theme::apply(&cc.egui_ctx, app.theme);
             i18n::set_locale(&cc.egui_ctx, app.locale);
+            app.tray = TrayHandle::spawn(cc.egui_ctx.clone(), app.docker.tray_status(app.locale));
             Ok(Box::new(app))
         }),
     )

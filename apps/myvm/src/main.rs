@@ -30,6 +30,7 @@ mod ipc;
 mod manager;
 mod manager_settings;
 mod theme;
+mod tray;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

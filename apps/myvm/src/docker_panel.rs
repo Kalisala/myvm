@@ -27,8 +27,9 @@ use crate::i18n::{self, Locale};
 use crate::icons::{self, Icon};
 use crate::ipc;
 use crate::manager::open_in_explorer;
-use crate::manager_settings::{self, ManagerSettings};
+use crate::manager_settings::{self, CloseAction, ManagerSettings};
 use crate::theme::{self, Palette};
+use crate::tray::TrayStatus;
 
 /// How often the containers table is refreshed while the engine's VM runs.
 const WATCH_INTERVAL: Duration = Duration::from_secs(2);
@@ -143,6 +144,8 @@ pub struct DockerPanel {
     vms_dir: PathBuf,
     settings_path: PathBuf,
     start_docker_on_open: bool,
+    ask_on_close: bool,
+    close_action: CloseAction,
     engine: Option<VmEntry>,
     provisioned: bool,
     vm_running: bool,
@@ -176,6 +179,8 @@ impl DockerPanel {
             vms_dir,
             settings_path,
             start_docker_on_open: settings.start_docker_on_open,
+            ask_on_close: settings.ask_on_close,
+            close_action: settings.close_action,
             engine: None,
             provisioned: false,
             vm_running: false,
@@ -215,6 +220,84 @@ impl DockerPanel {
     pub fn sidebar_status(&self, pal: Palette, l: Locale) -> (Color32, &'static str) {
         let view = self.view();
         (view_color(view, pal), i18n::engine_status_label(l, view))
+    }
+
+    /// Whether the Docker engine is currently running or transitioning, so closing the Manager
+    /// window should prompt or apply the configured close behavior.
+    pub fn is_active_for_close(&self) -> bool {
+        matches!(
+            self.view(),
+            EngineView::Running | EngineView::Starting | EngineView::Stopping | EngineView::SettingUp
+        )
+    }
+
+    /// True once the Docker engine VM is no longer running and no stop job is in flight.
+    pub fn is_stopped_for_exit(&self) -> bool {
+        !self.vm_running && self.work().is_none()
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.work() == Some(Work::Stop)
+    }
+
+    pub fn stop_elapsed(&self) -> Option<Duration> {
+        self.work_elapsed(Work::Stop)
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        match &self.notice {
+            Some((false, msg)) => Some(msg.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn ask_on_close(&self) -> bool {
+        self.ask_on_close
+    }
+
+    pub fn close_action(&self) -> CloseAction {
+        self.close_action
+    }
+
+    pub fn set_close_preferences(&mut self, ask_on_close: bool, close_action: CloseAction, l: Locale) {
+        self.ask_on_close = ask_on_close;
+        self.close_action = close_action;
+        let mut settings = ManagerSettings::load(&self.settings_path);
+        settings.ask_on_close = ask_on_close;
+        settings.close_action = close_action;
+        if let Err(e) = settings.save(&self.settings_path) {
+            let msg = match l {
+                Locale::EnUs => format!("Could not save the setting: {e}"),
+                Locale::ZhTw => format!("無法儲存設定：{e}"),
+            };
+            self.notice = Some((false, msg));
+        }
+    }
+
+    pub fn trigger_start(&mut self, ctx: &egui::Context) {
+        if self.view() == EngineView::Stopped {
+            self.request_start(ctx);
+        }
+    }
+
+    pub fn trigger_stop(&mut self, ctx: &egui::Context) {
+        if self.vm_running && self.work() != Some(Work::Stop) {
+            self.request_stop(ctx);
+        }
+    }
+
+    pub fn tray_status(&self, locale: Locale) -> TrayStatus {
+        let view = self.view();
+        TrayStatus {
+            locale,
+            docker_running: view == EngineView::Running,
+            docker_can_start: view == EngineView::Stopped,
+            docker_busy: matches!(
+                view,
+                EngineView::SettingUp | EngineView::Starting | EngineView::Stopping
+            ),
+            status_text: i18n::engine_status_label(locale, view).to_owned(),
+        }
     }
 
     pub fn tick(&mut self, ctx: &egui::Context, live_running: bool) -> bool {
@@ -890,6 +973,52 @@ impl DockerPanel {
             .changed()
         {
             self.set_autostart(autostart, l);
+        }
+        let mut ask_on_close = self.ask_on_close;
+        if ui
+            .checkbox(
+                &mut ask_on_close,
+                l.pick(
+                    "Ask before closing while Docker is running",
+                    "Docker 執行中關閉視窗時先詢問",
+                ),
+            )
+            .changed()
+        {
+            self.set_close_preferences(ask_on_close, self.close_action, l);
+        }
+        if !self.ask_on_close {
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                ui.label(
+                    RichText::new(l.pick("When closing:", "關閉時動作：")).small().color(pal.secondary),
+                );
+                let mut action = self.close_action;
+                let mut changed = false;
+                if ui
+                    .selectable_label(
+                        action == CloseAction::MinimizeToTray,
+                        l.pick("Minimize to tray", "縮小至系統匣"),
+                    )
+                    .clicked()
+                {
+                    action = CloseAction::MinimizeToTray;
+                    changed = true;
+                }
+                if ui
+                    .selectable_label(
+                        action == CloseAction::StopAndQuit,
+                        l.pick("Stop Docker & quit", "停止 Docker 並結束"),
+                    )
+                    .clicked()
+                {
+                    action = CloseAction::StopAndQuit;
+                    changed = true;
+                }
+                if changed {
+                    self.set_close_preferences(false, action, l);
+                }
+            });
         }
         self.show_footer(ui);
     }

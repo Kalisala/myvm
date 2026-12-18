@@ -14,7 +14,23 @@ use crate::theme::Theme;
 
 const FILE_NAME: &str = "manager.toml";
 
+/// What closing the Manager window does while the Docker engine is running (when `ask_on_close`
+/// is turned off).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseAction {
+    /// Hide the Manager window to the system tray and keep the Docker engine running.
+    #[default]
+    MinimizeToTray,
+    /// Cleanly stop the Docker engine VM, then exit MyVM.
+    StopAndQuit,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ManagerSettings {
     /// Start the Docker engine when the manager opens.
@@ -23,6 +39,23 @@ pub struct ManagerSettings {
     pub theme: Theme,
     /// UI language (`en-US` or `zh-TW`).
     pub locale: Locale,
+    /// Prompt before closing the window while the Docker engine is running.
+    #[serde(default = "default_true")]
+    pub ask_on_close: bool,
+    /// Action taken automatically when `ask_on_close` is `false`.
+    pub close_action: CloseAction,
+}
+
+impl Default for ManagerSettings {
+    fn default() -> Self {
+        Self {
+            start_docker_on_open: false,
+            theme: Theme::default(),
+            locale: Locale::default(),
+            ask_on_close: true,
+            close_action: CloseAction::default(),
+        }
+    }
 }
 
 /// Where `manager.toml` lives for a VM folder: its parent, which is the MyVM home for the default
@@ -73,6 +106,8 @@ mod tests {
             start_docker_on_open: true,
             theme: Theme::Light,
             locale: Locale::ZhTw,
+            ask_on_close: false,
+            close_action: CloseAction::StopAndQuit,
         };
         settings.save(&path).unwrap();
         assert_eq!(ManagerSettings::try_load(&path).unwrap(), settings);
@@ -83,11 +118,13 @@ mod tests {
         assert!(!loaded.start_docker_on_open);
         assert_eq!(loaded.theme, Theme::Dark);
         assert_eq!(loaded.locale, Locale::EnUs);
+        assert!(loaded.ask_on_close);
+        assert_eq!(loaded.close_action, CloseAction::MinimizeToTray);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
-    fn older_manager_toml_without_theme_or_locale_loads_with_defaults() {
+    fn older_manager_toml_without_new_fields_loads_with_defaults() {
         let path = temp_file("legacy");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "start_docker_on_open = true\n").unwrap();
@@ -95,6 +132,8 @@ mod tests {
         assert!(loaded.start_docker_on_open);
         assert_eq!(loaded.theme, Theme::Dark);
         assert_eq!(loaded.locale, Locale::EnUs);
+        assert!(loaded.ask_on_close);
+        assert_eq!(loaded.close_action, CloseAction::MinimizeToTray);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

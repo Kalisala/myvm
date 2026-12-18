@@ -1406,11 +1406,11 @@ impl AppsUi {
             let clicked = ui
                 .add_enabled(!typed.is_empty(), egui::Button::new(l.pick("Configure", "設定")))
                 .clicked();
-            if (enter || clicked) && !typed.is_empty() {
-                if let Some(req) = self.select_image(&ctx, &typed, ready) {
-                    requests.push(req);
-                }
-                return;
+            if (enter || clicked)
+                && !typed.is_empty()
+                && let Some(req) = self.select_image(&ctx, &typed, ready)
+            {
+                requests.push(req);
             }
         });
 

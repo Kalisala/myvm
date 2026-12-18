@@ -947,7 +947,7 @@ dependencies = [
 
 [[package]]
 name = "devices"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "arc-swap",
  "cpal",
@@ -1383,7 +1383,7 @@ dependencies = [
 
 [[package]]
 name = "frontend"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "devices",
  "log",
@@ -1746,7 +1746,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hv"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "log",
  "thiserror 2.0.21",
@@ -2203,7 +2203,7 @@ dependencies = [
 
 [[package]]
 name = "machine"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "acpi_tables",
  "devices",
@@ -2311,7 +2311,7 @@ dependencies = [
 
 [[package]]
 name = "myvm"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "devices",
  "eframe",
@@ -2335,7 +2335,7 @@ dependencies = [
 
 [[package]]
 name = "myvm-img"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "storage",
 ]
@@ -3725,7 +3725,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "storage"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "log",
  "serde",
@@ -4212,7 +4212,7 @@ checksum = "daf8dba3b7eb870caf1ddeed7bc9d2a049f3cfdfae7cb521b087cc33ae4c49da"
 
 [[package]]
 name = "usb"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "log",
  "nusb",
