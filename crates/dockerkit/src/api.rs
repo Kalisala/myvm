@@ -935,6 +935,85 @@ pub fn remove_volume(port: u16, name: &str) -> Result<(), String> {
     }
 }
 
+/// A named volume from `GET /volumes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeInfo {
+    pub name: String,
+    pub driver: String,
+    /// Labels the volume was created with. A volume without labels has none.
+    pub labels: BTreeMap<String, String>,
+    pub created_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VolumeEntry {
+    #[serde(rename = "Name", default)]
+    name: String,
+    #[serde(rename = "Driver", default)]
+    driver: String,
+    /// `null` for a volume without labels.
+    #[serde(rename = "Labels", default)]
+    labels: Option<BTreeMap<String, String>>,
+    #[serde(rename = "CreatedAt", default)]
+    created_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VolumeList {
+    /// `null` when there are no volumes.
+    #[serde(rename = "Volumes", default)]
+    volumes: Option<Vec<VolumeEntry>>,
+}
+
+/// Parse the body of `GET /volumes`, which is `{"Volumes": [...]}` (with `null` for none).
+pub fn parse_volume_list(body: &[u8]) -> Result<Vec<VolumeInfo>, String> {
+    let list: VolumeList = serde_json::from_slice(body).map_err(|e| format!("volumes JSON: {e}"))?;
+    Ok(list
+        .volumes
+        .unwrap_or_default()
+        .into_iter()
+        .map(|v| VolumeInfo {
+            name: v.name,
+            driver: v.driver,
+            labels: v.labels.unwrap_or_default(),
+            created_at: v.created_at,
+        })
+        .collect())
+}
+
+/// Every named volume on the engine, from `GET /volumes`.
+pub fn list_volumes(port: u16) -> Result<Vec<VolumeInfo>, String> {
+    let resp = get(port, "/volumes", REQUEST_TIMEOUT).map_err(|e| format!("GET /volumes: {e}"))?;
+    if resp.status != 200 {
+        return Err(error_message(resp.status, &resp.body));
+    }
+    parse_volume_list(&resp.body)
+}
+
+/// Whether `name` is a valid volume name: a letter or digit first, then letters, digits, `_`, `.` or
+/// `-`, and two characters at least (the engine's rule).
+pub fn valid_volume_name(name: &str) -> bool {
+    name.len() >= 2
+        && name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Create the named volume `name` with `labels` (`POST /volumes/create`). A volume that already exists
+/// counts as success: the engine answers 409 for a name in use, and the volume is then left as it is.
+pub fn create_volume(port: u16, name: &str, labels: &BTreeMap<String, String>) -> Result<(), String> {
+    if !valid_volume_name(name) {
+        return Err(format!("'{name}' is not a valid volume name"));
+    }
+    let resp = post_json(port, "/volumes/create", &json!({"Name": name, "Labels": labels}), REQUEST_TIMEOUT)?;
+    if (200..300).contains(&resp.status) {
+        return Ok(());
+    }
+    if resp.status == 409 && volume_labels(port, name)?.is_some() {
+        return Ok(());
+    }
+    Err(error_message(resp.status, &resp.body))
+}
+
 /// One hit of `GET /images/search` (Docker Hub).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchResult {
@@ -1077,21 +1156,30 @@ struct IdReply {
     id: String,
 }
 
-/// Create a container from `spec` and return its id. A name that is taken is reported as such.
-pub fn create_container(port: u16, spec: &ContainerSpec) -> Result<String, String> {
-    if !valid_container_ref(&spec.name) {
-        return Err(format!("'{}' is not a valid container name", spec.name));
+/// Create a container named `name` from a finished JSON body, as [`create_body`] builds one or as an
+/// edited inspect result gives one. Returns its id. The errors are those of [`create_container`].
+pub fn create_container_from_body(port: u16, name: &str, body: &serde_json::Value) -> Result<String, String> {
+    if !valid_container_ref(name) {
+        return Err(format!("'{name}' is not a valid container name"));
     }
-    let path = format!("/containers/create?name={}", encode_query(&spec.name));
-    let resp = post_json(port, &path, &create_body(spec), REQUEST_TIMEOUT)?;
+    let path = format!("/containers/create?name={}", encode_query(name));
+    let resp = post_json(port, &path, body, REQUEST_TIMEOUT)?;
     match resp.status {
         200..=299 => serde_json::from_slice::<IdReply>(&resp.body)
             .map(|r| r.id)
             .map_err(|e| format!("create reply JSON: {e}")),
-        409 => Err(format!("a container named '{}' already exists", spec.name)),
-        404 => Err(format!("image '{}' is not on the engine yet", spec.image)),
+        409 => Err(format!("a container named '{name}' already exists")),
+        404 => Err(format!(
+            "image '{}' is not on the engine yet",
+            body.get("Image").and_then(serde_json::Value::as_str).unwrap_or_default()
+        )),
         status => Err(error_message(status, &resp.body)),
     }
+}
+
+/// Create a container from `spec` and return its id. A name that is taken is reported as such.
+pub fn create_container(port: u16, spec: &ContainerSpec) -> Result<String, String> {
+    create_container_from_body(port, &spec.name, &create_body(spec))
 }
 
 /// Container details from `GET /containers/{id}/json`.
@@ -1206,6 +1294,149 @@ pub fn inspect_container(port: u16, id: &str) -> Result<ContainerInfo, String> {
         return Err(error_message(resp.status, &resp.body));
     }
     parse_container_inspect(&resp.body)
+}
+
+/// Container details as the engine sends them (`GET /containers/{id}/json`), for code that needs more
+/// than [`ContainerInfo`] keeps. The edit flow reads the whole document this way.
+pub fn inspect_container_raw(port: u16, id: &str) -> Result<serde_json::Value, String> {
+    if !valid_container_ref(id) {
+        return Err(format!("'{id}' is not a container id"));
+    }
+    let path = format!("/containers/{id}/json");
+    let resp = get(port, &path, REQUEST_TIMEOUT).map_err(|e| format!("GET {path}: {e}"))?;
+    if resp.status != 200 {
+        return Err(error_message(resp.status, &resp.body));
+    }
+    serde_json::from_slice(&resp.body).map_err(|e| format!("container JSON: {e}"))
+}
+
+/// Image details as the engine sends them (`GET /images/{name}/json`).
+pub fn inspect_image_raw(port: u16, image_ref: &str) -> Result<serde_json::Value, String> {
+    let path = format!("/images/{}/json", encode_path(image_ref));
+    let resp = get(port, &path, REQUEST_TIMEOUT).map_err(|e| format!("GET {path}: {e}"))?;
+    if resp.status != 200 {
+        return Err(error_message(resp.status, &resp.body));
+    }
+    serde_json::from_slice(&resp.body).map_err(|e| format!("image JSON: {e}"))
+}
+
+/// Whether a container called `name` (or with that id) exists: `GET /containers/{name}/json` answers
+/// 200 when it does and 404 when it does not. Stopped containers count.
+pub fn container_exists(port: u16, name: &str) -> Result<bool, String> {
+    if !valid_container_ref(name) {
+        return Err(format!("'{name}' is not a valid container name"));
+    }
+    let path = format!("/containers/{name}/json");
+    let resp = get(port, &path, REQUEST_TIMEOUT).map_err(|e| format!("GET {path}: {e}"))?;
+    match resp.status {
+        200 => Ok(true),
+        404 => Ok(false),
+        status => Err(error_message(status, &resp.body)),
+    }
+}
+
+/// Stop the container `id`, giving it 10 seconds to exit before the engine kills it
+/// (`POST /containers/{id}/stop?t=10`). A container that is already stopped (HTTP 304) is a success.
+pub fn stop_container(port: u16, id: &str) -> Result<(), String> {
+    if !valid_container_ref(id) {
+        return Err(format!("'{id}' is not a container id"));
+    }
+    let path = format!("/containers/{id}/stop?t=10");
+    let resp = request_full(port, "POST", &path, &[], None, CONTAINER_ACTION_TIMEOUT)
+        .map_err(|e| format!("POST {path}: {e}"))?;
+    match resp.status {
+        200..=299 | 304 => Ok(()),
+        status => Err(error_message(status, &resp.body)),
+    }
+}
+
+/// Rename the container `id` to `new_name` (`POST /containers/{id}/rename?name=`). Both the id and the new
+/// name must pass [`valid_container_ref`], so an empty name is refused before any request is sent.
+pub fn rename_container(port: u16, id: &str, new_name: &str) -> Result<(), String> {
+    if !valid_container_ref(id) {
+        return Err(format!("'{id}' is not a container id"));
+    }
+    if !valid_container_ref(new_name) {
+        return Err(format!("'{new_name}' is not a valid container name"));
+    }
+    let path = format!("/containers/{id}/rename?name={}", encode_query(new_name));
+    let resp = request_full(port, "POST", &path, &[], None, CONTAINER_ACTION_TIMEOUT)
+        .map_err(|e| format!("POST {path}: {e}"))?;
+    if (200..300).contains(&resp.status) {
+        Ok(())
+    } else {
+        Err(error_message(resp.status, &resp.body))
+    }
+}
+
+/// Remove the container `id` (`DELETE /containers/{id}?force=&v=0`). `force` removes it while it runs.
+/// Anonymous volumes stay (`v=0`), and a container's named volumes are never removed with it. An id that
+/// is already gone (HTTP 404) counts as removed.
+pub fn remove_container(port: u16, id: &str, force: bool) -> Result<(), String> {
+    if !valid_container_ref(id) {
+        return Err(format!("'{id}' is not a container id"));
+    }
+    let path = format!("/containers/{id}?force={}&v=0", u8::from(force));
+    let resp = request_full(port, "DELETE", &path, &[], None, CONTAINER_ACTION_TIMEOUT)
+        .map_err(|e| format!("DELETE {path}: {e}"))?;
+    match resp.status {
+        200..=299 | 404 => Ok(()),
+        status => Err(error_message(status, &resp.body)),
+    }
+}
+
+/// One path that differs between a container and its image, from `GET /containers/{id}/changes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub path: String,
+    pub kind: ChangeKind,
+}
+
+/// How a path differs from the image: the engine's `Kind` 0, 1 and 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    Modified,
+    Added,
+    Deleted,
+}
+
+#[derive(Deserialize)]
+struct RawChange {
+    #[serde(rename = "Path", default)]
+    path: String,
+    #[serde(rename = "Kind", default)]
+    kind: u8,
+}
+
+/// Parse the body of `GET /containers/{id}/changes`: a list, or `null` when nothing differs from the image.
+pub fn parse_changes(body: &[u8]) -> Result<Vec<Change>, String> {
+    let raw: Option<Vec<RawChange>> = serde_json::from_slice(body).map_err(|e| format!("changes JSON: {e}"))?;
+    raw.unwrap_or_default()
+        .into_iter()
+        .map(|c| {
+            let kind = match c.kind {
+                0 => ChangeKind::Modified,
+                1 => ChangeKind::Added,
+                2 => ChangeKind::Deleted,
+                other => return Err(format!("unknown change kind {other} for {}", c.path)),
+            };
+            Ok(Change { path: c.path, kind })
+        })
+        .collect()
+}
+
+/// What differs between the container `id` and its image (`GET /containers/{id}/changes`).
+pub fn container_changes(port: u16, id: &str) -> Result<Vec<Change>, String> {
+    if !valid_container_ref(id) {
+        return Err(format!("'{id}' is not a container id"));
+    }
+    // Walking a large filesystem takes a while, so this has the long timeout.
+    let path = format!("/containers/{id}/changes");
+    let resp = get(port, &path, CONTAINER_ACTION_TIMEOUT).map_err(|e| format!("GET {path}: {e}"))?;
+    if resp.status != 200 {
+        return Err(error_message(resp.status, &resp.body));
+    }
+    parse_changes(&resp.body)
 }
 
 /// Split a non-TTY log stream into its payload bytes (stdout and stderr, in arrival order).
@@ -2322,5 +2553,175 @@ pub mod tests {
         assert_eq!(parse_port_key("80/sctp"), None);
         assert_eq!(encode_query("a b&c=d/é"), "a%20b%26c%3Dd%2F%C3%A9");
         assert_eq!(encode_path("quay.io/jupyter/base-notebook:latest"), "quay.io/jupyter/base-notebook:latest");
+    }
+    fn unused_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn create_from_body_posts_the_body_unchanged_and_names_a_missing_image() {
+        let body = serde_json::json!({"Image": "nginx:alpine", "Env": ["A=1"], "HostConfig": {"Memory": 5}});
+        let (port, seen) = scripted_engine(vec![(
+            "/containers/create?name=web",
+            vec![http("201 Created", r#"{"Id":"c9","Warnings":[]}"#)],
+        )]);
+        assert_eq!(create_container_from_body(port, "web", &body).unwrap(), "c9");
+        let recorded = seen.lock().unwrap().clone();
+        assert!(recorded[0].0.starts_with("POST /containers/create?name=web HTTP/1.1"));
+        let sent: serde_json::Value = serde_json::from_slice(&recorded[0].1).unwrap();
+        assert_eq!(sent, body);
+
+        assert!(create_container_from_body(unused_port(), "a/b", &body)
+            .unwrap_err()
+            .contains("not a valid container name"));
+        let (port, _) = scripted_engine(vec![(
+            "/containers/create?name=x",
+            vec![http("404 Not Found", r#"{"message":"no such image"}"#)],
+        )]);
+        let missing = serde_json::json!({"Image": "missing:1"});
+        assert_eq!(create_container_from_body(port, "x", &missing).unwrap_err(), "image 'missing:1' is not on the engine yet");
+    }
+
+    #[test]
+    fn rename_posts_the_new_name_and_refuses_bad_names_without_a_request() {
+        let (port, seen) = scripted_engine(vec![
+            ("/containers/old1/rename?name=app-2", vec![http("204 No Content", "")]),
+            ("/containers/old2/rename?name=taken", vec![http("409 Conflict", r#"{"message":"Conflict. The container name is already in use"}"#)]),
+        ]);
+        rename_container(port, "old1", "app-2").unwrap();
+        let recorded = seen.lock().unwrap().clone();
+        assert!(recorded[0].0.starts_with("POST /containers/old1/rename?name=app-2 HTTP/1.1"));
+        assert!(recorded[0].0.contains("Content-Length: 0"), "a body-less POST still sends a length");
+        assert_eq!(
+            rename_container(port, "old2", "taken").unwrap_err(),
+            "Docker said: Conflict. The container name is already in use"
+        );
+
+        let unused = unused_port();
+        assert!(rename_container(unused, "old1", "").unwrap_err().contains("not a valid container name"));
+        assert!(rename_container(unused, "a b", "x").unwrap_err().contains("not a container id"));
+        assert_eq!(seen.lock().unwrap().len(), 2, "the refused calls sent nothing");
+    }
+
+    #[test]
+    fn stop_and_remove_use_their_documented_urls_and_accept_states_already_reached() {
+        let (port, seen) = scripted_engine(vec![
+            ("/containers/web/stop?t=10", vec![http("204 No Content", "")]),
+            ("/containers/idle/stop?t=10", vec![http("304 Not Modified", "")]),
+            ("/containers/web?force=1&v=0", vec![http("204 No Content", "")]),
+            ("/containers/gone?force=0&v=0", vec![http("404 Not Found", r#"{"message":"No such container"}"#)]),
+        ]);
+        stop_container(port, "web").unwrap();
+        stop_container(port, "idle").unwrap();
+        remove_container(port, "web", true).unwrap();
+        remove_container(port, "gone", false).unwrap();
+        let lines: Vec<String> =
+            seen.lock().unwrap().iter().map(|(h, _)| h.lines().next().unwrap_or_default().to_owned()).collect();
+        assert_eq!(
+            lines,
+            [
+                "POST /containers/web/stop?t=10 HTTP/1.1",
+                "POST /containers/idle/stop?t=10 HTTP/1.1",
+                "DELETE /containers/web?force=1&v=0 HTTP/1.1",
+                "DELETE /containers/gone?force=0&v=0 HTTP/1.1",
+            ]
+        );
+        assert!(stop_container(unused_port(), "a/b").unwrap_err().contains("not a container id"));
+        assert!(remove_container(unused_port(), "", true).unwrap_err().contains("not a container id"));
+    }
+
+    #[test]
+    fn raw_inspects_return_the_engines_json_and_container_exists_tells_404_apart() {
+        let (port, seen) = scripted_engine(vec![
+            ("/containers/web/json", vec![http("200 OK", r#"{"Id":"c1","Config":{"Image":"nginx:alpine"}}"#)]),
+            ("/images/nginx:alpine/json", vec![http("200 OK", r#"{"Id":"sha256:1","Config":{"Cmd":["nginx"]}}"#)]),
+            ("/containers/gone/json", vec![http("404 Not Found", r#"{"message":"No such container: gone"}"#)]),
+            ("/containers/bad/json", vec![http("500 Internal Server Error", r#"{"message":"boom"}"#)]),
+        ]);
+        let container = inspect_container_raw(port, "web").unwrap();
+        assert_eq!(container["Config"]["Image"], "nginx:alpine");
+        assert_eq!(inspect_image_raw(port, "nginx:alpine").unwrap()["Config"]["Cmd"][0], "nginx");
+        assert!(container_exists(port, "web").unwrap());
+        assert!(!container_exists(port, "gone").unwrap());
+        assert_eq!(container_exists(port, "bad").unwrap_err(), "Docker said: boom");
+        assert!(inspect_container_raw(port, "a/b").unwrap_err().contains("not a container id"));
+        assert!(container_exists(port, "").unwrap_err().contains("not a valid container name"));
+        let lines: Vec<String> =
+            seen.lock().unwrap().iter().map(|(h, _)| h.lines().next().unwrap_or_default().to_owned()).collect();
+        assert_eq!(lines[0], "GET /containers/web/json HTTP/1.1");
+        assert_eq!(lines[1], "GET /images/nginx:alpine/json HTTP/1.1");
+    }
+
+    #[test]
+    fn changes_read_their_kinds_and_treat_null_as_nothing_changed() {
+        let body = r#"[{"Path":"/etc/nginx/nginx.conf","Kind":0},{"Path":"/var/log/app.log","Kind":1},{"Path":"/tmp/old","Kind":2}]"#;
+        let (port, seen) = scripted_engine(vec![
+            ("/containers/web/changes", vec![http("200 OK", body)]),
+            ("/containers/idle/changes", vec![http("200 OK", "null")]),
+        ]);
+        assert_eq!(
+            container_changes(port, "web").unwrap(),
+            vec![
+                Change { path: "/etc/nginx/nginx.conf".into(), kind: ChangeKind::Modified },
+                Change { path: "/var/log/app.log".into(), kind: ChangeKind::Added },
+                Change { path: "/tmp/old".into(), kind: ChangeKind::Deleted },
+            ]
+        );
+        assert!(container_changes(port, "idle").unwrap().is_empty());
+        assert!(seen.lock().unwrap()[0].0.starts_with("GET /containers/web/changes HTTP/1.1"));
+        assert!(parse_changes(br#"[{"Path":"/x","Kind":9}]"#).unwrap_err().contains("unknown change kind 9"));
+    }
+
+    #[test]
+    fn volume_list_reads_labels_and_treats_null_as_none() {
+        let body = r#"{"Volumes":[{"Name":"myvm-nginx-data","Driver":"local","Labels":{"io.myvm.app":"nginx"},"CreatedAt":"2026-12-18T03:36:00Z","Mountpoint":"/var/lib/docker/volumes/x/_data"},{"Name":"bare","Driver":"local","Labels":null,"CreatedAt":null}],"Warnings":null}"#;
+        let (port, seen) = scripted_engine(vec![("/volumes", vec![http("200 OK", body)])]);
+        let volumes = list_volumes(port).unwrap();
+        assert_eq!(volumes[0].name, "myvm-nginx-data");
+        assert_eq!(volumes[0].labels["io.myvm.app"], "nginx");
+        assert_eq!(volumes[0].created_at.as_deref(), Some("2026-12-18T03:36:00Z"));
+        assert!(volumes[1].labels.is_empty());
+        assert_eq!(volumes[1].created_at, None);
+        assert!(parse_volume_list(br#"{"Volumes":null,"Warnings":null}"#).unwrap().is_empty());
+        assert!(seen.lock().unwrap()[0].0.starts_with("GET /volumes HTTP/1.1"));
+    }
+
+    #[test]
+    fn create_volume_posts_name_and_labels_and_accepts_one_that_exists() {
+        let labels = BTreeMap::from([("io.myvm.app".to_owned(), "nginx".to_owned())]);
+        let (port, seen) = scripted_engine(vec![(
+            "/volumes/create",
+            vec![http("201 Created", r#"{"Name":"data-1","Driver":"local"}"#)],
+        )]);
+        create_volume(port, "data-1", &labels).unwrap();
+        let recorded = seen.lock().unwrap().clone();
+        assert!(recorded[0].0.starts_with("POST /volumes/create HTTP/1.1"));
+        let sent: serde_json::Value = serde_json::from_slice(&recorded[0].1).unwrap();
+        assert_eq!(sent, serde_json::json!({"Name": "data-1", "Labels": {"io.myvm.app": "nginx"}}));
+
+        // A name in use by a volume that exists is success.
+        let (port, _) = scripted_engine(vec![
+            ("/volumes/create", vec![http("409 Conflict", r#"{"message":"volume name in use"}"#)]),
+            ("/volumes/data-1", vec![http("200 OK", r#"{"Name":"data-1","Labels":null}"#)]),
+        ]);
+        create_volume(port, "data-1", &BTreeMap::new()).unwrap();
+
+        // A 409 with no such volume is an error with the engine's message.
+        let (port, _) = scripted_engine(vec![
+            ("/volumes/create", vec![http("409 Conflict", r#"{"message":"volume name in use"}"#)]),
+            ("/volumes/data-1", vec![http("404 Not Found", r#"{"message":"no such volume"}"#)]),
+        ]);
+        assert_eq!(create_volume(port, "data-1", &BTreeMap::new()).unwrap_err(), "Docker said: volume name in use");
+        assert!(create_volume(port, "x/y", &labels).unwrap_err().contains("not a valid volume name"));
+    }
+
+    #[test]
+    fn volume_names_follow_the_engine_rule() {
+        for ok in ["data", "my-vol_1.x", "9lives"] {
+            assert!(valid_volume_name(ok), "{ok} should be valid");
+        }
+        for bad in ["", "x", "-lead", ".lead", "has space", "a/b", "a:b"] {
+            assert!(!valid_volume_name(bad), "{bad} should be refused");
+        }
     }
 }
