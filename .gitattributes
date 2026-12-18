@@ -1,4 +1,4 @@
-# Scripts that run inside the Linux guest must keep LF endings on Windows checkouts.
+# Scripts and Dockerfiles that run inside the Linux guest must keep LF endings on Windows checkouts.
 *.sh text eol=lf
-docs/p0-desktop-spike/Dockerfile text eol=lf
-docs/p0-desktop-spike/app.Dockerfile text eol=lf
+**/Dockerfile text eol=lf
+**/*.Dockerfile text eol=lf
