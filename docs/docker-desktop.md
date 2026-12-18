@@ -5,8 +5,8 @@ person run containers without a terminal, but every app is still a web page or a
 half gives containers a **graphical desktop** on Windows: GUI apps open as windows, and an image
 that only has a shell (`ubuntu`, `python`, `node`) can still be used graphically.
 
-Status: **phase 0 (desktop spike) and phase 0b (toolkit spike) done 2026-12-18; go.** Phases 1 to 5
-(plus the new 1b and 2b) are not started. Plan written on `docker-apps`; spikes run on
+Status: **phases 0, 0b and 1 done 2026-12-18** (phase 1 results in section 12). Phases 1b to 5
+(including 2b) are not started. Plan written on `docker-apps`; spikes run on
 `docker-desktop` (from 0.2.2). Results are in sections 10 and 11; the spikes' working files are in
 `docs/p0-desktop-spike/`. On 2026-12-18 the user also chose a native GUI Docker manager on the
 desktop as the main way to edit containers (section 3.9, phases 1b and 2b).
@@ -609,3 +609,38 @@ What the side chat asked to have checked, now verified on the engine (Docker 29.
 | Build from a Dockerfile | Works (`POST /build`); a two-line derived image (`FROM alpine:3.25`, `RUN echo`) built and was removed |
 | Compose | Not in the engine image. Alpine 3.25 has `docker-cli-compose` (about 32 MiB) and `docker-cli-buildx`; the dock image carries them |
 | Daemon access from the dock | The client in `docker/api.rs` uses TCP only, so host networking replaces both `DOCKER_HOST` and a socket mount |
+
+## 12. Phase 1 results (2026-12-18)
+
+Delivered on `docker-desktop`: the `myvm/desktop` image built through the engine's build API, the
+`myvm-desktop` container service (`docker/desktop.rs`), `--gui-on-demand` with `ShowDisplay` and
+`HideDisplay` over the IPC, the CLI (`myvm docker desktop enable|disable|status|open|term`,
+`myvm ctl <vm> display show|hide|status`), the manager's Desktop card and the tray's "Open desktop".
+
+Checked live on the real engine: cold start with the desktop 103 s (image build included), warm start
+about 23 s; `display show` shows the live frame (not black); closing the window only hides it;
+`show` while visible raises it and keeps its size; sizes outside 320 to 4096 are refused; `desktop
+disable` removes the container and keeps image and volumes; `desktop_x11 = false` recreates the
+container without the X11 volume; an engine idle for 20+ minutes with no window logs no watchdog
+noise and has no 60 s timeout; `myvm docker stop` takes 5 s.
+
+Found and fixed:
+
+- **Stop took 16 s.** `entry.sh` is PID 1 and ignored SIGTERM, so Docker waited its 10 s grace. It now traps TERM.
+- **Docker sends `"ExitCode": null` for an exec that is still running.** `exec_exit_code` parsed it as
+  `i64` and failed; the readiness poll then misreported a slow desktop start. It is now `Option<i64>`.
+- **The poller was the whole idle cost.** Re-reading the EDID (`echo detect`) is expensive: about 5
+  points of one host core at 4 polls a second. The engine alone idles at about 6 %. The poller now
+  polls once a second, and at 4 a second for 4 s after a change (a resize drag gives a run of
+  changes), and uses `read` instead of forking `head`. The desktop now adds about 1.5 points (7.5 %
+  against 6.1 % with no poller), and a resize is applied within about 1 s. The 5 % idle budget in
+  section 6 is therefore not met by the engine VM itself (about 6 % with no desktop); that is a
+  separate item (timer and guest idle wakeups), not the desktop's.
+
+Image size: **570 MB to 511 MB** by dropping `libinput-tools` and `evtest` (they pulled in Python).
+Dropping Mesa and LLVM, as the plan hoped, does **not** work: `wlroots` depends on `mesa-egl` and
+`xwayland` on `mesa-gbm`, and `libEGL` links `libgallium`, which links `libLLVM`. A multi-stage build
+that deleted them gave a 243 MB image, but `libEGL` failed to load ("symbol not found") and `labwc`
+never started. Revisit only with a wlroots built without EGL, which Alpine does not ship.
+
+Still open: plain `--gui` mode was not re-run after the window change; Chinese input in the dock (R13).

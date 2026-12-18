@@ -1230,8 +1230,9 @@ pub fn container_logs(port: u16, id: &str, tail: usize, timestamps: bool) -> Res
 struct ExecState {
     #[serde(rename = "Running", default)]
     running: bool,
+    /// `null` while the exec is still running.
     #[serde(rename = "ExitCode", default)]
-    exit_code: i64,
+    exit_code: Option<i64>,
 }
 
 /// Create an exec instance in container `id` that runs `cmd` with stdin, stdout and stderr
@@ -1265,7 +1266,7 @@ pub fn exec_exit_code(port: u16, exec_id: &str) -> Result<Option<i64>, String> {
         return Err(error_message(resp.status, &resp.body));
     }
     let state: ExecState = serde_json::from_slice(&resp.body).map_err(|e| format!("exec JSON: {e}"))?;
-    Ok((!state.running).then_some(state.exit_code))
+    Ok(if state.running { None } else { Some(state.exit_code.unwrap_or(0)) })
 }
 
 /// Start `cmd` in container `id` as a detached exec instance whose environment is the container's plus
@@ -2203,6 +2204,15 @@ pub(crate) mod tests {
         assert_eq!(info.labels["io.myvm.app"], "nginx");
         assert_eq!(info.published, vec![(8080, 80)]);
         assert_eq!(info.configured_host_ports, vec![5432, 8080]);
+    }
+
+    #[test]
+    fn a_running_exec_reports_no_exit_code_even_when_the_engine_sends_null() {
+        let (port, _seen) = scripted_engine(vec![(
+            "/exec/e1/json",
+            vec![http("200 OK", r#"{"Running":true,"ExitCode":null}"#)],
+        )]);
+        assert_eq!(exec_exit_code(port, "e1").unwrap(), None);
     }
 
     #[test]
