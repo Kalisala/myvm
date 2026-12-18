@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 devices.workspace = true
 dockerkit.workspace = true
+dockui.workspace = true
 frontend.workspace = true
 hv.workspace = true
 machine.workspace = true
@@ -18,7 +19,6 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 eframe.workspace = true
-resvg = "0.45"
 rfd = "0.15"
 # Docker runtime VM: pinned base-image download (rustls TLS) and SHA-512 verification.
 ureq.workspace = true
@@ -27,6 +27,8 @@ sha2 = "0.10"
 [dev-dependencies]
 # The app's tests reuse dockerkit's fake engine and tar reader.
 dockerkit = { workspace = true, features = ["test-support"] }
+# The render_assets example rasterizes the SVG icons itself, so it needs resvg too.
+resvg = "0.45"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

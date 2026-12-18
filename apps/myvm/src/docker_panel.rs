@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use dockui::widgets::{notice_line, strip_terminal_codes};
 use eframe::egui::{self, Align2, Color32, RichText};
 use machine::vm_config::VmEntry;
 
@@ -1422,20 +1423,6 @@ impl DockerPanel {
     }
 }
 
-/// A status line: a green tick for success, a red warning for a failure.
-pub(crate) fn notice_line(ui: &mut egui::Ui, ok: bool, text: &str) {
-    let pal = theme::palette(ui);
-    let (icon, color) = if ok {
-        (Icon::Check, pal.green)
-    } else {
-        (Icon::Warning, pal.red)
-    };
-    ui.horizontal_wrapped(|ui| {
-        icons::inline(ui, icon, 16.0, color);
-        ui.colored_label(color, text);
-    });
-}
-
 fn copy_row(ui: &mut egui::Ui, ctx: &egui::Context, label: &str, text: &str) {
     let pal = theme::palette(ui);
     let l = i18n::locale(ui);
@@ -1461,33 +1448,6 @@ fn last_lines(text: &str, n: usize) -> String {
     let mut lines: Vec<&str> = text.lines().rev().take(n).collect();
     lines.reverse();
     lines.join("\n")
-}
-
-pub(crate) fn strip_terminal_codes(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\u{1b}' => match chars.peek() {
-                Some('[') => {
-                    chars.next();
-                    for d in chars.by_ref() {
-                        if ('\u{40}'..='\u{7e}').contains(&d) {
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
-            },
-            '\n' | '\t' => out.push(c),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 fn find_in_path(name: &str, path_var: &OsStr) -> bool {
@@ -1567,13 +1527,6 @@ mod tests {
         assert!(tail.starts_with("line 11\n"));
         assert!(tail.ends_with("line 40"));
         assert_eq!(last_lines("", 5), "");
-    }
-
-    #[test]
-    fn terminal_codes_are_stripped_from_the_setup_log() {
-        let raw = "\u{1b}[1m\u{1b}[32m*\u{1b}[m service docker added\u{1b}[K\r\n\u{1b}7 42%\u{1b}8 ok\tdone";
-        assert_eq!(strip_terminal_codes(raw), "* service docker added\n 42% ok\tdone");
-        assert_eq!(strip_terminal_codes("plain\nlines"), "plain\nlines");
     }
 
     #[test]

@@ -20,17 +20,16 @@
 mod boot;
 mod console;
 mod docker;
-mod docker_apps_ui;
 mod docker_panel;
 #[cfg(windows)]
 mod gui;
-mod i18n;
-mod icons;
 mod ipc;
 mod manager;
 mod manager_settings;
-mod theme;
 mod tray;
+
+// The shared egui Docker UI lives in the dockui crate. These re-exports keep the old `crate::` paths.
+pub use dockui::{docker_apps_ui, i18n, icons, theme};
 
 use std::path::PathBuf;
 use std::process::ExitCode;

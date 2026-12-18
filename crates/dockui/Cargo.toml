@@ -1,0 +1,14 @@
+[package]
+name = "dockui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The egui Docker UI shared by the Windows manager and the Linux dock. Nothing here may depend on
+# Windows: the platform actions come in through `host`, and the Linux dock builds this crate as-is.
+[dependencies]
+dockerkit.workspace = true
+eframe.workspace = true
+serde.workspace = true
+# Renders the SVG icons (the same version the app used before the move).
+resvg = "0.45"

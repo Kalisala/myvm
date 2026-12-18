@@ -1020,6 +1020,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dockui"
+version = "0.2.2"
+dependencies = [
+ "dockerkit",
+ "eframe",
+ "resvg",
+ "serde",
+]
+
+[[package]]
 name = "document-features"
 version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2325,6 +2335,7 @@ version = "0.2.2"
 dependencies = [
  "devices",
  "dockerkit",
+ "dockui",
  "eframe",
  "env_logger",
  "frontend",

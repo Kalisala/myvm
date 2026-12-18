@@ -12,10 +12,10 @@ use std::sync::Arc;
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, Id};
 use serde::{Deserialize, Serialize};
 
-use crate::docker::desktop_ui_state::{CardStatus, Hint, OpenLabel};
-use crate::docker::state::EngineView;
-use crate::docker::templates::{AppTemplate, OpenSpec};
-use crate::docker::ui_state::RunStage;
+use dockerkit::desktop_ui_state::{CardStatus, Hint, OpenLabel};
+use dockerkit::state::EngineView;
+use dockerkit::templates::{AppTemplate, OpenSpec};
+use dockerkit::ui_state::RunStage;
 
 /// Supported UI locales.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -137,7 +137,7 @@ pub fn install_cjk_fonts(ctx: &egui::Context) -> Option<PathBuf> {
 /// Localized Docker engine sidebar status label.
 pub fn engine_status_label(l: Locale, view: EngineView) -> &'static str {
     if l == Locale::EnUs {
-        return crate::docker::state::status_label(view);
+        return dockerkit::state::status_label(view);
     }
     match view {
         EngineView::NotSetUp => "尚未設定",
@@ -268,7 +268,7 @@ pub fn desktop_x11_saved(l: Locale) -> &'static str {
 /// Localized setup stepper captions.
 pub fn setup_step_label(l: Locale, index: usize) -> &'static str {
     if l == Locale::EnUs {
-        return crate::docker::state::STEP_LABELS.get(index).copied().unwrap_or("");
+        return dockerkit::state::STEP_LABELS.get(index).copied().unwrap_or("");
     }
     match index {
         0 => "下載 Linux 映像檔",
@@ -418,7 +418,7 @@ pub fn relative_age(l: Locale, secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::docker::templates::CATALOGUE;
+    use dockerkit::templates::CATALOGUE;
 
     #[test]
     fn locale_codes_and_toggles_are_symmetric() {

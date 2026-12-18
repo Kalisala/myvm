@@ -1705,6 +1705,12 @@ pub fn run_manager(vms_dir: Option<PathBuf>) -> Result<(), String> {
             .with_icon(std::sync::Arc::new(icons::app_icon_data(64))),
         ..Default::default()
     };
+    // The shared Docker UI opens URLs and terminals through the host, so install the Windows ones
+    // before the first frame.
+    dockui::host::install(dockui::host::HostActions {
+        open_url,
+        open_shell: crate::docker::shell::launch_shell_window,
+    });
     eframe::run_native(
         "MyVM Manager",
         options,

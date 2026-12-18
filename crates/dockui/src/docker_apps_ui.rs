@@ -4,7 +4,7 @@
 //!
 //! Every engine or Docker Hub call runs on a background thread through [`Task`]. This module draws
 //! the screens, records clicks as [`AppsRequest`]s and applies results as they arrive. The rules
-//! are in [`crate::docker::ui_state`] and are unit-tested there.
+//! are in [`dockerkit::ui_state`] and are unit-tested there.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -14,25 +14,24 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke};
 
-use crate::docker::api::{self, ContainerAction, ContainerSummary, ImageSummary};
-use crate::docker::hub::{
+use dockerkit::api::{self, ContainerAction, ContainerSummary, ImageSummary};
+use dockerkit::hub::{
     self, DEFAULT_CATALOG_LIMIT, HubCatalogCache, HubRepo, HubTag, format_compact_count, format_mb, now_unix,
     official_repo_key, short_date,
 };
-use crate::docker::run::{self, RunProgress, RunResult};
-use crate::docker::shell::launch_shell_window;
-use crate::docker::state;
-use crate::docker::templates::{self, AppLaunch, AppTemplate, CATALOGUE};
-use crate::docker::ui_state::{
+use dockerkit::run::{self, RunProgress, RunResult};
+use dockerkit::state;
+use dockerkit::templates::{self, AppLaunch, AppTemplate, CATALOGUE};
+use dockerkit::ui_state::{
     CATEGORIES, EnvRow, ImageDraft, LOGS_TAIL, LogsRegistry, OpenAction, PortRow, QUICK_PICKS, RunStage, RunState,
     SearchDebounce, check_env_rows, check_port_rows, delete_target, image_label, logs_refresh_due, resolve_open,
     size_mib,
 };
-use crate::docker_panel::{notice_line, strip_terminal_codes};
+use crate::host;
 use crate::i18n::{self, Locale};
 use crate::icons::{self, Icon};
-use crate::manager::open_url;
 use crate::theme::{self, Palette};
+use crate::widgets::{notice_line, strip_terminal_codes};
 
 // ----- background tasks --------------------------------------------------------------------------
 
@@ -289,7 +288,7 @@ fn secret_of(launch: &AppLaunch, template: &AppTemplate) -> Option<(String, Stri
 
 fn open_note(result: &RunResult, engine: &str, l: Locale) -> Option<(bool, String)> {
     if let Some(url) = &result.open_url {
-        open_url(url);
+        host::open_url(url);
         let msg = match l {
             Locale::EnUs => format!("Opened {url} in your browser."),
             Locale::ZhTw => format!("已在瀏覽器中開啟 {url}。"),
@@ -298,7 +297,7 @@ fn open_note(result: &RunResult, engine: &str, l: Locale) -> Option<(bool, Strin
     }
     if result.shell_cmd.is_some() {
         return Some(
-            match launch_shell_window(engine, &result.name, result.shell_cmd.as_deref(), &result.name) {
+            match host::open_shell(engine, &result.name, result.shell_cmd.as_deref(), &result.name) {
                 Ok(()) => (
                     true,
                     match l {
@@ -471,7 +470,7 @@ fn container_row(ui: &mut egui::Ui, c: &ContainerSummary, is_busy: bool, request
         let small = |text: &str| RichText::new(text).small().color(pal.secondary);
         let subtitle = c
             .labels
-            .get(crate::docker::ui_state::LABEL_APP)
+            .get(dockerkit::ui_state::LABEL_APP)
             .and_then(|id| templates::find(id))
             .map(|t| i18n::template_title(l, t))
             .unwrap_or(&c.image);
@@ -629,7 +628,7 @@ fn run_card(ui: &mut egui::Ui, job: &mut RunJob) -> bool {
             if let Some(url) = &outcome.result.open_url
                 && ui.small_button(l.pick("Open again", "再次開啟")).clicked()
             {
-                open_url(url);
+                host::open_url(url);
             }
         }
     });
@@ -769,7 +768,7 @@ impl AppsUi {
                 self.detect = Some(Detect { image, state: RunState::default(), task, details_open: false });
             }
             AppsRequest::Open { name, action } => match action {
-                OpenAction::Browser(url) => open_url(&url),
+                OpenAction::Browser(url) => host::open_url(&url),
                 OpenAction::Shell(cmd) => self.open_terminal(engine, &name, cmd.as_deref(), l),
                 OpenAction::Copy(address) => {
                     ctx.copy_text(address);
@@ -782,7 +781,7 @@ impl AppsUi {
                 OpenAction::Unavailable(text) => self.notice = Some((false, text)),
             },
             AppsRequest::Terminal { name } => self.open_terminal(engine, &name, None, l),
-            AppsRequest::OpenUrl(url) => open_url(&url),
+            AppsRequest::OpenUrl(url) => host::open_url(&url),
             AppsRequest::Logs { id, name } => {
                 if self.logs.open(&id, &name) {
                     self.log_views.push(LogsView {
@@ -821,7 +820,7 @@ impl AppsUi {
     }
 
     fn open_terminal(&mut self, engine: &str, name: &str, cmd: Option<&[String]>, l: Locale) {
-        if let Err(e) = launch_shell_window(engine, name, cmd, name) {
+        if let Err(e) = host::open_shell(engine, name, cmd, name) {
             let msg = match l {
                 Locale::EnUs => format!("Could not open a terminal: {e}"),
                 Locale::ZhTw => format!("無法開啟終端機：{e}"),
@@ -2048,7 +2047,7 @@ fn log_body(ui: &mut egui::Ui, view: &mut LogsView, close: &mut bool) {
 #[cfg(test)]
 mod tests {
     use super::{AppsUi, HubCatalogCache, HubRepo, Tab, replace_image_tag, template_matches};
-    use crate::docker::templates;
+    use dockerkit::templates;
     use crate::i18n::{self, Locale};
     use crate::theme::{self, Theme};
     use eframe::egui;

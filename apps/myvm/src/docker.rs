@@ -14,7 +14,7 @@ pub use dockerkit::common::{
     CreateOpts, DEFAULT_API_PORT, DEFAULT_DISK_BYTES, DEFAULT_RAM_MIB, DEFAULT_VCPUS, DEFAULT_VM_NAME, DockerProgress,
     Stage,
 };
-pub use dockerkit::{api, desktop_ui_state, hub, tar, templates, ui_state};
+pub use dockerkit::{api, desktop_ui_state, hub, tar, templates};
 pub mod desktop;
 pub mod publish;
 pub mod run;
