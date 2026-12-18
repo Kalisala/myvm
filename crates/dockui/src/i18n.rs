@@ -385,6 +385,7 @@ pub fn open_badge(l: Locale, t: &AppTemplate) -> Option<&'static str> {
     match t.open {
         OpenSpec::Browser { .. } => Some(l.pick("Browser", "瀏覽器")),
         OpenSpec::Shell { .. } => Some(l.pick("Terminal", "終端機")),
+        OpenSpec::Desktop { .. } => Some(l.pick("Desktop", "桌面")),
         OpenSpec::None => t.connection_hint.map(|_| l.pick("Connection", "連線資訊")),
     }
 }

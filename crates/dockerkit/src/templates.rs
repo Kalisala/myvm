@@ -13,6 +13,9 @@ use std::hash::{BuildHasher, Hasher};
 use std::net::TcpListener;
 
 use crate::api::{self, ContainerSpec, ImageInfo, PortMap, Proto};
+use crate::appimage::{gui_dockerfile, gui_image_tag};
+use crate::desktop_access::apply_desktop_access;
+use crate::terminal::DESKTOP_CONTAINER;
 
 /// How the UI opens a running app. Static form, for the catalogue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +24,8 @@ pub enum OpenSpec {
     Browser { container_port: u16, scheme: &'static str, path: &'static str },
     /// Attach an interactive console that runs `cmd` in the container.
     Shell { cmd: &'static [&'static str] },
+    /// Show the app's window on the MyVM desktop, where `cmd` runs. Only a GUI app has this (see [`GuiSpec`]).
+    Desktop { cmd: &'static [&'static str] },
     /// Nothing to open; the hint says how to connect.
     None,
 }
@@ -30,6 +35,7 @@ pub enum OpenSpec {
 pub enum Open {
     Browser { container_port: u16, scheme: String, path: String },
     Shell { cmd: Vec<String> },
+    Desktop { cmd: Vec<String> },
     None,
 }
 
@@ -40,6 +46,7 @@ impl From<OpenSpec> for Open {
                 Self::Browser { container_port, scheme: scheme.to_owned(), path: path.to_owned() }
             }
             OpenSpec::Shell { cmd } => Self::Shell { cmd: cmd.iter().map(|s| (*s).to_owned()).collect() },
+            OpenSpec::Desktop { cmd } => Self::Desktop { cmd: cmd.iter().map(|s| (*s).to_owned()).collect() },
             OpenSpec::None => Self::None,
         }
     }
@@ -53,6 +60,7 @@ impl Open {
             Self::None => "none".to_owned(),
             Self::Browser { container_port, scheme, path } => format!("browser:{scheme}:{container_port}:{path}"),
             Self::Shell { cmd } => format!("shell:{}", serde_json::to_string(cmd).unwrap_or_else(|_| "[]".to_owned())),
+            Self::Desktop { cmd } => format!("desktop:{}", serde_json::to_string(cmd).unwrap_or_else(|_| "[]".to_owned())),
         }
     }
 
@@ -67,6 +75,9 @@ impl Open {
             let container_port = parts.next()?.parse().ok()?;
             let path = parts.next()?;
             return Some(Self::Browser { container_port, scheme: scheme.to_owned(), path: path.to_owned() });
+        }
+        if let Some(json) = text.strip_prefix("desktop:") {
+            return serde_json::from_str(json).ok().map(|cmd| Self::Desktop { cmd });
         }
         let json = text.strip_prefix("shell:")?;
         serde_json::from_str(json).ok().map(|cmd| Self::Shell { cmd })
@@ -85,6 +96,14 @@ pub struct EnvVar {
     pub secret: bool,
     /// With an empty `default`, generate a random value (for passwords).
     pub random: bool,
+}
+
+/// What a GUI app adds to its catalogue entry. Its image is built from the running desktop image with
+/// `packages` installed (see [`super::appimage`]). `x11` also shares the X11 socket, for apps that need it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuiSpec {
+    pub packages: &'static [&'static str],
+    pub x11: bool,
 }
 
 /// One curated app.
@@ -116,6 +135,8 @@ pub struct AppTemplate {
     pub approx_download_mb: u32,
     /// Shown after start. `<port>` becomes the host port, and `<password>` the first secret value.
     pub connection_hint: Option<&'static str>,
+    /// Set for an app that draws on the desktop. Its `open` is then [`OpenSpec::Desktop`].
+    pub gui: Option<GuiSpec>,
 }
 
 const PASSWORD_PROMPT: EnvVar =
@@ -138,6 +159,7 @@ pub const CATALOGUE: &[AppTemplate] = &[
         tty: false,
         open_stdin: false,
         approx_download_mb: 12,
+        gui: None,
         connection_hint: None,
     },
     AppTemplate {
@@ -156,6 +178,7 @@ pub const CATALOGUE: &[AppTemplate] = &[
         tty: false,
         open_stdin: false,
         approx_download_mb: 20,
+        gui: None,
         connection_hint: None,
     },
     AppTemplate {
@@ -173,6 +196,7 @@ pub const CATALOGUE: &[AppTemplate] = &[
         tty: false,
         open_stdin: false,
         approx_download_mb: 45,
+        gui: None,
         connection_hint: None,
     },
     AppTemplate {
@@ -192,6 +216,7 @@ pub const CATALOGUE: &[AppTemplate] = &[
         tty: false,
         open_stdin: false,
         approx_download_mb: 450,
+        gui: None,
         connection_hint: None,
     },
     AppTemplate {
@@ -215,6 +240,7 @@ pub const CATALOGUE: &[AppTemplate] = &[
         tty: false,
         open_stdin: false,
         approx_download_mb: 300,
+        gui: None,
         connection_hint: None,
     },
     AppTemplate {
@@ -232,6 +258,7 @@ pub const CATALOGUE: &[AppTemplate] = &[
         tty: false,
         open_stdin: false,
         approx_download_mb: 90,
+        gui: None,
         connection_hint: Some("postgresql://postgres:<password>@localhost:<port>/postgres"),
     },
     AppTemplate {
@@ -249,6 +276,7 @@ pub const CATALOGUE: &[AppTemplate] = &[
         tty: false,
         open_stdin: false,
         approx_download_mb: 15,
+        gui: None,
         connection_hint: Some("redis://localhost:<port>"),
     },
     AppTemplate {
@@ -266,6 +294,7 @@ pub const CATALOGUE: &[AppTemplate] = &[
         tty: false,
         open_stdin: false,
         approx_download_mb: 120,
+        gui: None,
         connection_hint: Some("mysql://root:<password>@localhost:<port>"),
     },
     AppTemplate {
@@ -285,6 +314,7 @@ pub const CATALOGUE: &[AppTemplate] = &[
         tty: false,
         open_stdin: false,
         approx_download_mb: 80,
+        gui: None,
         connection_hint: Some("Your browser will warn about the self-signed certificate. Continue, then create the admin account."),
     },
     AppTemplate {
@@ -302,6 +332,7 @@ pub const CATALOGUE: &[AppTemplate] = &[
         tty: false,
         open_stdin: false,
         approx_download_mb: 30,
+        gui: None,
         connection_hint: None,
     },
     AppTemplate {
@@ -319,6 +350,7 @@ pub const CATALOGUE: &[AppTemplate] = &[
         tty: false,
         open_stdin: false,
         approx_download_mb: 4,
+        gui: None,
         connection_hint: None,
     },
 ];
@@ -334,7 +366,20 @@ pub struct AppLaunch {
     pub container: ContainerSpec,
     pub open: Open,
     pub hint: Option<String>,
+    /// An image to build on the engine before the container starts (a GUI app). `None` when the
+    /// container's image is used as it is.
+    pub build: Option<ImageBuild>,
 }
+
+/// An image built on the engine from `dockerfile`, and tagged `tag`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageBuild {
+    pub tag: String,
+    pub dockerfile: String,
+}
+
+/// Refusal, and the hint of a GUI app, when there is no running desktop to build its image on.
+pub const DESKTOP_NOT_RUNNING: &str = "The desktop is not running. Turn it on in the Docker panel first.";
 
 /// Names and host ports already in use on the engine: every container's name, and every host port
 /// that a container publishes or is set up to publish. MyVM's own host forwards are not visible here,
@@ -345,12 +390,18 @@ pub struct Taken {
     pub ports: HashSet<u16>,
     /// Container name the user asked for, used as it is instead of a generated one.
     pub wanted_name: Option<String>,
+    /// The image of the desktop container, which GUI apps are built on. `None` when there is no desktop
+    /// container.
+    pub desktop_image: Option<String>,
 }
 
 /// Collect [`Taken`] from the engine's containers.
 pub fn taken_resources(api_port: u16) -> Result<Taken, String> {
     let mut taken = Taken::default();
     for summary in api::all_containers(api_port)? {
+        if summary.names.iter().any(|name| name.trim_start_matches('/') == DESKTOP_CONTAINER) {
+            taken.desktop_image = Some(summary.image.clone());
+        }
         let info = api::inspect_container(api_port, &summary.id)?;
         taken.names.insert(info.name);
         taken.ports.extend(info.configured_host_ports);
@@ -442,7 +493,7 @@ pub fn spec_from_template(t: &AppTemplate, inputs: &BTreeMap<String, String>, ta
     labels.insert("io.myvm.title".to_owned(), t.title.to_owned());
     labels.insert("io.myvm.open".to_owned(), open.to_label());
 
-    let hint = t.connection_hint.map(|h| {
+    let mut hint = t.connection_hint.map(|h| {
         let first_host = ports.first().map_or(0, |p| p.host);
         fill_hint(h, first_host, first_secret.as_deref())
     });
@@ -450,10 +501,33 @@ pub fn spec_from_template(t: &AppTemplate, inputs: &BTreeMap<String, String>, ta
         labels.insert(LABEL_CONNECT.to_owned(), hint.clone());
     }
 
-    let container = ContainerSpec {
+    let mut image = t.image.to_owned();
+    let mut build = None;
+    let mut cmd: Option<Vec<String>> = t.cmd.map(|c| c.iter().map(|s| (*s).to_owned()).collect());
+    let mut restart_unless_stopped = true;
+    let mut gui_x11 = None;
+    if let (Some(gui), Open::Desktop { cmd: open_cmd }) = (t.gui, &open) {
+        gui_x11 = Some(gui.x11);
+        // A closed window stays closed: the app does not start again on its own.
+        restart_unless_stopped = false;
+        if cmd.is_none() && !open_cmd.is_empty() {
+            cmd = Some(open_cmd.clone());
+        }
+        match &taken.desktop_image {
+            Some(base) => {
+                let dockerfile = gui_dockerfile(base, gui.packages);
+                let tag = gui_image_tag(t.id, &dockerfile);
+                image.clone_from(&tag);
+                build = Some(ImageBuild { tag, dockerfile });
+            }
+            None => hint = Some(DESKTOP_NOT_RUNNING.to_owned()),
+        }
+    }
+
+    let mut container = ContainerSpec {
         name: name.clone(),
-        image: t.image.to_owned(),
-        cmd: t.cmd.map(|c| c.iter().map(|s| (*s).to_owned()).collect()),
+        image,
+        cmd,
         entrypoint: None,
         env,
         tty: t.tty,
@@ -473,10 +547,13 @@ pub fn spec_from_template(t: &AppTemplate, inputs: &BTreeMap<String, String>, ta
         privileged: false,
         network_mode: None,
         shm_size: None,
-        restart_unless_stopped: true,
+        restart_unless_stopped,
         labels,
     };
-    AppLaunch { container, open, hint }
+    if let Some(x11) = gui_x11 {
+        apply_desktop_access(&mut container, x11);
+    }
+    AppLaunch { container, open, hint, build }
 }
 
 /// Container label holding the connection address of an app that has nothing to open.
@@ -621,12 +698,13 @@ pub fn custom_spec(image: &str, info: &ImageInfo, taken: &Taken) -> AppLaunch {
         restart_unless_stopped: true,
         labels,
     };
-    AppLaunch { container, open, hint: None }
+    AppLaunch { container, open, hint: None, build: None }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::tests::{http, scripted_engine};
 
     fn inputs(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
@@ -642,6 +720,9 @@ mod tests {
             assert!(t.image.contains(':'), "{}: image needs a tag", t.id);
             for (container, host) in t.ports {
                 assert!(*container > 0 && *host > 0, "{}: ports must be non-zero", t.id);
+            }
+            if t.gui.is_some() {
+                assert!(matches!(t.open, OpenSpec::Desktop { .. }), "{}: a GUI app opens on the desktop", t.id);
             }
             if let OpenSpec::Browser { container_port, .. } = t.open {
                 assert!(
@@ -664,7 +745,11 @@ mod tests {
     #[test]
     fn spec_from_template_avoids_taken_names_and_ports_and_names_volumes() {
         let nginx = find("nginx").unwrap();
-        let taken = Taken { names: HashSet::from(["myvm-nginx".to_owned()]), ports: HashSet::from([8080u16]), wanted_name: None };
+        let taken = Taken {
+            names: HashSet::from(["myvm-nginx".to_owned()]),
+            ports: HashSet::from([8080u16]),
+            ..Default::default()
+        };
         let launch = spec_from_template(nginx, &BTreeMap::new(), &taken);
         assert_eq!(launch.container.name, "myvm-nginx-2");
         let mapping = launch.container.ports[0];
@@ -801,11 +886,121 @@ mod tests {
             Open::None,
             Open::Browser { container_port: 8888, scheme: "http".into(), path: "/lab".into() },
             Open::Shell { cmd: vec!["bash".into(), "-l".into()] },
+            Open::Desktop { cmd: vec!["firefox".into(), "--new-window".into()] },
+            Open::Desktop { cmd: Vec::new() },
         ];
         for open in cases {
             assert_eq!(Open::from_label(&open.to_label()), Some(open.clone()));
         }
         assert_eq!(Open::from_label("garbage"), None);
+        assert_eq!(Open::from_label("desktop:garbage"), None);
+        assert_eq!(Open::from_label("desktop:{}"), None, "a desktop command is a JSON array");
+    }
+
+    #[test]
+    fn a_desktop_open_label_is_a_json_array_of_the_command() {
+        let open = Open::Desktop { cmd: vec!["firefox".into(), "--new-window".into()] };
+        assert_eq!(open.to_label(), r#"desktop:["firefox","--new-window"]"#);
+        assert_eq!(Open::from(OpenSpec::Desktop { cmd: &["gimp"] }).to_label(), r#"desktop:["gimp"]"#);
+    }
+
+    /// A GUI app that is not in the catalogue. The tests use it for the desktop path only.
+    const FIXTURE: AppTemplate = AppTemplate {
+        id: "fixture-gui",
+        title: "Fixture GUI",
+        description: "A test-only GUI app.",
+        category: "Tools",
+        image: "alpine:3",
+        ports: &[],
+        env: &[],
+        cmd: None,
+        volumes: &[("profile", "/home/app/.mozilla")],
+        binds: &[],
+        open: OpenSpec::Desktop { cmd: &["firefox", "--new-window"] },
+        tty: false,
+        open_stdin: false,
+        approx_download_mb: 1,
+        connection_hint: None,
+        gui: Some(GuiSpec { packages: &["firefox", "font-dejavu"], x11: false }),
+    };
+
+    #[test]
+    fn a_gui_template_is_built_on_the_desktop_image_with_the_desktop_access() {
+        let desktop = "myvm/desktop:abc123def456";
+        let taken = Taken { desktop_image: Some(desktop.to_owned()), ..Default::default() };
+        let launch = spec_from_template(&FIXTURE, &BTreeMap::new(), &taken);
+
+        let dockerfile = gui_dockerfile(desktop, &["firefox", "font-dejavu"]);
+        let tag = gui_image_tag("fixture-gui", &dockerfile);
+        assert_eq!(launch.build, Some(ImageBuild { tag: tag.clone(), dockerfile }));
+        assert_eq!(launch.hint, None);
+        assert_eq!(launch.open, Open::Desktop { cmd: vec!["firefox".into(), "--new-window".into()] });
+
+        let c = &launch.container;
+        assert_eq!(c.name, "myvm-fixture-gui");
+        assert_eq!(c.image, tag);
+        assert_eq!(c.cmd, Some(vec!["firefox".to_owned(), "--new-window".to_owned()]));
+        assert_eq!(
+            c.env,
+            vec![
+                "XDG_RUNTIME_DIR=/tmp/myvm-desktop/wl".to_owned(),
+                "WAYLAND_DISPLAY=wayland-0".to_owned(),
+                "MOZ_ENABLE_WAYLAND=1".to_owned(),
+            ]
+        );
+        assert_eq!(
+            c.volumes,
+            vec![
+                ("myvm-fixture-gui-profile".to_owned(), "/home/app/.mozilla".to_owned()),
+                ("myvm-desktop-run".to_owned(), "/tmp/myvm-desktop".to_owned()),
+            ]
+        );
+        assert_eq!(c.shm_size, Some(1 << 30));
+        assert!(!c.privileged && c.network_mode.is_none());
+        assert!(!c.restart_unless_stopped, "a closed window is not started again");
+        assert_eq!(c.labels["io.myvm.desktop"], "1");
+        assert_eq!(c.labels["io.myvm.open"], r#"desktop:["firefox","--new-window"]"#);
+        assert_eq!(c.labels["io.myvm.app"], "fixture-gui");
+        assert_eq!(c.labels["io.myvm.title"], "Fixture GUI");
+    }
+
+    #[test]
+    fn a_template_command_wins_over_the_desktop_command_and_x11_is_shared_when_asked() {
+        let own = AppTemplate { cmd: Some(&["sh"]), gui: Some(GuiSpec { packages: &[], x11: true }), ..FIXTURE };
+        let taken = Taken { desktop_image: Some("myvm/desktop:abc".to_owned()), ..Default::default() };
+        let c = spec_from_template(&own, &BTreeMap::new(), &taken).container;
+        assert_eq!(c.cmd, Some(vec!["sh".to_owned()]));
+        assert!(c.env.contains(&"DISPLAY=:0".to_owned()));
+        assert!(c.volumes.contains(&("myvm-desktop-x11".to_owned(), "/tmp/.X11-unix".to_owned())));
+    }
+
+    #[test]
+    fn a_gui_template_without_a_desktop_has_no_build_and_says_why() {
+        let launch = spec_from_template(&FIXTURE, &BTreeMap::new(), &Taken::default());
+        assert_eq!(launch.build, None);
+        assert_eq!(launch.container.image, "alpine:3", "the image stays the template's own");
+        assert_eq!(launch.hint.as_deref(), Some("The desktop is not running. Turn it on in the Docker panel first."));
+        assert_eq!(launch.open, Open::Desktop { cmd: vec!["firefox".into(), "--new-window".into()] });
+    }
+
+    #[test]
+    fn taken_resources_finds_the_desktop_image_from_its_container() {
+        let list = r#"[{"Id":"d1","Names":["/myvm-desktop"],"Image":"myvm/desktop:abc123def456","State":"running"},
+            {"Id":"w1","Names":["/web"],"Image":"nginx:alpine","State":"running"}]"#;
+        let inspect = |name: &str, image: &str| {
+            format!(r#"{{"Id":"x","Name":"/{name}","State":{{"Status":"running"}},"Config":{{"Image":"{image}","Tty":false}}}}"#)
+        };
+        let (port, _) = scripted_engine(vec![
+            ("/containers/json", vec![http("200 OK", list)]),
+            ("/containers/d1/json", vec![http("200 OK", &inspect("myvm-desktop", "myvm/desktop:abc123def456"))]),
+            ("/containers/w1/json", vec![http("200 OK", &inspect("web", "nginx:alpine"))]),
+        ]);
+        let taken = taken_resources(port).unwrap();
+        assert_eq!(taken.desktop_image.as_deref(), Some("myvm/desktop:abc123def456"));
+        assert!(taken.names.contains("myvm-desktop") && taken.names.contains("web"));
+
+        let (port, _) = scripted_engine(vec![("/containers/json", vec![http("200 OK", "[]")])]);
+        assert_eq!(taken_resources(port).unwrap().desktop_image, None);
     }
 
     #[test]

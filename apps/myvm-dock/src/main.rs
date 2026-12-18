@@ -34,7 +34,13 @@ fn main() -> ExitCode {
     };
     host::set_engine_port(config.port);
     // The shared UI opens links and terminals through the host, so install ours before the first frame.
-    dockui::host::install(HostActions { open_url: host::open_url, open_shell: host::open_shell });
+    // The dock runs on the desktop, so the desktop is already up and its window is the one it is in.
+    dockui::host::install(HostActions {
+        open_url: host::open_url,
+        open_shell: host::open_shell,
+        prepare_desktop: |_| Ok(()),
+        show_desktop: || {},
+    });
 
     let cache_dir = logic::cache_dir(env::var("XDG_CACHE_HOME").ok().as_deref());
     let cache_file = dockerkit::hub::cache_file_in(&cache_dir);

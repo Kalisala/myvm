@@ -736,10 +736,19 @@ impl AppsUi {
         match request {
             AppsRequest::RunTemplate { id, inputs } => {
                 if let Some(template) = templates::find(id) {
+                    let on_desktop = matches!(template.open, templates::OpenSpec::Desktop { .. });
                     let task = Task::spawn(ctx, move |progress| {
+                        if on_desktop {
+                            // A GUI app's image is built on the desktop image, so the desktop must be up first.
+                            progress(RunProgress::Info("Preparing the desktop".to_owned()));
+                            host::prepare_desktop(port)?;
+                        }
                         let taken = templates::taken_resources(port)?;
                         let (launch, kept) = templates::launch_from_template(port, template, &inputs, &taken)?;
                         let result = run::run_app(port, &launch, progress)?;
+                        if result.show_desktop {
+                            host::show_desktop();
+                        }
                         Ok(RunOutcome { secret: secret_of(&launch, template), result, kept })
                     });
                     self.start_run(i18n::template_title(l, template).to_owned(), task);
@@ -770,6 +779,7 @@ impl AppsUi {
             AppsRequest::Open { name, action } => match action {
                 OpenAction::Browser(url) => host::open_url(&url),
                 OpenAction::Shell(cmd) => self.open_terminal(engine, &name, cmd.as_deref(), l),
+                OpenAction::Desktop => host::show_desktop(),
                 OpenAction::Copy(address) => {
                     ctx.copy_text(address);
                     let msg = match l {

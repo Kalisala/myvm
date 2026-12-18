@@ -1710,6 +1710,8 @@ pub fn run_manager(vms_dir: Option<PathBuf>) -> Result<(), String> {
     dockui::host::install(dockui::host::HostActions {
         open_url,
         open_shell: crate::docker::shell::launch_shell_window,
+        prepare_desktop: crate::docker::host_prepare_desktop,
+        show_desktop: crate::docker::host_show_desktop,
     });
     eframe::run_native(
         "MyVM Manager",

@@ -687,6 +687,45 @@ pub fn open_desktop(entry: &VmEntry, progress: &mut dyn FnMut(DockerProgress)) -
         return Err("the desktop is off for this engine; turn it on with `myvm docker desktop enable`".to_owned());
     }
     start_engine(entry, progress)?;
+    show_desktop_window(entry)
+}
+
+/// Make the desktop ready for an app that draws on it: the desktop container runs and its compositor
+/// answers, and the dock starts with it (best effort). Blocks while the desktop starts, so callers run it
+/// off the UI thread.
+pub(crate) fn prepare_desktop(
+    settings: &DockerSettings,
+    api_port: u16,
+    progress: &mut dyn FnMut(DockerProgress),
+) -> Result<(), String> {
+    if !settings.desktop {
+        return Err("The desktop is off. Turn it on in the Docker panel.".to_owned());
+    }
+    desktop::ensure_desktop(api_port, settings.desktop_x11, progress)?;
+    // An app runs without the dock, so a dock that does not start is reported, not fatal.
+    if let Err(e) = dock::ensure_dock(api_port, progress) {
+        progress(DockerProgress::Log(format!("warning: the dock did not start: {e}")));
+    }
+    Ok(())
+}
+
+/// [`prepare_desktop`] for the shared Docker UI, which knows the engine only by its port. It uses the
+/// default engine's settings and reports nothing.
+pub(crate) fn host_prepare_desktop(api_port: u16) -> Result<(), String> {
+    let entry = load_entry(DEFAULT_VM_NAME)?;
+    let settings = docker_settings(&entry)?;
+    prepare_desktop(&settings, api_port, &mut |_| {})
+}
+
+/// Show the desktop window of the default engine. A failure is ignored: the app is running either way.
+pub(crate) fn host_show_desktop() {
+    if let Ok(entry) = load_entry(DEFAULT_VM_NAME) {
+        let _ = show_desktop_window(&entry);
+    }
+}
+
+/// Show the desktop window of an engine that is running.
+pub(crate) fn show_desktop_window(entry: &VmEntry) -> Result<(), String> {
     match ipc::show_display(&entry.run_state_path(), None)? {
         ipc::IpcResponse::Error { message } => Err(display_error_hint(&message)),
         _ => Ok(()),

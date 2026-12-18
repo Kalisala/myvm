@@ -2,7 +2,9 @@
 //! Docker Hub client. Nothing here touches Windows, so a Linux binary can reuse it.
 
 pub mod api;
+pub mod appimage;
 pub mod common;
+pub mod desktop_access;
 pub mod desktop_status;
 pub mod desktop_ui_state;
 pub mod display;

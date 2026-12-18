@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use super::api::{self, PortMap, Proto};
 use super::templates;
-use super::{docker_settings, load_entry};
+use super::{docker_settings, load_entry, show_desktop_window};
 
 pub use dockerkit::run::*;
 
@@ -36,14 +36,20 @@ pub fn run_cmd(args: &[String]) -> ExitCode {
 
 fn run_with(opts: &RunOpts) -> Result<(), String> {
     let entry = load_entry(&opts.engine)?;
-    let api_port = docker_settings(&entry)?.api_port;
+    let settings = docker_settings(&entry)?;
+    let api_port = settings.api_port;
     if !api::ping(api_port) {
         return Err(format!("engine '{}' is not answering; start it with `myvm docker start`", opts.engine));
+    }
+    let template = templates::find(&opts.target);
+    if template.is_some_and(|t| matches!(t.open, templates::OpenSpec::Desktop { .. })) {
+        // A GUI app's image is built on the desktop image, so the desktop must be up before it is looked at.
+        super::prepare_desktop(&settings, api_port, &mut super::print_cli)?;
     }
     let mut taken = templates::taken_resources(api_port)?;
     taken.wanted_name = opts.name.clone();
 
-    let launch = if let Some(template) = templates::find(&opts.target) {
+    let launch = if let Some(template) = template {
         let mut inputs = BTreeMap::new();
         for (name, value) in &opts.env {
             inputs.insert(name.clone(), value.clone());
@@ -72,6 +78,12 @@ fn run_with(opts: &RunOpts) -> Result<(), String> {
 
     let result = run_app(api_port, &launch, &mut cli_progress)?;
     println!("Started {}", result.name);
+    if result.show_desktop {
+        match show_desktop_window(&entry) {
+            Ok(()) => println!("Shown on the desktop."),
+            Err(e) => eprintln!("docker run: warning: the desktop window did not open: {e}"),
+        }
+    }
     if let Some(url) = &result.open_url {
         println!("Open: {url}");
     }
@@ -104,6 +116,7 @@ pub fn apps_cmd(args: &[String]) -> ExitCode {
                 format!("browser {}", browser_url(scheme, host, path))
             }
             templates::OpenSpec::Shell { cmd } => format!("shell {}", cmd.join(" ")),
+            templates::OpenSpec::Desktop { cmd } => format!("desktop {}", cmd.join(" ")),
             templates::OpenSpec::None => "-".to_owned(),
         };
         println!("{:<10} {:<30} {:<12} {:<38} {:<11} {opens}", t.id, t.title, t.category, t.image, ports);

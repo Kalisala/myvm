@@ -390,6 +390,7 @@ impl ImageDraft {
             container: ContainerSpec::default(),
             open: Open::None,
             hint: None,
+            build: None,
         });
         let container = &mut launch.container;
         // Volumes carry the container's name, so a renamed container never shares another's data.
@@ -422,6 +423,8 @@ pub enum OpenAction {
     Browser(String),
     /// Open a terminal in the container: the given program, or the container's default shell.
     Shell(Option<Vec<String>>),
+    /// Show the desktop window, where the app draws.
+    Desktop,
     /// Nothing to open, but this address connects to the app. The button copies it.
     Copy(String),
     /// Nothing to open; the text says what to do instead.
@@ -464,6 +467,7 @@ pub fn resolve_open(labels: &BTreeMap<String, String>, ports: &[PortEntry]) -> O
             None => OpenAction::Unavailable("This app's web port is not published, so there is nothing to open.".into()),
         },
         Some(Open::Shell { cmd }) => OpenAction::Shell(Some(cmd).filter(|c| !c.is_empty())),
+        Some(Open::Desktop { .. }) => OpenAction::Desktop,
         Some(Open::None) => match labels.get(templates::LABEL_CONNECT) {
             Some(address) => OpenAction::Copy(address.clone()),
             None => OpenAction::Unavailable("Connect with the details shown when this app started.".into()),
@@ -490,6 +494,7 @@ pub fn open_badge(t: &AppTemplate) -> Option<&'static str> {
     match t.open {
         templates::OpenSpec::Browser { .. } => Some("Opens in browser"),
         templates::OpenSpec::Shell { .. } => Some("Opens a terminal"),
+        templates::OpenSpec::Desktop { .. } => Some("Opens on the desktop"),
         templates::OpenSpec::None => t.connection_hint.map(|_| "Connection details"),
     }
 }
@@ -816,6 +821,8 @@ mod tests {
 
         let py = labels(&[(LABEL_OPEN, "shell:[\"python3\"]")]);
         assert_eq!(resolve_open(&py, &[]), OpenAction::Shell(Some(vec!["python3".into()])));
+        let gui = BTreeMap::from([(LABEL_OPEN.to_owned(), Open::Desktop { cmd: vec!["firefox".into()] }.to_label())]);
+        assert_eq!(resolve_open(&gui, &[]), OpenAction::Desktop);
         let bare_shell = labels(&[(LABEL_OPEN, "shell:[]")]);
         assert_eq!(resolve_open(&bare_shell, &[]), OpenAction::Shell(None), "an empty command means the default shell");
 

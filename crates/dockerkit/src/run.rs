@@ -7,8 +7,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::api::{self, ContainerAction, PullProgress};
+use super::appimage::build_gui_image;
 use super::common::DEFAULT_VM_NAME;
-use super::templates::{AppLaunch, Open};
+use super::templates::{AppLaunch, DESKTOP_NOT_RUNNING, Open};
 
 /// How long a started container may take to reach `running`.
 pub const RUNNING_TIMEOUT: Duration = Duration::from_secs(30);
@@ -37,6 +38,8 @@ pub struct RunResult {
     /// The program a console should run, for a shell app.
     pub shell_cmd: Option<Vec<String>>,
     pub hint: Option<String>,
+    /// The app draws on the desktop, so the desktop window should be shown.
+    pub show_desktop: bool,
 }
 
 /// What a container's state means while an app starts.
@@ -144,11 +147,26 @@ fn wait_until_running(api_port: u16, id: &str, name: &str) -> Result<(), String>
     }
 }
 
-/// Start an app: pull if needed, create the container, start it, wait until it runs, and compute
-/// what to open. A container that fails to start is removed again, so no half-made app is left.
+/// Start an app: pull or build its image if needed, create the container, start it, wait until it runs,
+/// and compute what to open. A GUI app's image is built from the desktop image when the engine does not
+/// have it yet. A container that fails to start is removed again, so no half-made app is left.
+///
+/// A launch that opens on the desktop but has no build is refused before the engine is asked anything:
+/// its image needs the running desktop, which is not there.
 pub fn run_app(api_port: u16, launch: &AppLaunch, on_progress: &mut dyn FnMut(RunProgress)) -> Result<RunResult, String> {
     let spec = &launch.container;
-    ensure_image(api_port, &spec.image, on_progress)?;
+    let shows_desktop = matches!(launch.open, Open::Desktop { .. });
+    if shows_desktop && launch.build.is_none() {
+        return Err(DESKTOP_NOT_RUNNING.to_owned());
+    }
+    match &launch.build {
+        Some(build) => {
+            if !api::image_exists(api_port, &build.tag) {
+                build_gui_image(api_port, &build.tag, &build.dockerfile, on_progress)?;
+            }
+        }
+        None => ensure_image(api_port, &spec.image, on_progress)?,
+    }
 
     let id = api::create_container(api_port, spec)?;
     on_progress(RunProgress::Info(format!("Starting {}", spec.name)));
@@ -172,7 +190,7 @@ pub fn run_app(api_port: u16, launch: &AppLaunch, on_progress: &mut dyn FnMut(Ru
         Open::Shell { cmd } => Some(cmd.clone()),
         _ => None,
     };
-    Ok(RunResult { id, name: spec.name.clone(), open_url, shell_cmd, hint: launch.hint.clone() })
+    Ok(RunResult { id, name: spec.name.clone(), open_url, shell_cmd, hint: launch.hint.clone(), show_desktop: shows_desktop })
 }
 
 /// Options of `myvm docker run`.
@@ -236,7 +254,11 @@ fn parse_port_map(text: &str) -> Result<(u16, u16), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::templates;
+    use crate::api::ContainerSpec;
+    use crate::api::tests::{chunked_reply, http, scripted_engine};
+    use crate::appimage::{gui_dockerfile, gui_image_tag};
+    use crate::tar::read_back;
+    use crate::templates::{self, ImageBuild};
     use std::collections::BTreeMap;
 
     fn args(list: &[&str]) -> Vec<String> {
@@ -309,5 +331,99 @@ mod tests {
         drop(listener);
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         assert!(!wait_for_port(closed, Duration::from_millis(200)));
+    }
+
+    /// A GUI launch as the templates build it, for a desktop at `myvm/desktop:abc123def456`.
+    fn gui_launch() -> AppLaunch {
+        let dockerfile = gui_dockerfile("myvm/desktop:abc123def456", &["firefox"]);
+        let tag = gui_image_tag("firefox", &dockerfile);
+        AppLaunch {
+            container: ContainerSpec {
+                name: "myvm-firefox".into(),
+                image: tag.clone(),
+                cmd: Some(vec!["firefox".into()]),
+                restart_unless_stopped: false,
+                ..Default::default()
+            },
+            open: Open::Desktop { cmd: vec!["firefox".into()] },
+            hint: None,
+            build: Some(ImageBuild { tag, dockerfile }),
+        }
+    }
+
+    /// The request lines the fake engine saw, as `METHOD path`, in order.
+    fn requests(seen: &crate::api::tests::Recorded) -> Vec<String> {
+        seen.lock().unwrap().iter().map(|(head, _)| head.lines().next().unwrap_or_default().trim_end_matches(" HTTP/1.1").to_owned()).collect()
+    }
+
+    #[test]
+    fn a_missing_gui_image_is_built_then_the_app_is_created_started_and_shown() {
+        let launch = gui_launch();
+        let tag = launch.build.as_ref().unwrap().tag.clone();
+        let (port, seen) = scripted_engine(vec![
+            ("/build", chunked_reply("200 OK", &[b"{\"stream\":\"Step 1/3 : FROM myvm/desktop\\n\"}\n"])),
+            ("/containers/create", vec![http("201 Created", r#"{"Id":"c1"}"#)]),
+            ("/containers/c1/start", vec![http("204 No Content", "")]),
+            ("/containers/c1/json", vec![http("200 OK", r#"{"Id":"c1","Name":"/myvm-firefox","State":{"Status":"running"},"Config":{"Image":"x","Tty":false}}"#)]),
+        ]);
+        let mut progress = Vec::new();
+        let result = run_app(port, &launch, &mut |p| progress.push(p)).unwrap();
+
+        let sent = requests(&seen);
+        assert_eq!(sent.len(), 5, "{sent:?}");
+        assert!(sent[0].starts_with("GET /images/") && sent[0].contains(&tag), "image check first: {sent:?}");
+        assert!(sent[1].starts_with("POST /build?t=") && sent[1].ends_with("&rm=1&forcerm=1"), "build second: {sent:?}");
+        assert_eq!(
+            sent[2..],
+            ["POST /containers/create?name=myvm-firefox", "POST /containers/c1/start", "GET /containers/c1/json"],
+            "create, start, then wait for running"
+        );
+        let build_body = seen.lock().unwrap()[1].1.clone();
+        assert_eq!(read_back(&build_body)[0].0, "Dockerfile");
+        assert!(progress.iter().any(|p| *p == RunProgress::Info("Step 1/3 : FROM myvm/desktop".into())));
+
+        assert_eq!(result.name, "myvm-firefox");
+        assert!(result.show_desktop, "a desktop app asks for the desktop window");
+        assert_eq!(result.open_url, None, "a desktop app waits for no port");
+        assert_eq!(result.shell_cmd, None);
+    }
+
+    #[test]
+    fn a_gui_image_the_engine_already_has_is_not_built_again() {
+        let launch = gui_launch();
+        let tag = launch.build.as_ref().unwrap().tag.clone();
+        let exists: &'static str = Box::leak(format!("/images/{tag}/json").into_boxed_str());
+        let (port, seen) = scripted_engine(vec![
+            (exists, vec![http("200 OK", "{}")]),
+            ("/containers/create", vec![http("201 Created", r#"{"Id":"c1"}"#)]),
+            ("/containers/c1/start", vec![http("204 No Content", "")]),
+            ("/containers/c1/json", vec![http("200 OK", r#"{"Id":"c1","Name":"/myvm-firefox","State":{"Status":"running"},"Config":{"Image":"x","Tty":false}}"#)]),
+        ]);
+        run_app(port, &launch, &mut |_| {}).unwrap();
+        let sent = requests(&seen);
+        assert_eq!(sent.len(), 4, "{sent:?}");
+        assert!(!sent.iter().any(|line| line.starts_with("POST /build")), "{sent:?}");
+    }
+
+    #[test]
+    fn a_desktop_launch_without_a_build_is_refused_before_the_engine_is_asked() {
+        let mut launch = gui_launch();
+        launch.build = None;
+        let (port, seen) = scripted_engine(vec![]);
+        let err = run_app(port, &launch, &mut |_| {}).unwrap_err();
+        assert_eq!(err, "The desktop is not running. Turn it on in the Docker panel first.");
+        assert!(seen.lock().unwrap().is_empty(), "no request reached the engine");
+    }
+
+    #[test]
+    fn a_failed_gui_build_stops_before_the_container_is_created() {
+        let launch = gui_launch();
+        let (port, seen) = scripted_engine(vec![(
+            "/build",
+            chunked_reply("200 OK", &[b"{\"stream\":\"Step 2/3\\n\"}\n", b"{\"errorDetail\":{\"message\":\"E: unable to select packages: firefox\"}}\n"]),
+        )]);
+        let err = run_app(port, &launch, &mut |_| {}).unwrap_err();
+        assert!(err.contains("E: unable to select packages: firefox"), "{err}");
+        assert!(!requests(&seen).iter().any(|line| line.starts_with("POST /containers/create")));
     }
 }

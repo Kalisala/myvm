@@ -21,6 +21,11 @@ pub struct HostActions {
     pub open_url: fn(&str),
     /// Open a terminal in a container. See [`OpenShellFn`].
     pub open_shell: OpenShellFn,
+    /// Make the desktop ready before an app that draws on it starts: the desktop container runs and its
+    /// compositor answers. The argument is the engine's API port. An error is shown to the user.
+    pub prepare_desktop: fn(u16) -> Result<(), String>,
+    /// Show the desktop window, where the apps draw.
+    pub show_desktop: fn(),
 }
 
 static HOST: OnceLock<HostActions> = OnceLock::new();
@@ -40,6 +45,17 @@ pub fn open_url(url: &str) {
 /// `Unsupported` error rather than pretending a window opened.
 pub fn open_shell(engine: &str, container: &str, cmd: Option<&[String]>, title: &str) -> io::Result<()> {
     open_shell_in(&HOST, engine, container, cmd, title)
+}
+
+/// Make the desktop ready for an app on the engine at `api_port`, through the installed host. Without a
+/// host there is no desktop to prepare, so this succeeds.
+pub fn prepare_desktop(api_port: u16) -> Result<(), String> {
+    prepare_desktop_in(&HOST, api_port)
+}
+
+/// Show the desktop window through the installed host. Does nothing without a host.
+pub fn show_desktop() {
+    show_desktop_in(&HOST);
 }
 
 // The `*_in` functions take the slot as a parameter so the tests can use their own slot. The
@@ -65,6 +81,19 @@ fn open_shell_in(
     match slot.get() {
         Some(host) => (host.open_shell)(engine, container, cmd, title),
         None => Err(io::Error::new(io::ErrorKind::Unsupported, "no host is installed to open a terminal")),
+    }
+}
+
+fn prepare_desktop_in(slot: &OnceLock<HostActions>, api_port: u16) -> Result<(), String> {
+    match slot.get() {
+        Some(host) => (host.prepare_desktop)(api_port),
+        None => Ok(()),
+    }
+}
+
+fn show_desktop_in(slot: &OnceLock<HostActions>) {
+    if let Some(host) = slot.get() {
+        (host.show_desktop)();
     }
 }
 
@@ -99,16 +128,55 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 
+    /// Desktop calls the fakes below record, in order: `prepare:<port>` and `show`.
+    static DESKTOP_CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn record_prepare(api_port: u16) -> Result<(), String> {
+        DESKTOP_CALLS.lock().unwrap().push(format!("prepare:{api_port}"));
+        if api_port == 0 { Err("the desktop is off".to_owned()) } else { Ok(()) }
+    }
+
+    fn record_show() {
+        DESKTOP_CALLS.lock().unwrap().push("show".to_owned());
+    }
+
+    #[test]
+    fn without_a_host_the_desktop_needs_nothing_and_an_installed_host_gets_the_calls() {
+        let slot = OnceLock::new();
+        assert_eq!(prepare_desktop_in(&slot, 2375), Ok(()), "no host means no desktop to prepare");
+        show_desktop_in(&slot);
+
+        install_in(
+            &slot,
+            HostActions { open_url: record_url, open_shell: record_shell, prepare_desktop: record_prepare, show_desktop: record_show },
+        );
+        DESKTOP_CALLS.lock().unwrap().clear();
+        assert_eq!(prepare_desktop_in(&slot, 2375), Ok(()));
+        assert_eq!(prepare_desktop_in(&slot, 0), Err("the desktop is off".to_owned()));
+        show_desktop_in(&slot);
+        assert_eq!(*DESKTOP_CALLS.lock().unwrap(), vec!["prepare:2375", "prepare:0", "show"]);
+    }
+
     #[test]
     fn an_installed_host_receives_the_calls_and_the_first_install_wins() {
         let slot = OnceLock::new();
-        install_in(&slot, HostActions { open_url: record_url, open_shell: record_shell });
+        install_in(
+            &slot,
+            HostActions {
+                open_url: record_url,
+                open_shell: record_shell,
+                prepare_desktop: |_| Ok(()),
+                show_desktop: || {},
+            },
+        );
         // A later install must be ignored: the wrappers still reach the first host.
         install_in(
             &slot,
             HostActions {
                 open_url: refuse_everything,
                 open_shell: |_, _, _, _| Err(io::Error::other("the second host must not be called")),
+                prepare_desktop: |_| Err("the second host must not be called".to_owned()),
+                show_desktop: || panic!("the second host must not be called"),
             },
         );
 
