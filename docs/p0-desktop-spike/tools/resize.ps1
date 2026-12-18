@@ -10,7 +10,7 @@ public class R2 {
 }
 "@
 $script:hw=[IntPtr]::Zero
-[R2]::EnumWindows({ param($h,$l) if([R2]::IsWindowVisible($h)){ $sb=New-Object System.Text.StringBuilder 256; [void][R2]::GetWindowText($h,$sb,256); if($sb.ToString() -like "MyVM*"){ $script:hw=$h; return $false } }; return $true },[IntPtr]::Zero) | Out-Null
+[R2]::EnumWindows({ param($h,$l) if([R2]::IsWindowVisible($h)){ $sb=New-Object System.Text.StringBuilder 256; [void][R2]::GetWindowText($h,$sb,256); if($sb.ToString() -like "MyVM*F12: HUD*"){ $script:hw=$h; return $false } }; return $true },[IntPtr]::Zero) | Out-Null
 $t=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 [void][R2]::SetWindowPos($script:hw,[IntPtr]::Zero,0,0,$W,$H,0x0006)
 Write-Output "resized at $t"

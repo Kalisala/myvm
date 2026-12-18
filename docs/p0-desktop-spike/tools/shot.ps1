@@ -1,4 +1,4 @@
-param([string]$Out, [string]$Title = "MyVM")
+param([string]$Out, [string]$Title = "MyVM*F12: HUD*")
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System; using System.Runtime.InteropServices; using System.Text;
@@ -21,7 +21,7 @@ $found = [IntPtr]::Zero
   if ([W]::IsWindowVisible($h)) {
     $sb = New-Object System.Text.StringBuilder 256
     [void][W]::GetWindowText($h, $sb, 256)
-    if ($sb.ToString() -like "$Title*") { $script:found = $h; return $false }
+    if ($sb.ToString() -like $Title) { $script:found = $h; return $false }
   }
   return $true }, [IntPtr]::Zero) | Out-Null
 if ($found -eq [IntPtr]::Zero) { Write-Output "no window titled '$Title*'"; exit 2 }

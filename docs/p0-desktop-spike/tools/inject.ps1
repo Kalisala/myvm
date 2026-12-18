@@ -1,4 +1,4 @@
-param([string]$Action, [int]$X = 0, [int]$Y = 0, [string]$Text = "", [string]$Title = "MyVM")
+param([string]$Action, [int]$X = 0, [int]$Y = 0, [string]$Text = "", [string]$Title = "MyVM*F12: HUD*")
 # Posts messages straight to the VM window, so the user's real mouse/keyboard focus is untouched.
 Add-Type @"
 using System; using System.Runtime.InteropServices; using System.Text;
@@ -13,7 +13,7 @@ public class I {
 $script:hwnd = [IntPtr]::Zero
 [I]::EnumWindows({ param($h, $l)
   if ([I]::IsWindowVisible($h)) { $sb = New-Object System.Text.StringBuilder 256; [void][I]::GetWindowText($h, $sb, 256)
-    if ($sb.ToString() -like "$Title*") { $script:hwnd = $h; return $false } }
+    if ($sb.ToString() -like $Title) { $script:hwnd = $h; return $false } }
   return $true }, [IntPtr]::Zero) | Out-Null
 if ($script:hwnd -eq [IntPtr]::Zero) { Write-Output "no window"; exit 2 }
 function Pos($x, $y) { [IntPtr](($y -shl 16) -bor ($x -band 0xFFFF)) }

@@ -5,9 +5,11 @@ person run containers without a terminal, but every app is still a web page or a
 half gives containers a **graphical desktop** on Windows: GUI apps open as windows, and an image
 that only has a shell (`ubuntu`, `python`, `node`) can still be used graphically.
 
-Status: **phase 0 (spike) done 2026-12-18, go for the container design.** Phases 1 to 5 are not
-started. Plan written on `docker-apps`; spike run on `docker-desktop` (from 0.2.2). Results are in
-section 10; the spike's working files are in `docs/p0-desktop-spike/`.
+Status: **phase 0 (desktop spike) and phase 0b (toolkit spike) done 2026-12-18; go.** Phases 1 to 5
+(plus the new 1b and 2b) are not started. Plan written on `docker-apps`; spikes run on
+`docker-desktop` (from 0.2.2). Results are in sections 10 and 11; the spikes' working files are in
+`docs/p0-desktop-spike/`. On 2026-12-18 the user also chose a native GUI Docker manager on the
+desktop as the main way to edit containers (section 3.9, phases 1b and 2b).
 
 ## 1. Goals and non-goals
 
@@ -22,6 +24,12 @@ Goals
    new work.
 4. Work on engines that already exist. No "delete and recreate your engine" step.
 5. English and zh-TW for every string, like the rest of the manager.
+6. **Manage containers from the desktop without typing.** A native Docker manager runs on the
+   desktop and does these nine jobs with forms and buttons (decided 2026-12-18, section 3.9):
+   environment variables, config files (bind mounts and files inside a container), named
+   volumes, command override, port mappings, compose override files, a derived image from a
+   Dockerfile, installing software inside a running container, and `docker commit`. `foot` and
+   the `docker` CLI stay available as the advanced and backup path, not the main one.
 
 Non-goals (this half)
 
@@ -174,6 +182,67 @@ a control channel the framebuffer and input do not:
 Files can go in without the agent: drag a file onto the window and the host uses the Docker
 archive endpoint (`PUT /containers/{id}/archive`) to place it in the container.
 
+### 3.9 The in-desktop Docker manager (`myvm-dock`)
+
+Decision (2026-12-18, from the user's side-chat answer "option 3, foot and cli can stay as
+backup"): the main way to change containers from the desktop is a **native GUI app that runs on
+the desktop**, not a terminal. `foot` and the CLI remain for advanced use.
+
+**Shape.** `myvm-dock` is a Wayland client in its own unprivileged container (`myvm/dock`),
+started by the desktop service and opened at desktop start. It shares the Wayland volume with
+the desktop and a data volume `myvm-dock-data` (compose files, Dockerfiles, saved forms). It uses
+host networking, so it reaches the engine at `127.0.0.1:2375`. The existing client in
+`docker/api.rs` speaks plain HTTP to a TCP port, so **no daemon socket mount and no `DOCKER_HOST`
+are needed**. (The desktop container needs neither; it only has `docker-cli` for the terminal.)
+Guest paths that bind-mount config files live under a `/srv/myvm` directory that the dock
+mounts read-write.
+
+**Toolkit: egui (eframe, glow, Wayland), sharing code with the Windows manager.** Reasons: the
+manager's Docker UI is already egui (about 3,500 lines in `docker_apps_ui.rs` and
+`docker_panel.rs`, with en-US and zh-TW strings, themes and icons), `docker/api.rs`, `templates.rs`,
+`state.rs` and `ui_state.rs` have almost no Windows dependencies, and one UI means a feature added
+once appears in both places. A GTK or Qt app would be a rewrite and a second place to translate.
+The price is software OpenGL (Mesa `llvmpipe`) in the dock's image and weaker input-method
+support than GTK. The phase 0b spike (section 11) tested this on 2026-12-18 and **the gates
+passed**: egui runs as a Wayland client on `llvmpipe`, a full repaint costs about 28 ms, idle
+costs nothing measurable, and mouse, keyboard and CJK text work. The one gate left open is a
+Chinese IME (R13). If that fails, the fallback is paste-from-clipboard and the guest IME in phase 3,
+and only then a GTK4 rewrite of the input fields.
+
+**Code layout.** Move the portable parts of `apps/myvm/src/docker/` (`api`, `templates`, `state`,
+`ui_state`, `run`, `hub`, `publish`'s pure helpers) into a workspace crate (working name
+`crates/dockerkit`), and the egui panels, theme, icons and i18n that do not touch Win32 into a
+UI crate. `shell.rs`, the tray and the manager shell stay in `apps/myvm`. A new binary crate
+`apps/myvm-dock` is the Linux front end. The dev host has only the `x86_64-pc-windows-msvc` Rust
+target, so the Linux binary is **built inside Alpine in the engine** (multi-stage Dockerfile, musl
+with `-C target-feature=-crt-static` so it can load Mesa) and the resulting binary is shipped in
+the installer; a user's PC never needs a Rust toolchain.
+
+**The nine jobs.** Docker cannot change environment, ports, mounts or the command of an existing
+container, so every "edit" is **recreate**: stop, rename the old one, create from the new spec,
+start, delete the old one only after the new one runs, and roll back on failure. Named volumes
+survive; the container's own filesystem does not, so the dock offers to commit first and shows
+`GET /containers/{id}/changes` (what differs from the image).
+
+| Job | In the dock | Engine API | Client status |
+|---|---|---|---|
+| Environment variables | Edit form with a key/value table, secret masking, "apply = recreate" | create container | `create_container`, `ContainerSpec` exist; inspect gives the current values |
+| Config files, bind mounts | A files tab maps `/srv/myvm/<name>` to a container path; built-in text editor with open and save | create (binds) | binds exist; editor and file dialog are new |
+| Config files inside a container with no volume | Copy out, edit, copy back; a warning that recreate loses it unless it is committed or in a volume | `GET/PUT /containers/{id}/archive` | new (tar read and write). **Verified**: `docker cp` worked both ways on the engine |
+| Named volumes | List, create, attach at a path, browse, delete with an in-use check | volumes | `volume_labels`, `remove_volume` exist; create, list and browse are new |
+| Command override | Entrypoint and command fields with a preview | create | `ContainerSpec` has `cmd`; add `entrypoint` |
+| Port mappings | Host:container/proto table, free-port suggestions, the localhost link | create; the existing auto-publisher adds the Windows forward | `taken_resources`, `free_host_port` exist |
+| Compose override files | Project list; editor for `compose.yaml` plus override files; "merged result" preview; Up and Down with live output | `docker compose` in the dock container (Alpine `docker-cli-compose`, about 32 MiB), `DOCKER_HOST=tcp://127.0.0.1:2375` | new (process runner and log streaming). **Verified** the package exists in Alpine 3.25 |
+| Derived image from a Dockerfile | Dockerfile editor with templates (`FROM x`, `RUN apk add ...`), build with streamed progress, "run it" | `POST /build` with a tar context | new (tar build context, JSON progress). **Verified**: `docker build` worked, API 1.57 |
+| Install inside a running container | Package box: detects `apk`, `apt-get` or `dnf` from the container, runs the install with streamed output, then offers commit | exec | `exec_create`, `exec_start_hijacked` exist; the package-manager detection is new |
+| `docker commit` | Dialog: repository, tag, comment, author, pause; shows the changes list first; then "run the new image" or "replace this container" | `POST /commit` | new. **Verified**: `docker commit` worked |
+
+New client calls in total: commit, build, archive get and put, changes, volume create and list,
+container rename, and a compose runner. Everything else is reuse.
+
+**Terminal.** "Open terminal" on any container runs `foot -e docker exec -it <id> sh` in the
+desktop container (3.6). It is a button, not the main path.
+
 ## 4. Phases
 
 Each phase ends with something a person can use and with all checks green
@@ -230,6 +299,28 @@ worked, measured numbers for section 6, and the answer to R2.
 Exit: with a running engine, one click builds the desktop (first time) and opens a window with
 an empty labwc desktop and a terminal. Closing the window leaves the engine and desktop running.
 
+### Phase 1b. Dock foundation: the manager runs on the desktop (about 4 to 5 days)
+
+The phase 0b toolkit gates have passed (section 11), so this can start.
+
+- Extract the portable Docker code and the egui panels into shared crates (3.9). The Windows
+  manager keeps working from the same code; its tests must stay green, and the move is done
+  before any new feature so that review is a pure refactor.
+- `apps/myvm-dock`: a Linux front end that opens the containers table (the same panel as on
+  Windows, over `127.0.0.1:2375`), with en-US and zh-TW. Event-driven repaint only, so an idle dock
+  costs nothing.
+- Build pipeline for the Linux binary inside the engine (multi-stage Dockerfile from the spike),
+  a script that places it under `assets/` for the installer, and `myvm/dock` image generation from
+  it (`docker/dock.rs`: build, create `myvm-dock` with the Wayland volume, host network, a data
+  volume and `/srv/myvm`, autostart with the desktop).
+- Desktop service change: autostart the dock next to the terminal (`foot` stays), keep the socket
+  `chmod 666` rule, add `docker-cli` and `docker-cli-compose` to the dock image.
+- Tests: the shared crates' existing unit tests run unchanged; a layout test for the dock panel
+  state; image and container spec generators (golden strings).
+
+Exit: with the desktop open, the dock window lists containers, starts, stops and removes them, and
+opens a terminal; closing and reopening it is instant; idle CPU is not above the phase 0 baseline.
+
 ### Phase 2. GUI apps and terminals (about 3 to 4 days)
 
 - `Open::Desktop { cmd }` (label `desktop:<json>`) alongside Browser, Shell, None, with
@@ -251,6 +342,29 @@ an empty labwc desktop and a terminal. Closing the window leaves the engine and 
 Exit: click Firefox in the gallery on a stopped PC and, within the time budget, a Firefox window
 is on the desktop. `ubuntu:24.04` from Docker Hub opens a terminal; `apt install -y xeyes &&
 xeyes` shows a window.
+
+### Phase 2b. Dock features: the nine jobs (about 8 to 10 days, four slices)
+
+Each slice is one Haiku brief, ships on its own, and has a live check on the dev host. All edits
+use the recreate flow described in 3.9.
+
+- **A. Recreate engine and the container form** (environment variables, command and entrypoint
+  override, port mappings, named volumes): the spec editor, inspect-to-spec conversion, the
+  stop, rename, create, start, remove-old sequence with rollback, rename and volume create/list
+  calls. Tests: spec round trips from inspect output, the recreate state machine including a
+  failure at each step.
+- **B. Files** (config files, bind mounts and files inside containers): archive get and put, a tar
+  reader and writer, a text editor with an open and save dialog, `/srv/myvm` handling and the
+  "lost on recreate" warning. Tests: tar round trips, path-traversal rejection when unpacking.
+- **C. Images** (Dockerfile build, install inside a running container, commit): build context tar,
+  JSON progress parser, the package-manager detection (`/etc/os-release`, `which apk apt-get
+  dnf`), streamed exec output, changes list, commit dialog and "replace this container".
+- **D. Compose** (project list, editor, override files, merged preview, up and down): a process
+  runner with streamed output and cancel, compose file storage in `myvm-dock-data`. Tests:
+  the argument builder for `-f a.yml -f b.yml`, output line parsing.
+
+Exit: each of the nine jobs is done end to end in the dock without opening a terminal, on a stock
+engine, and the container still comes back with its volumes after every recreate.
 
 ### Phase 3. Polish that makes it feel native (about 3 days)
 
@@ -292,6 +406,9 @@ manager, and drag-and-drop file copy through the archive endpoint.
 | Container labels | `io.myvm.open=desktop:<json>`, `io.myvm.desktop=1` |
 | `docker/templates.rs` | new fields, `OpenSpec::Desktop`, `Open::Desktop` |
 | New files | `docker/desktop.rs`, `docker/appimage.rs`, desktop card in `docker_panel.rs`, strings in `i18n.rs` |
+| New crates and binaries (3.9) | `crates/dockerkit` (portable Docker client, templates and state), a UI crate shared by the manager and the dock, `apps/myvm-dock` (Linux, built inside Alpine), `docker/dock.rs` (image and container for it) |
+| New Docker API calls (3.9) | `POST /commits`, `POST /build`, `GET` and `PUT /containers/{id}/archive`, `GET /containers/{id}/changes`, volume create and list, `POST /containers/{id}/rename`, compose through the CLI plugin |
+| `myvm/dock` container | unprivileged, host network, Wayland volume, `myvm-dock-data`, `/srv/myvm`; no daemon socket and no `DOCKER_HOST` |
 
 ## 6. Budgets and acceptance (measured in phase 0, enforced after)
 
@@ -320,10 +437,16 @@ manager, and drag-and-drop file copy through the archive endpoint.
 | R9 | A privileged desktop container is root in the VM | Already true of the unauthenticated daemon; the VM is the boundary, not the container. Same note as docker-runtime.md |
 | R10 | The on-demand window changes the process model (event loop on the main thread of a detached process) | Spike it in phase 1 behind `--gui-on-demand`; the headless path is unchanged |
 | R11 | Old containers cannot get desktop access | "Recreate with desktop" via commit; say so in the UI |
+| R12 | egui over software OpenGL is slow or fails to start in the guest | **Resolved (phase 0b).** About 28 ms per full repaint (egui 6 ms, the rest rasterising), idle cost near zero. Keep repaints event-driven and avoid spinners that repaint continuously, because a continuous repaint uses both vCPUs |
+| R13 | egui's text input does not cope with a Chinese IME | **Still open.** Latin typing works. Typing zh-TW needs a guest IME (phase 3) and egui's IME support, which the spike did not test. Paste from the clipboard (phase 4) is the workaround |
+| R14 | "Edit" recreates containers and can lose data in the container layer | Commit offer and the `changes` list before every recreate; rename-first, delete-last with rollback; volumes always preserved |
+| R15 | The Linux dock binary must be built in the engine, which makes the release build depend on a running engine | A script builds it once per release and the installer ships the binary; CI can do the same in a Linux job later |
+| R16 | The dock has write access to everything in the engine (it is the Docker API) | Same trust boundary as the unauthenticated daemon (R9); it runs unprivileged, mounts only the Wayland and data volumes and `/srv/myvm` |
 
 ## 8. Decisions
 
-Defaults chosen here; the first three are worth a conscious yes or no:
+Defaults chosen here; the first three are worth a conscious yes or no. Items 6 to 8 were added
+on 2026-12-18 after the user chose the in-desktop manager:
 
 1. **Desktop as a privileged container in the shared engine VM**, not a separate desktop VM or a
    native guest service. (3.2)
@@ -331,8 +454,16 @@ Defaults chosen here; the first three are worth a conscious yes or no:
    (3.3)
 3. **Apps are built on demand from Alpine packages**, not mirrored to a registry. (3.5)
 4. Wayland first, X11 per container. (3.4)
-5. Ship phases 0 to 2 as 0.3.0; phases 3 to 5 follow as 0.3.x. The web desktop entries (3.7) can
-   go into 0.2.x or 0.3.0 independently.
+5. Ship phases 0, 1, 1b and 2 as 0.3.0; the dock features (2b slices A to D) follow as 0.3.1 to
+   0.3.4, one slice each; phases 3 to 5 after that. The web desktop entries (3.7) can go into
+   0.2.x or 0.3.0 independently.
+6. **A native GUI Docker manager on the desktop is the main way to edit containers; `foot` and the
+   CLI stay as the backup.** Decided by the user on 2026-12-18 in a side chat ("option 3, foot and
+   cli can stay as backup"). (3.9)
+7. **Toolkit: egui, sharing code with the Windows manager,** subject to the phase 0b gates.
+   (3.9, section 11)
+8. **Editing a container means recreating it**, with commit offered first and rollback on failure.
+   (3.9)
 
 ## 9. Delivery
 
@@ -426,3 +557,55 @@ inside the latency budget. The native OpenRC fallback (3.2 option A) is not need
 - Whether the `gles2` renderer on llvmpipe beats pixman for heavy apps; GL for WebGL in app images.
 - Exact resize latency (busybox `date` has no nanoseconds; log from the poller with `/proc/uptime`).
 - Clipboard, audio, drag-and-drop, guest IME (phases 3 to 5).
+
+## 11. Phase 0b results: toolkit spike for the in-desktop manager (2026-12-18)
+
+Question from the side chat: native egui app on the desktop, or something Linux-native? A minimal
+eframe app (`docs/p0-desktop-spike/egui-spike/`: heading, button, multiline text box, a 300-row
+table with Stop and Remove buttons and `中文 繁體 測試`) was built inside Alpine in the engine and
+run as an unprivileged container on the phase 0 desktop.
+
+**Verdict: egui is viable. Decision 7 stands.**
+
+| Gate | Result |
+|---|---|
+| Starts and renders | Yes. `GL_RENDERER llvmpipe (LLVM 23.1.5, 256 bits)`, OpenGL 4.6 core, Mesa 26.3.1, winit on Wayland; the window appears in `lswt` |
+| Frame cost, full-window continuous repaint at 1000x640 | Non-virtualised 300-row table: 45 to 56 ms per frame (18 to 22 fps). Virtualised rows (`show_rows`): 28 to 31 ms (32 to 36 fps), of which egui's own CPU is about 6 ms and the rest is software rasterising and compositing. vsync on or off makes no difference |
+| Idle cost | The container used 0.00 % CPU and 85 MiB RAM. Host CPU with the window open rose about 2.4 points over the desktop alone (14.8 to 17.2 % of one core; the baseline itself drifts between about 5 and 15 %, see open items) |
+| Pointer and keyboard | Three clicks on a button gave `clicks: 3`; clicking the text box and typing `hello docker 123` showed the text |
+| CJK | Boxes with egui's built-in fonts; correct once `/usr/share/fonts/noto/NotoSansCJK-Regular.ttc` (Alpine `font-noto-cjk`) is loaded with `FontDefinitions` |
+| Image size | Runtime image 182 MB (Mesa, wayland libs, Noto CJK, DejaVu) |
+| Chinese IME | **Not tested.** Open (R13) |
+
+What it means for the build:
+
+1. **The Linux binary must be linked dynamically against musl** (`RUSTFLAGS="-C target-feature=-crt-static"`)
+   or it cannot load `libEGL`/`libwayland` at run time. Needs `mesa-egl mesa-gles mesa-gl
+   mesa-dri-gallium mesa-gbm libxkbcommon wayland-libs-client wayland-libs-egl wayland-libs-cursor
+   libgcc xkeyboard-config` in the runtime image.
+2. **A cold build in the engine takes about 17 minutes** (2 vCPUs, about 300 crates). Do not rebuild
+   dependencies per change: with a cached dependency stage an edit rebuilt in 8 to 15 s. Put the
+   build in a multi-stage Dockerfile whose first stage builds dependencies from the manifests
+   alone, `docker build --target build` to reuse it, and keep the binary as a release asset
+   (R15). A `rust:alpine` pull adds about 1 GB to the engine's disk while it is there.
+3. **Virtualise long lists** (`ScrollArea::show_rows`) and **repaint on events only**. A spinner
+   that calls `request_repaint` every frame saturates both vCPUs.
+4. **Load a CJK font from the image**; the Windows manager uses a system font for zh-TW today.
+5. **Host networking works for an unprivileged client**, so the dock reaches `127.0.0.1:2375`
+   directly. The desktop container also ran fine with `--network host`.
+6. **Measure responsiveness with the app's own frame time, not the HUD.** The HUD's
+   input-to-photon number stops at the next framebuffer change, and the compositor moves the
+   pointer in about 3 ms whatever the app does.
+7. Test helpers: the title pattern in `docs/p0-desktop-spike/tools/*.ps1` now matches only the
+   VM window (`MyVM*F12: HUD*`). A bare `MyVM*` also matches other windows whose title starts the
+   same way and captures the wrong one.
+
+What the side chat asked to have checked, now verified on the engine (Docker 29.10.2, API 1.57):
+
+| Item | Result |
+|---|---|
+| `docker commit` | Works (`POST /commit`) |
+| File copy in and out of a container | `docker cp` worked both ways (archive `GET` and `PUT`) |
+| Build from a Dockerfile | Works (`POST /build`); a two-line derived image (`FROM alpine:3.25`, `RUN echo`) built and was removed |
+| Compose | Not in the engine image. Alpine 3.25 has `docker-cli-compose` (about 32 MiB) and `docker-cli-buildx`; the dock image carries them |
+| Daemon access from the dock | The client in `docker/api.rs` uses TCP only, so host networking replaces both `DOCKER_HOST` and a socket mount |
