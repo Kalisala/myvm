@@ -7,13 +7,16 @@
 //!   containers' TCP ports on the host (see [`publish`]).
 //! - `run` and `apps` start curated apps (see [`templates`]), and `shell` opens a terminal in a
 //!   container. None of them needs the Windows `docker` CLI.
+//! - `desktop` runs the graphical desktop container in the engine (see [`desktop`]).
 
 pub mod api;
+pub mod desktop;
 pub mod hub;
 pub mod publish;
 pub mod run;
 pub mod shell;
 pub mod state;
+pub mod tar;
 pub mod templates;
 pub mod ui_state;
 
@@ -42,7 +45,8 @@ pub const USAGE: &str = "usage:
   myvm docker apps                       list the one-click apps
   myvm docker run <app-or-image> [--port HOST:CONTAINER] [--env NAME=VALUE]
                      [--name <container>] [--engine docker]
-  myvm docker shell <container> [--cmd <program>] [--name docker]";
+  myvm docker shell <container> [--cmd <program>] [--name docker]
+  myvm docker desktop enable|disable|status|term <container> [--name docker]";
 
 /// Alpine cloud image the engine VM is built from (x86_64, tiny, qcow2).
 const ALPINE_VERSION: &str = "3.25.1";
@@ -160,6 +164,7 @@ pub fn docker_cmd(args: &[String]) -> ExitCode {
         "shell" => return shell::shell_cmd(rest),
         "run" => return run::run_cmd(rest),
         "apps" => return run::apps_cmd(rest),
+        "desktop" => return desktop_cmd(rest),
         "start" | "stop" | "status" | "env" => {
             let name = match parse_name(rest) {
                 Ok(name) => name,
@@ -441,7 +446,8 @@ fn start(name: &str) -> Result<(), String> {
 /// manager calls it from a background thread.
 pub fn start_engine(entry: &VmEntry, progress: &mut dyn FnMut(DockerProgress)) -> Result<String, String> {
     let name = entry.def.name.as_str();
-    let port = docker_settings(entry)?.api_port;
+    let settings = docker_settings(entry)?;
+    let port = settings.api_port;
     let state = entry.run_state_path();
     let vm_log = ipc::vm_log_path(entry);
 
@@ -454,6 +460,7 @@ pub fn start_engine(entry: &VmEntry, progress: &mut dyn FnMut(DockerProgress)) -
         let mut args = ipc::build_boot_args(entry, false);
         // A headless boot would otherwise stop after 60 s; the engine must outlive this command.
         args.push("--no-timeout".to_owned());
+        args.extend(engine_boot_extra(settings.desktop).iter().map(|flag| (*flag).to_owned()));
         let log = File::create(&vm_log).map_err(|e| format!("create {}: {e}", vm_log.display()))?;
         child = Some(
             ipc::spawn_boot_child(&args, Stdio::null(), Stdio::from(log))
@@ -485,7 +492,20 @@ pub fn start_engine(entry: &VmEntry, progress: &mut dyn FnMut(DockerProgress)) -
 
     let version = api::version(port).unwrap_or_else(|e| format!("(unknown: {e})"));
     progress(DockerProgress::Info(format!("Docker engine ready: server {version} on tcp://127.0.0.1:{port}")));
+    if settings.desktop
+        && let Err(e) = desktop::ensure_desktop(port, settings.desktop_x11, progress)
+    {
+        // The engine is up either way; a desktop that does not start is reported, not fatal.
+        progress(DockerProgress::Log(format!("warning: the desktop did not start: {e}")));
+    }
     Ok(version)
+}
+
+/// Boot arguments that the engine VM needs for its desktop. With the desktop on, the VM starts with
+/// `--gui-on-demand`, so its display window is created only when asked (doc section 3.3). With it off,
+/// nothing is added and the boot is as it always was.
+pub fn engine_boot_extra(desktop: bool) -> &'static [&'static str] {
+    if desktop { &["--gui-on-demand"] } else { &[] }
 }
 
 fn stop(name: &str) -> Result<(), String> {
@@ -569,6 +589,145 @@ fn env(name: &str) -> Result<(), String> {
     let entry = load_entry(name)?;
     print_env(docker_settings(&entry)?.api_port);
     Ok(())
+}
+
+/// What `myvm docker desktop` does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesktopCommand {
+    /// Turn the desktop on in the engine's settings, and start it now if the engine runs.
+    Enable,
+    /// Turn the desktop off, and remove its container if the engine runs.
+    Disable,
+    /// Print the setting and what the desktop is doing.
+    Status,
+    /// Show the desktop window. Not available yet: it needs the window IPC.
+    Open,
+    /// Open a terminal on the desktop, attached to this container.
+    Term(String),
+}
+
+/// Parsed `myvm docker desktop` arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopOpts {
+    pub command: DesktopCommand,
+    /// Engine VM name.
+    pub engine: String,
+}
+
+/// Parse the arguments after `myvm docker desktop`.
+pub fn parse_desktop_args(args: &[String]) -> Result<DesktopOpts, String> {
+    let (sub, rest) = args
+        .split_first()
+        .ok_or("name a desktop command: enable, disable, status, open or term <container>")?;
+    let mut engine = DEFAULT_VM_NAME.to_owned();
+    let mut positional = Vec::new();
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--name" {
+            engine = it.next().ok_or("--name needs an engine name")?.clone();
+        } else if arg.starts_with("--") {
+            return Err(format!("unknown option {arg}"));
+        } else {
+            positional.push(arg.clone());
+        }
+    }
+    let command = match (sub.as_str(), positional.as_slice()) {
+        ("enable", []) => DesktopCommand::Enable,
+        ("disable", []) => DesktopCommand::Disable,
+        ("status", []) => DesktopCommand::Status,
+        ("open", []) => DesktopCommand::Open,
+        ("term", [container]) if api::valid_container_ref(container) => DesktopCommand::Term(container.clone()),
+        ("term", [container]) => return Err(format!("'{container}' is not a container name or id")),
+        ("term", _) => return Err("term needs one container, for example: myvm docker desktop term myvm-python".into()),
+        (name @ ("enable" | "disable" | "status" | "open"), _) => {
+            return Err(format!("{name} takes no container name"));
+        }
+        (other, _) => return Err(format!("unknown desktop command '{other}'")),
+    };
+    Ok(DesktopOpts { command, engine })
+}
+
+/// `myvm docker desktop enable|disable|status|open|term <container> [--name <engine>]`.
+fn desktop_cmd(args: &[String]) -> ExitCode {
+    match parse_desktop_args(args).and_then(|opts| run_desktop(&opts)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("docker desktop: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_desktop(opts: &DesktopOpts) -> Result<(), String> {
+    let entry = load_entry(&opts.engine)?;
+    let settings = docker_settings(&entry)?;
+    let port = settings.api_port;
+    let running = ipc::query_status(&entry.run_state_path()).is_some();
+    let answering = running && api::ping(port);
+    match &opts.command {
+        DesktopCommand::Enable => {
+            set_desktop(&entry, true)?;
+            println!("desktop: on for '{}'", entry.def.name);
+            if answering {
+                desktop::ensure_desktop(port, settings.desktop_x11, &mut print_cli)?;
+                println!("desktop: ready");
+            } else {
+                println!("desktop: it starts with the engine (myvm docker start)");
+            }
+            println!(
+                "The display window needs the engine restarted once to pick up --gui-on-demand: \
+                 myvm docker stop, then myvm docker start."
+            );
+            Ok(())
+        }
+        DesktopCommand::Disable => {
+            set_desktop(&entry, false)?;
+            println!("desktop: off for '{}'", entry.def.name);
+            if answering {
+                desktop::remove_desktop(port)?;
+                println!("desktop: container removed (its image and volumes are kept)");
+            }
+            Ok(())
+        }
+        DesktopCommand::Status => {
+            println!("desktop setting: {}, X11 for containers: {}", on_off(settings.desktop), on_off(settings.desktop_x11));
+            if !running {
+                println!("desktop: engine stopped");
+            } else {
+                println!("desktop: {}", desktop::desktop_status(port));
+            }
+            Ok(())
+        }
+        DesktopCommand::Open => Err(
+            "open is not available yet: the display window needs the window IPC, which is still in progress. \
+             Use `myvm docker desktop term <container>` for a terminal."
+                .to_owned(),
+        ),
+        DesktopCommand::Term(container) => {
+            if !answering {
+                return Err(format!(
+                    "engine '{}' is not answering; start it with `myvm docker start`",
+                    entry.def.name
+                ));
+            }
+            desktop::open_terminal(port, container)?;
+            println!("desktop: opened a terminal attached to {container}");
+            Ok(())
+        }
+    }
+}
+
+/// Save `desktop` in the engine's `[docker]` settings, keeping everything else.
+fn set_desktop(entry: &VmEntry, on: bool) -> Result<(), String> {
+    let mut settings = docker_settings(entry)?;
+    settings.desktop = on;
+    let mut def = entry.def.clone();
+    def.docker = Some(settings);
+    def.save(&entry.config_path).map_err(|e| format!("write {}: {e}", entry.config_path.display()))
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
 }
 
 /// The lines a user needs to point the Windows `docker` CLI at the engine.
@@ -986,6 +1145,38 @@ mod tests {
         assert_eq!(parse_name(&[]).unwrap(), "docker");
         assert_eq!(parse_name(&args(&["--name", "x"])).unwrap(), "x");
         assert!(parse_name(&args(&["x"])).is_err());
+    }
+
+    #[test]
+    fn desktop_commands_parse_with_the_engine_name_anywhere() {
+        let parse = |list: &[&str]| parse_desktop_args(&args(list));
+        assert_eq!(parse(&["enable"]).unwrap(), DesktopOpts { command: DesktopCommand::Enable, engine: "docker".into() });
+        assert_eq!(parse(&["disable", "--name", "dev"]).unwrap().engine, "dev");
+        assert_eq!(parse(&["status", "--name", "dev"]).unwrap().command, DesktopCommand::Status);
+        assert_eq!(parse(&["open"]).unwrap().command, DesktopCommand::Open);
+        assert_eq!(
+            parse(&["term", "myvm-python", "--name", "dev"]).unwrap(),
+            DesktopOpts { command: DesktopCommand::Term("myvm-python".into()), engine: "dev".into() }
+        );
+    }
+
+    #[test]
+    fn desktop_command_errors_name_the_problem() {
+        let parse = |list: &[&str]| parse_desktop_args(&args(list)).unwrap_err();
+        assert!(parse(&[]).contains("name a desktop command"));
+        assert!(parse(&["sing"]).contains("unknown desktop command 'sing'"));
+        assert!(parse(&["term"]).contains("term needs one container"));
+        assert!(parse(&["term", "a", "b"]).contains("term needs one container"));
+        assert!(parse(&["term", "we/b"]).contains("not a container name or id"));
+        assert!(parse(&["enable", "web"]).contains("enable takes no container name"));
+        assert!(parse(&["enable", "--bogus"]).contains("unknown option --bogus"));
+        assert!(parse(&["term", "web", "--name"]).contains("--name needs an engine name"));
+    }
+
+    #[test]
+    fn the_gui_flag_is_passed_only_with_the_desktop_on() {
+        assert_eq!(engine_boot_extra(true), &["--gui-on-demand"][..]);
+        assert!(engine_boot_extra(false).is_empty());
     }
 
     #[test]

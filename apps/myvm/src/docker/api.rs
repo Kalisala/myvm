@@ -708,6 +708,62 @@ pub fn image_exists(port: u16, image_ref: &str) -> bool {
     get(port, &format!("/images/{}/json", encode_path(image_ref)), REQUEST_TIMEOUT).is_ok_and(|r| r.status == 200)
 }
 
+/// One JSON object of the `POST /build` stream. Only its text and error fields are read.
+#[derive(Debug, Deserialize)]
+pub struct BuildEvent {
+    /// Build output, such as `Step 2/5 : RUN apk add ...` or a command's own lines.
+    #[serde(default)]
+    stream: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(rename = "errorDetail", default)]
+    error_detail: Option<ErrorDetail>,
+}
+
+/// The output lines one event of the build stream carries: its `stream` text split at newlines, with
+/// blank lines dropped. An event with an `error` or `errorDetail` is `Err` with the engine's message.
+/// Other events (such as `aux` with the built image id) carry no output lines.
+pub fn build_event_lines(event: &BuildEvent) -> Result<Vec<String>, String> {
+    let failure = event.error_detail.as_ref().and_then(|d| d.message.clone()).or_else(|| event.error.clone());
+    if let Some(message) = failure {
+        return Err(message);
+    }
+    let text = event.stream.as_deref().unwrap_or_default();
+    Ok(text.lines().filter(|line| !line.trim().is_empty()).map(str::to_owned).collect())
+}
+
+/// Read a whole `POST /build` stream, passing each output line to `on_line`. Stops at the first
+/// event that carries an error.
+fn read_build_stream(body: impl Read, on_line: &mut dyn FnMut(String)) -> Result<(), String> {
+    for event in serde_json::Deserializer::from_reader(body).into_iter::<BuildEvent>() {
+        let event = event.map_err(|e| format!("build stream: {e}"))?;
+        for line in build_event_lines(&event)? {
+            on_line(line);
+        }
+    }
+    Ok(())
+}
+
+/// Build the image `tag` (for example `myvm/desktop:abc123`) from `context_tar`, a tar archive holding
+/// the Dockerfile and the files it copies. Intermediate containers are removed, even when a build
+/// fails. `on_line` gets each line of output as the engine streams it. A refused request or an error
+/// in the stream is `Err` with the engine's message.
+pub fn build_image(port: u16, tag: &str, context_tar: &[u8], on_line: &mut dyn FnMut(String)) -> Result<(), String> {
+    let path = format!("/build?t={}&rm=1&forcerm=1", encode_query(tag));
+    let mut stream = connect(port, STREAM_TIMEOUT).map_err(|e| format!("POST {path}: {e}"))?;
+    write_request(&mut stream, port, "POST", &path, &[("Content-Type", "application/x-tar")], Some(context_tar))
+        .map_err(|e| format!("POST {path}: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let head = read_head(&mut reader).map_err(|e| format!("POST {path}: {e}"))?;
+    let mut body = BodyReader::new(reader, &head);
+    if !(200..300).contains(&head.status) {
+        let mut bytes = Vec::new();
+        body.by_ref().take(MAX_BODY_BYTES).read_to_end(&mut bytes).map_err(|e| format!("POST {path}: {e}"))?;
+        return Err(error_message(head.status, &bytes));
+    }
+    read_build_stream(body, on_line)
+}
+
 /// What `GET /images/{name}/json` says about an image, as `myvm` needs it to run one.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImageInfo {
@@ -916,12 +972,20 @@ pub struct ContainerSpec {
     /// Bind mounts: `(path on the engine's filesystem, container path)`. The engine runs in the
     /// MyVM guest, so these are guest paths, such as `/var/run/docker.sock`.
     pub binds: Vec<(String, String)>,
+    /// Read-only bind mounts, as `(path on the engine's filesystem, container path)`.
+    pub binds_ro: Vec<(String, String)>,
+    /// Run with full privileges (`--privileged`), as the desktop container needs.
+    pub privileged: bool,
+    /// Network mode, such as `host`. `None` keeps the engine's default bridge network.
+    pub network_mode: Option<String>,
+    /// Size of `/dev/shm` in bytes. `None` keeps the engine's default (64 MiB).
+    pub shm_size: Option<u64>,
     pub restart_unless_stopped: bool,
     pub labels: BTreeMap<String, String>,
 }
 
 /// The JSON body of `POST /containers/create`.
-fn create_body(spec: &ContainerSpec) -> serde_json::Value {
+pub(super) fn create_body(spec: &ContainerSpec) -> serde_json::Value {
     let mut body = json!({
         "Image": spec.image,
         "Env": spec.env,
@@ -962,6 +1026,19 @@ fn create_body(spec: &ContainerSpec) -> serde_json::Value {
     mounts.extend(spec.binds.iter().map(|(source, target)| json!({"Type": "bind", "Source": source, "Target": target})));
 
     let mut host_config = json!({"PortBindings": bindings, "Mounts": mounts});
+    if !spec.binds_ro.is_empty() {
+        let ro: Vec<String> = spec.binds_ro.iter().map(|(source, target)| format!("{source}:{target}:ro")).collect();
+        host_config["Binds"] = json!(ro);
+    }
+    if spec.privileged {
+        host_config["Privileged"] = json!(true);
+    }
+    if let Some(mode) = &spec.network_mode {
+        host_config["NetworkMode"] = json!(mode);
+    }
+    if let Some(bytes) = spec.shm_size {
+        host_config["ShmSize"] = json!(bytes);
+    }
     if spec.restart_unless_stopped {
         host_config["RestartPolicy"] = json!({"Name": "unless-stopped"});
     }
@@ -1191,6 +1268,29 @@ pub fn exec_exit_code(port: u16, exec_id: &str) -> Result<Option<i64>, String> {
     Ok((!state.running).then_some(state.exit_code))
 }
 
+/// Start `cmd` in container `id` as a detached exec instance whose environment is the container's plus
+/// `env` (`NAME=value` strings). Nothing is attached, so the program runs on its own and
+/// [`exec_exit_code`] reports when it finishes. Returns the exec id.
+pub fn exec_start_detached(port: u16, id: &str, cmd: &[String], env: &[String]) -> Result<String, String> {
+    if !valid_container_ref(id) {
+        return Err(format!("'{id}' is not a container id"));
+    }
+    let body = json!({"Cmd": cmd, "Env": env});
+    let resp = post_json(port, &format!("/containers/{id}/exec"), &body, REQUEST_TIMEOUT)?;
+    if !(200..300).contains(&resp.status) {
+        return Err(error_message(resp.status, &resp.body));
+    }
+    let exec_id = serde_json::from_slice::<IdReply>(&resp.body)
+        .map(|r| r.id)
+        .map_err(|e| format!("exec JSON: {e}"))?;
+    let path = format!("/exec/{exec_id}/start");
+    let resp = post_json(port, &path, &json!({"Detach": true, "Tty": false}), REQUEST_TIMEOUT)?;
+    if !(200..300).contains(&resp.status) {
+        return Err(error_message(resp.status, &resp.body));
+    }
+    Ok(exec_id)
+}
+
 /// A connection hijacked by an exec start with a TTY. Reading yields the program's output;
 /// [`HijackedStream::into_parts`] splits off a writer for keystrokes. Bytes that arrived in the same
 /// packet as the reply headers are kept, not lost.
@@ -1361,7 +1461,7 @@ pub fn decode_chunked(mut data: &[u8]) -> Result<Option<Vec<u8>>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
@@ -1467,7 +1567,7 @@ mod tests {
     }
 
     /// A complete response with a correct `Content-Length`.
-    fn http(status_line: &str, body: &str) -> Vec<u8> {
+    pub(crate) fn http(status_line: &str, body: &str) -> Vec<u8> {
         format!("HTTP/1.1 {status_line}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
     }
 
@@ -1592,12 +1692,12 @@ mod tests {
         (text, body)
     }
 
-    type Recorded = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+    pub(crate) type Recorded = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
     /// Like [`recording_engine`], but each route's reply is a list of parts, written one after the
     /// other with a short pause, so the client sees the bytes arrive piecemeal. Records each request's
     /// head text and body.
-    fn scripted_engine(routes: Vec<(&'static str, Vec<Vec<u8>>)>) -> (u16, Recorded) {
+    pub(crate) fn scripted_engine(routes: Vec<(&'static str, Vec<Vec<u8>>)>) -> (u16, Recorded) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen: Recorded = Arc::new(Mutex::new(Vec::new()));
@@ -1629,7 +1729,7 @@ mod tests {
     }
 
     /// A chunked reply: the head, then each slice as its own chunk, each written separately.
-    fn chunked_reply(status: &str, chunks: &[&[u8]]) -> Vec<Vec<u8>> {
+    pub(crate) fn chunked_reply(status: &str, chunks: &[&[u8]]) -> Vec<Vec<u8>> {
         let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n");
         let mut parts = vec![head.into_bytes()];
         for chunk in chunks {
@@ -1868,6 +1968,165 @@ mod tests {
         assert_eq!(volume_labels(port, "kept").unwrap().unwrap()["io.myvm.secret"], "s3");
         assert_eq!(volume_labels(port, "plain").unwrap(), Some(BTreeMap::new()));
         assert_eq!(volume_labels(port, "none").unwrap(), None);
+    }
+
+    #[test]
+    fn create_body_carries_privileged_host_network_shm_and_read_only_binds() {
+        let spec = ContainerSpec {
+            name: "myvm-desktop".into(),
+            image: "myvm/desktop:abc123".into(),
+            binds_ro: vec![("/lib/modules".into(), "/lib/modules".into())],
+            privileged: true,
+            network_mode: Some("host".into()),
+            shm_size: Some(1 << 30),
+            restart_unless_stopped: true,
+            ..Default::default()
+        };
+        let body = create_body(&spec);
+        // Golden: the whole HostConfig for this spec, so a renamed key or a changed unit fails here.
+        assert_eq!(
+            body["HostConfig"],
+            serde_json::json!({
+                "PortBindings": {},
+                "Mounts": [],
+                "Binds": ["/lib/modules:/lib/modules:ro"],
+                "Privileged": true,
+                "NetworkMode": "host",
+                "ShmSize": 1_073_741_824u64,
+                "RestartPolicy": {"Name": "unless-stopped"},
+            })
+        );
+        assert_eq!(body["Image"], "myvm/desktop:abc123");
+    }
+
+    #[test]
+    fn plain_specs_send_none_of_the_new_host_settings() {
+        let body = create_body(&ContainerSpec { name: "web".into(), image: "nginx".into(), ..Default::default() });
+        for key in ["Privileged", "NetworkMode", "ShmSize", "Binds"] {
+            assert!(body["HostConfig"].get(key).is_none(), "{key} must be absent unless the spec sets it");
+        }
+        // Read-only and read-write binds are kept apart: the rw list stays in Mounts.
+        let mixed = create_body(&ContainerSpec {
+            binds: vec![("/rw".into(), "/mnt/rw".into())],
+            binds_ro: vec![("/ro".into(), "/mnt/ro".into())],
+            ..Default::default()
+        });
+        assert_eq!(mixed["HostConfig"]["Mounts"][0], serde_json::json!({"Type": "bind", "Source": "/rw", "Target": "/mnt/rw"}));
+        assert_eq!(mixed["HostConfig"]["Binds"], serde_json::json!(["/ro:/mnt/ro:ro"]));
+    }
+
+    #[test]
+    fn build_posts_the_context_tar_and_streams_its_output_lines() {
+        let context = b"not really a tar, but the bytes must arrive unchanged".to_vec();
+        let reply = concat!(
+            "{\"stream\":\"Step 1/2 : FROM alpine:3.25\\n\"}\n",
+            "{\"stream\":\" ---\\u003e 0a1b2c3d4e5f\\n\"}\n",
+            "{\"aux\":{\"ID\":\"sha256:0a1b2c3d4e5f\"}}\n",
+            "{\"stream\":\"Successfully tagged myvm/desktop:abc123\\n\"}\n",
+        );
+        let (port, seen) = scripted_engine(vec![(
+            "/build?t=myvm%2Fdesktop%3Aabc123&rm=1&forcerm=1",
+            chunked_reply("200 OK", &[reply.as_bytes()]),
+        )]);
+        let mut lines = Vec::new();
+        build_image(port, "myvm/desktop:abc123", &context, &mut |l| lines.push(l)).unwrap();
+        assert_eq!(
+            lines,
+            vec!["Step 1/2 : FROM alpine:3.25", " ---> 0a1b2c3d4e5f", "Successfully tagged myvm/desktop:abc123"]
+        );
+
+        let recorded = seen.lock().unwrap().clone();
+        let (head, body) = &recorded[0];
+        assert!(head.starts_with("POST /build?t=myvm%2Fdesktop%3Aabc123&rm=1&forcerm=1 HTTP/1.1"), "{head}");
+        assert!(head.contains("Content-Type: application/x-tar"), "{head}");
+        assert_eq!(body, &context);
+    }
+
+    #[test]
+    fn build_error_in_the_stream_is_an_error_and_stops_the_output() {
+        let reply = concat!(
+            "{\"stream\":\"Step 2/3 : RUN apk add --no-cache nope\\n\"}\n",
+            "{\"errorDetail\":{\"code\":1,\"message\":\"The command '/bin/sh -c apk add nope' returned a non-zero code: 1\"},",
+            "\"error\":\"The command '/bin/sh -c apk add nope' returned a non-zero code: 1\"}\n",
+            "{\"stream\":\"never shown\\n\"}\n",
+        );
+        let (port, _) = scripted_engine(vec![(
+            "/build?t=myvm%2Fdesktop%3Abad&rm=1&forcerm=1",
+            chunked_reply("200 OK", &[reply.as_bytes()]),
+        )]);
+        let mut lines = Vec::new();
+        let err = build_image(port, "myvm/desktop:bad", b"ctx", &mut |l| lines.push(l)).unwrap_err();
+        assert_eq!(err, "The command '/bin/sh -c apk add nope' returned a non-zero code: 1");
+        assert_eq!(lines, vec!["Step 2/3 : RUN apk add --no-cache nope"]);
+    }
+
+    #[test]
+    fn build_refused_by_the_engine_reports_its_message() {
+        let (port, _) = scripted_engine(vec![(
+            "/build?t=myvm%2Fdesktop%3Anope&rm=1&forcerm=1",
+            vec![http("400 Bad Request", r#"{"message":"Cannot locate specified Dockerfile: Dockerfile"}"#)],
+        )]);
+        let err = build_image(port, "myvm/desktop:nope", b"", &mut |_| {}).unwrap_err();
+        assert_eq!(err, "Docker said: Cannot locate specified Dockerfile: Dockerfile");
+    }
+
+    #[test]
+    fn build_event_lines_split_text_and_skip_blank_and_aux_events() {
+        let text = BuildEvent {
+            stream: Some("one\n\n  \ntwo\r\n".to_owned()),
+            error: None,
+            error_detail: None,
+        };
+        assert_eq!(build_event_lines(&text).unwrap(), vec!["one", "two"]);
+
+        let aux: BuildEvent = serde_json::from_str(r#"{"aux":{"ID":"sha256:abc"}}"#).unwrap();
+        assert!(build_event_lines(&aux).unwrap().is_empty());
+
+        // An error without errorDetail (older engines) is still an error.
+        let bare: BuildEvent = serde_json::from_str(r#"{"error":"no space left on device"}"#).unwrap();
+        assert_eq!(build_event_lines(&bare).unwrap_err(), "no space left on device");
+    }
+
+    #[test]
+    fn build_stream_reads_objects_that_arrive_one_after_another() {
+        let stream = concat!(
+            "{\"stream\":\"Step 1/3 : FROM alpine:3.25\\n\"}\n",
+            "{\"stream\":\" ---\\u003e 0a1b2c3d4e5f\\n\"}\n",
+            "{\"stream\":\"\\n\"}\n",
+            "{\"aux\":{\"ID\":\"sha256:0a1b2c3d4e5f\"}}\n",
+            "{\"stream\":\"Successfully built 0a1b2c3d4e5f\\n\"}\n",
+        );
+        let mut lines = Vec::new();
+        read_build_stream(stream.as_bytes(), &mut |l| lines.push(l)).unwrap();
+        assert_eq!(
+            lines,
+            vec!["Step 1/3 : FROM alpine:3.25", " ---> 0a1b2c3d4e5f", "Successfully built 0a1b2c3d4e5f"]
+        );
+        // A cut-off object is a stream error, not a silent success.
+        let cut = read_build_stream("{\"stream\":\"Step".as_bytes(), &mut |_| {});
+        assert!(cut.unwrap_err().starts_with("build stream:"));
+    }
+
+    #[test]
+    fn detached_exec_sends_its_command_and_env_then_starts_detached() {
+        let (port, seen) = scripted_engine(vec![
+            ("/containers/myvm-desktop/exec", vec![http("201 Created", r#"{"Id":"e1f2"}"#)]),
+            ("/exec/e1f2/start", vec![b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()]),
+        ]);
+        let cmd = vec!["foot".to_owned(), "-e".to_owned(), "docker".to_owned()];
+        let env = vec!["XDG_RUNTIME_DIR=/run/myvm/wl".to_owned()];
+        assert_eq!(exec_start_detached(port, "myvm-desktop", &cmd, &env).unwrap(), "e1f2");
+
+        let recorded = seen.lock().unwrap().clone();
+        assert!(recorded[0].0.starts_with("POST /containers/myvm-desktop/exec HTTP/1.1"));
+        let create: serde_json::Value = serde_json::from_slice(&recorded[0].1).unwrap();
+        assert_eq!(create["Cmd"], serde_json::json!(["foot", "-e", "docker"]));
+        assert_eq!(create["Env"], serde_json::json!(["XDG_RUNTIME_DIR=/run/myvm/wl"]));
+        assert!(recorded[1].0.starts_with("POST /exec/e1f2/start HTTP/1.1"));
+        let start: serde_json::Value = serde_json::from_slice(&recorded[1].1).unwrap();
+        assert_eq!(start, serde_json::json!({"Detach": true, "Tty": false}));
+
+        assert!(exec_start_detached(port, "bad/name", &cmd, &env).is_err(), "container refs are checked");
     }
 
     #[test]

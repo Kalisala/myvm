@@ -98,6 +98,12 @@ pub struct DockerSettings {
     /// Host address that auto-published container ports listen on.
     #[serde(default = "default_docker_publish_addr")]
     pub publish_addr: Ipv4Addr,
+    /// Run the graphical desktop container (`myvm-desktop`) whenever the engine is running.
+    #[serde(default)]
+    pub desktop: bool,
+    /// Let containers on the desktop use X11 (through Xwayland) as well as Wayland.
+    #[serde(default = "default_true")]
+    pub desktop_x11: bool,
 }
 
 fn default_docker_api_port() -> u16 {
@@ -113,6 +119,8 @@ impl Default for DockerSettings {
             api_port: default_docker_api_port(),
             auto_publish: true,
             publish_addr: default_docker_publish_addr(),
+            desktop: false,
+            desktop_x11: true,
         }
     }
 }
@@ -515,6 +523,19 @@ mod tests {
         assert_eq!(settings.publish_addr, Ipv4Addr::LOCALHOST);
         assert_eq!(DockerSettings::default().api_port, 2375);
 
+        // The desktop is off by default, and X11 is on for it, so a [docker] table written before
+        // these keys existed still loads with the old behaviour.
+        assert!(!settings.desktop);
+        assert!(settings.desktop_x11);
+        assert!(!DockerSettings::default().desktop);
+        assert!(DockerSettings::default().desktop_x11);
+        let desktop_on: VmDefinition =
+            toml::from_str("name = \"d\"\nfirmware = \"fw\"\n[docker]\ndesktop = true\ndesktop_x11 = false\n").unwrap();
+        let settings = desktop_on.docker.unwrap();
+        assert!(settings.desktop);
+        assert!(!settings.desktop_x11);
+        assert_eq!(settings.api_port, 2375);
+
         // Saving and loading keeps the table, and a VM without it still writes no [docker].
         let tmp = std::env::temp_dir().join(format!("myvm-docker-cfg-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -523,6 +544,8 @@ mod tests {
             api_port: 2376,
             auto_publish: false,
             publish_addr: Ipv4Addr::new(0, 0, 0, 0),
+            desktop: true,
+            desktop_x11: false,
         });
         def.disk = Some(PathBuf::from("disk.qcow2"));
         def.usb_disks = vec![PathBuf::from("seed.img")];

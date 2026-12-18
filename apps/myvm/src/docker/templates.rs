@@ -469,6 +469,10 @@ pub fn spec_from_template(t: &AppTemplate, inputs: &BTreeMap<String, String>, ta
             _ => BTreeMap::new(),
         },
         binds: t.binds.iter().map(|(host, target)| ((*host).to_owned(), (*target).to_owned())).collect(),
+        binds_ro: Vec::new(),
+        privileged: false,
+        network_mode: None,
+        shm_size: None,
         restart_unless_stopped: true,
         labels,
     };
@@ -610,6 +614,10 @@ pub fn custom_spec(image: &str, info: &ImageInfo, taken: &Taken) -> AppLaunch {
         volumes,
         volume_labels: BTreeMap::new(),
         binds: Vec::new(),
+        binds_ro: Vec::new(),
+        privileged: false,
+        network_mode: None,
+        shm_size: None,
         restart_unless_stopped: true,
         labels,
     };
