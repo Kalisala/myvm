@@ -57,7 +57,9 @@ const USAGE: &str = "usage:
   myvm disk create <path> <size>         create a virtual disk (.raw/.qcow2/.vhdx, e.g. 4G)
   myvm usb list                          list USB devices connected to the host
   myvm serial list                       list COM / serial ports on the host
-  myvm boot --firmware <dir> [options]   (myvm boot --help)";
+  myvm boot --firmware <dir> [--gui|--gui-on-demand] [options]
+                                         (myvm boot --help; --gui-on-demand opens no window until
+                                         `myvm ctl <vm> display show`)";
 
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
