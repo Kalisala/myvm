@@ -5,8 +5,7 @@ person run containers without a terminal, but every app is still a web page or a
 half gives containers a **graphical desktop** on Windows: GUI apps open as windows, and an image
 that only has a shell (`ubuntu`, `python`, `node`) can still be used graphically.
 
-Status: **phases 0, 0b, 1 and 1b done 2026-12-18** (results in sections 12 and 13). Phases 2 to 5
-(including 2b) are not started. Plan written on `docker-apps`; spikes run on
+Status: **phases 0, 0b, 1, 1b and 2 done 2026-12-18** (results in sections 12 to 14). Phases 2b to 5 are not started. Plan written on `docker-apps`; spikes run on
 `docker-desktop` (from 0.2.2). Results are in sections 10 and 11; the spikes' working files are in
 `docs/p0-desktop-spike/`. On 2026-12-18 the user also chose a native GUI Docker manager on the
 desktop as the main way to edit containers (section 3.9, phases 1b and 2b).
@@ -696,3 +695,35 @@ Known gaps, none blocking:
 - The dock is dark only, and Chinese input (R13) is untested.
 - A change to `dock_spec` alone does not recreate a running dock (the tag covers Dockerfile, base and binary).
 - Not run end to end: the WiX build, and `build-dock.ps1 -Image`.
+
+## 14. Phase 2 results (2026-12-18)
+
+Delivered: `Open::Desktop` (label `desktop:<json>`), `AppTemplate.gui`, app images built on the engine
+`FROM` the running desktop image plus `apk add` (tag from a content hash, so they share its Mesa,
+Wayland and font layers), the desktop mounts, environment and 1 GiB shared memory for GUI containers,
+no restart policy for them, `dockui::host::{prepare_desktop, show_desktop, desktop_available}`, a
+"Desktop apps" gallery category first, and a "Show windows on the desktop" option on the custom-image form.
+
+Run live on the real engine with `myvm docker run <id>` (the window appears and the display is shown
+automatically); first run includes the image build:
+
+| App | First run | Window | Notes |
+|---|---|---|---|
+| Firefox | 82 s | "Welcome to Firefox" | content sandbox warnings only |
+| Mousepad | 37 s | `*Untitled 1 - Mousepad` | |
+| PCManFM | 23 s | `pcmanfm` | |
+| Chromium | 102 s | `Chromium` | needs `--no-sandbox` as root; DBus errors are harmless |
+| VLC | 104 s | `VLC media player` | needs the `vlc-qt` package, `vlc` alone is console only |
+| LibreOffice | 146 s | `LibreOffice` Start Center | needs `libreoffice-gtk`; without it "Failed to open display" |
+| GIMP | 57 s | `GNU Image Manipulation Program` | |
+
+With all of them open the guest used under 300 MB for the apps (GIMP 83 MiB, LibreOffice 48 MiB at the
+Start Center). The engine disk is 30 GB; the 30 images (12 GB, 73 % of it reclaimable) show that the app
+images add up, so an "unused images" cleanup belongs in the manager (phase 3).
+
+Not done, by decision: the Windows Terminal button still opens a Windows console. `myvm docker desktop
+term <container>` opens `foot` on the desktop; making the button choose between them is a phase 3
+setting, because a console is the better default for a Windows user. Not done yet: "Recreate with
+desktop" for old containers (it is the recreate flow of phase 2b slice A), audio (phase 5), and clicking
+the gallery in the Windows manager was not driven by hand: the CLI path and the unit tests cover the
+same launch code.

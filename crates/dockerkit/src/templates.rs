@@ -220,7 +220,7 @@ pub const CATALOGUE: &[AppTemplate] = &[
         open_stdin: false,
         approx_download_mb: 350,
         gui: Some(GuiSpec {
-            packages: &["libreoffice-writer", "libreoffice-calc", "libreoffice-impress", "font-noto-cjk"],
+            packages: &["libreoffice-writer", "libreoffice-calc", "libreoffice-impress", "libreoffice-gtk", "font-noto-cjk"],
             x11: false,
         }),
         connection_hint: None,
@@ -240,7 +240,7 @@ pub const CATALOGUE: &[AppTemplate] = &[
         tty: false,
         open_stdin: false,
         approx_download_mb: 120,
-        gui: Some(GuiSpec { packages: &["vlc", "font-noto-cjk"], x11: false }),
+        gui: Some(GuiSpec { packages: &["vlc", "vlc-qt", "font-noto-cjk"], x11: false }),
         connection_hint: None,
     },
     AppTemplate {
