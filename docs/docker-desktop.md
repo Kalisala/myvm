@@ -1,0 +1,336 @@
+# Docker desktop: GUI apps and a desktop for any image
+
+Second half of the Docker work. The first half (0.2.0 engine VM, 0.2.1 one-click apps) lets a
+person run containers without a terminal, but every app is still a web page or a console. This
+half gives containers a **graphical desktop** on Windows: GUI apps open as windows, and an image
+that only has a shell (`ubuntu`, `python`, `node`) can still be used graphically.
+
+Status: **plan, nothing implemented.** Written 2026-12-18 on `docker-apps` (HEAD 5f4ce7a).
+
+## 1. Goals and non-goals
+
+Goals
+
+1. Click an app card (Firefox, GIMP, LibreOffice, VLC, a code editor) and its window appears
+   on screen. No terminal, no X server to install on Windows.
+2. Run **any image** "with a desktop": a terminal window into the container, plus anything the
+   user installs there (`apt install firefox && firefox`) shows up as a window.
+3. Meet the responsiveness budgets in PLAN.md section 2 (input to photon under 25 ms, no
+   stalls). The desktop reuses the existing display path, so this is a regression check, not
+   new work.
+4. Work on engines that already exist. No "delete and recreate your engine" step.
+5. English and zh-TW for every string, like the rest of the manager.
+
+Non-goals (this half)
+
+- 3D acceleration. The guest has no GPU; Mesa `llvmpipe` renders in software. Playing games
+  or 4K video is out of scope, and the UI says so.
+- Seamless per-window integration with the Windows taskbar (RemoteApp style). One desktop
+  window, like VirtualBox or VMware without seamless mode.
+- Windows containers, macOS guests, GPU passthrough.
+- Replacing full desktop VMs. Installing Ubuntu/Windows from an ISO already works and stays
+  the answer for "a whole OS".
+
+## 2. What exists today (verified 2026-12-18)
+
+| Piece | State | Consequence |
+|---|---|---|
+| Display | Bochs framebuffer in guest RAM, dirty-page upload to wgpu, EDID preferred size (`crates/devices/src/bochs_display.rs`, `edid.rs`) | Reuse as is. |
+| Input | USB tablet (absolute pointer) on xHCI plus PS/2 keyboard (i8042) | Reuse as is. |
+| Window | `--gui` opens it at VM start. **Closing the window stops the VM** (`GuiBridge::request_close`, `boot.rs` `boot_gui`). No IPC to show or hide it (`ipc.rs` has Status, SwapIso, AttachUsb, forwards, Shutdown, Reset, Stop). | The engine runs headless today. A desktop needs a window that can come and go without stopping the VM. This is the main code change. |
+| Engine VM | Alpine 3.25 `tiny` cloud image, kernel `7.3.9-0-virt`, 4 GiB RAM, 2 vCPUs, headless, NAT + port forwards, Docker 29 | Single VM, shared by all containers. |
+| Guest kernel | `DRM_BOCHS=m`, `DRM_SIMPLEDRM=m`, `DRM_FBDEV_EMULATION=y`, `FRAMEBUFFER_CONSOLE=y`, `USB_HID=m`, `HID_GENERIC=m`, `INPUT_EVDEV=m`, `KEYBOARD_ATKBD=y`, `SND_HDA_INTEL=m` (probed on the live engine) | **No custom kernel needed.** Modules just have to be loaded at boot. |
+| Alpine packages | `labwc` 467 KiB, `cage` 54 KiB, `foot` 479 KiB, `xwayland` 1.7 MiB, `seatd`, `mesa-dri-gallium`, `mesa-gbm`, `wayvnc`, `wl-clipboard`, `pipewire` all present in 3.25 | A Wayland desktop is roughly 20 to 30 MB, not 1 GB. |
+| Apps UI | Catalogue (`docker/templates.rs`), `Open::{Browser,Shell,None}` stored in the `io.myvm.open` label, run window, Docker Hub image runner, `docker/shell.rs` console | New `Open::Desktop` variant and a "Run in the desktop" option slot in here. |
+| Engine settings | `[docker]` in vm.toml: `api_port`, `auto_publish`, `publish_addr` | Gains `desktop` settings. |
+| Uncommitted | `tray.rs`, plus edits in `manager.rs`, `docker_panel.rs`, `main.rs`, `manager_settings.rs` (tray work, not part of this plan) | Commit or stash before branching. |
+
+## 3. Design
+
+### 3.1 One shared desktop, not one VM per container
+
+All containers already share the engine VM. They share one desktop too: a Wayland compositor
+shows every GUI container's windows side by side, and the user switches between them like normal
+windows. This matches the earlier decision (a shared desktop VM running containers) and costs one
+compositor's worth of RAM instead of a VM per app.
+
+```
+Windows host                                   Engine VM (Alpine)
+ MyVM window  <── Bochs framebuffer ────────── labwc (Wayland) ── Xwayland (optional)
+ keyboard/tablet ─ USB tablet + PS/2 ─────────► libinput        ▲
+                                                     /run/myvm/wl/ (sockets, bind-mounted)
+                                                     ▲           │
+                                          container "firefox"   container "ubuntu" ── foot
+                                          WAYLAND_DISPLAY=...   `docker exec -it` terminal
+```
+
+### 3.2 The desktop runs as a privileged container (`myvm-desktop`)
+
+Two ways to start the compositor in the guest:
+
+- **A. Native OpenRC service in the VM.** Needs the guest provisioned again (new packages,
+  service files). Existing engines would need a "repair" path, and the VM disk drifts from the
+  pinned image.
+- **B. A container (recommended).** `myvm/desktop` image (built locally by MyVM from `alpine` +
+  `labwc foot xwayland seatd mesa-dri-gallium eudev wl-clipboard docker-cli`), run with
+  `--privileged`, host network, `/dev` and a shared socket volume. MyVM drives it entirely
+  through the Docker API it already has: start, stop, upgrade (rebuild the image), and
+  `exec` to open a terminal or launch an app inside the session.
+
+B is recommended because it needs no change to the pinned base image or to first-boot
+provisioning, upgrades with MyVM, and keeps "everything is a container" true. The cost is that
+the compositor must become DRM master from inside a container (needs `/dev/dri/card0`,
+`/dev/tty0`, `/dev/input/*`, libseat builtin backend). That is risk R1 and is the first thing the
+spike (phase 0) proves. If it fails, fall back to A with the same container-facing contract
+(socket directory, env vars), so nothing above the compositor changes.
+
+Kernel modules (`bochs`, `evdev`, `usbhid`, `hid-generic`, later `snd-hda-intel`) are loaded by
+the desktop container's entrypoint with `modprobe` against the bind-mounted `/lib/modules`, so
+the VM image is untouched.
+
+### 3.3 Showing the desktop: an on-demand window in the engine process
+
+The engine VM process keeps running headless. A new IPC pair makes its window optional:
+
+- Launch the engine with `--gui-on-demand`. `main` still owns the winit event loop (it must be
+  the main thread on Windows), but creates **no window** until asked.
+- IPC `ShowDisplay { title, size }` creates (or raises) the window; `HideDisplay` closes it.
+  Closing the window with the X button means **hide**, never stop. A confirmation is not needed
+  because nothing is lost: the desktop and its apps keep running.
+- While hidden, the render thread is parked and dirty-page polling is skipped, so a hidden
+  desktop costs the guest nothing extra on the host.
+- `Status` reports `display: Hidden | Visible { w, h }`.
+
+Rejected alternative: a separate viewer process sharing the framebuffer through shared memory
+(the PLAN.md process model). It is the right long-term shape (many viewers, crash isolation) but
+needs a shared-memory framebuffer, an input channel back and a re-architected `GuiBridge`. Keep it
+as a later refactor; the on-demand window is days, the viewer is weeks.
+
+Window behaviour to settle in the spike: grab policy (the current `start_grabbed: true` makes
+sense for a VM, but a desktop of containers should start ungrabbed so Alt-Tab still works until
+the user clicks in), HUD toggle (F12, exists), host cursor, DPI scaling.
+
+### 3.4 Giving containers access to the desktop
+
+A container opts in. When it does, the runner adds:
+
+- bind mount of the socket volume `myvm-desktop-run` at `/tmp/myvm-desktop`;
+- env `WAYLAND_DISPLAY=/tmp/myvm-desktop/wayland-0`, `XDG_RUNTIME_DIR=/tmp/myvm-desktop`,
+  `DISPLAY=:0` and the X11 socket mount only when "X11 compatibility" is on;
+- `--shm-size=1g` (Firefox and Chromium crash with the 64 MB default), `--ipc=private`;
+- `GDK_BACKEND`/`QT_QPA_PLATFORM`/`MOZ_ENABLE_WAYLAND` hints so toolkits pick Wayland;
+- the label `io.myvm.open=desktop:<cmd>` so the UI knows how to open it.
+
+Why Wayland first: X11 lets any client read every other client's keystrokes and screen.
+Wayland does not. X11 stays an opt-in per container, for old apps.
+
+For **any image**, the opt-in is on by default in the custom image runner (the mounts are
+cheap), so a terminal-only image can become graphical later without being recreated: the user
+opens its terminal, `apt install firefox`, runs `firefox`, and the window appears. Containers
+created before this feature lack the mounts and cannot gain them; the UI offers "Recreate with
+desktop", which `docker commit`s the container to a local image and starts it again with the
+mounts. Named volumes survive.
+
+### 3.5 App sources
+
+1. **Build on demand from Alpine (recommended default).** The catalogue entry lists apk
+   packages and a launch command, for example `firefox` (`apk add firefox font-dejavu ...`),
+   `gimp`, `libreoffice`, `vlc`, `mousepad`, `thunar`, `evince`. MyVM builds
+   `myvm/app-<id>:<hash>` in the engine through the Docker build API from an in-memory tar
+   (Dockerfile generated from the template, hash covers packages and base tag so changes
+   rebuild). No registry to publish to, small musl images, one place for fonts and CJK.
+2. **Pulled images.** Entries that point at an upstream image that already speaks Wayland/X11.
+   Fewer exist and many are VNC-in-a-container, which is the web-desktop fallback below.
+3. **Bring your own image** through the existing Docker Hub runner, with "show windows on the
+   desktop" ticked.
+
+### 3.6 Terminal into any container
+
+`Open::Shell` today attaches a console window (`docker/shell.rs`). With a desktop it can instead
+run `foot -e docker exec -it <container> sh` inside `myvm-desktop`, which is a real terminal
+with copy and paste, scrollback and resizing. The old console remains for when the desktop is
+off.
+
+### 3.7 Fallback and quick win: web desktops (no engine changes)
+
+`lscr.io/linuxserver/webtop` (XFCE or KDE in a browser over KasmVNC) and similar images already
+fit `Open::Browser`: one port, `--shm-size`, a hint. They are a catalogue-only change, deliver a
+"GUI desktop in a container" in a day, and stay as the option for people who prefer the browser
+or whose guest cannot run the native desktop. Latency is worse (network plus encoding), so they
+are the fallback, not the main path.
+
+### 3.8 Desktop agent (phase 4)
+
+A tiny HTTP service inside `myvm-desktop`, published on `127.0.0.1:<agent port>`, gives the host
+a control channel the framebuffer and input do not:
+
+- `POST /mode {w,h,scale}` to resize the guest output when the window resizes (R2);
+- clipboard text both ways, using `wl-copy`/`wl-paste`, synced on window focus changes;
+- `POST /launch {container, cmd}` and a window list for the manager to show running apps;
+- `GET /screenshot` (`grim`) for thumbnails in the manager and for automated tests.
+
+Files can go in without the agent: drag a file onto the window and the host uses the Docker
+archive endpoint (`PUT /containers/{id}/archive`) to place it in the container.
+
+## 4. Phases
+
+Each phase ends with something a person can use and with all checks green
+(`cargo test`, `cargo clippy -- -D warnings`, release build), like the previous half. Phase 0
+is exploratory, so the primary session does it; phases 1 to 5 are implementation briefs for
+Haiku 5.5 high subagents (see the delegation memory), one per bullet group.
+
+### Phase 0. Spike: prove a desktop on Bochs (about 1 day, no product code merged)
+
+By hand on the live engine, with `myvm run docker --gui` (the existing flag) and a throwaway
+script.
+
+1. Load `bochs`, `evdev`, `usbhid` in the VM. Start `labwc` + `foot` in a privileged container
+   with seatd's builtin backend. Does it become DRM master and draw?
+2. Keyboard, tablet pointer and wheel work; key repeat; layout switch; cursor shape and speed.
+3. Resolution: boot with EDID size, then resize the window. Does `/sys/class/drm/card0-*/status`
+   need a `detect` write and `wlr-randr --custom-mode` to follow? Measure the poller cost.
+4. Measure with the HUD: idle CPU, RAM, input to photon, frame pacing while dragging windows
+   and scrolling Firefox. Compare to the 25 ms budget.
+5. A container with `/tmp/myvm-desktop` mounted draws a window (`foot`, then Firefox from an
+   `apk add` image). Check `--shm-size`, fonts, and a zh-TW glyph.
+
+Exit: a recorded go/no-go for A vs B (3.2), a list of the exact kernel/seatd/labwc settings that
+worked, measured numbers for section 6, and the answer to R2.
+
+### Phase 1. Desktop service and on-demand window (about 3 to 4 days)
+
+- `machine::vm_config`: `DockerSettings` gains `desktop: bool`, `desktop_size: Option<(u16,u16)>`,
+  `x11: bool`, `audio: bool`. Defaults keep today's behaviour (`desktop = false`).
+- `docker/desktop.rs` (new): build the `myvm/desktop` image through the build API, create and
+  start the `myvm-desktop` container, readiness check (socket exists, compositor answers),
+  stop, upgrade. Pure functions for the Dockerfile, container spec and entrypoint so they are
+  unit-tested without a VM.
+- Engine start passes `--gui-on-demand`. New `ipc` requests `ShowDisplay`, `HideDisplay`, and
+  `display` in `Status`. `boot.rs` / `gui.rs` / `frontend::window` get a window that is created
+  lazily, hides on close, and re-attaches to the same `GuiBridge`.
+- Manager: Docker panel gains a **Desktop** card (status, Open desktop, Settings: size,
+  start with the engine, X11 compatibility). CLI: `myvm docker desktop enable|disable|open|status`.
+  Tray entry "Open desktop".
+- Tests: spec/Dockerfile generators; the IPC request round trip; a state-machine test for the
+  card (engine off, desktop off, building, ready, failed); window hide/show unit test through a
+  fake `DisplaySource`.
+
+Exit: with a running engine, one click builds the desktop (first time) and opens a window with
+an empty labwc desktop and a terminal. Closing the window leaves the engine and desktop running.
+
+### Phase 2. GUI apps and terminals (about 3 to 4 days)
+
+- `Open::Desktop { cmd }` (label `desktop:<json>`) alongside Browser, Shell, None, with
+  parse/format round-trip tests like the existing ones.
+- Template additions: `gui_packages: &[&str]`, `desktop_cmd`, `x11: bool`, `needs_audio: bool`.
+  `docker/appimage.rs` (new): generate a Dockerfile from the template, build through the API,
+  tag by content hash, report progress into the existing run-progress UI.
+- Runner: add the desktop mounts/env/shm for opted-in containers (3.4); on run, ensure the
+  engine and the desktop are up, start the container, then `ShowDisplay`.
+- First catalogue entries, each verified live: Firefox, Chromium, GIMP, LibreOffice, VLC,
+  a text editor, a file manager, and the "Linux terminal" (a desktop-enabled `ubuntu`/`debian`).
+- Terminal: `foot -e docker exec -it <ctr> sh` via the desktop container; wired to the table row
+  and to `Open::Shell` when the desktop is on.
+- UI: a "Desktop apps" category in the gallery; "Show windows on the desktop" checkbox in the
+  custom image run window (default on); "Recreate with desktop" for old containers.
+- Tests: the Dockerfile and container-spec generators (golden strings), label round trips,
+  runner ordering with the fake Docker API used by `api.rs` tests, i18n key coverage.
+
+Exit: click Firefox in the gallery on a stopped PC and, within the time budget, a Firefox window
+is on the desktop. `ubuntu:24.04` from Docker Hub opens a terminal; `apt install -y xeyes &&
+xeyes` shows a window.
+
+### Phase 3. Polish that makes it feel native (about 3 days)
+
+- Follow the window size (the poller or the agent from phase 4, whichever the spike chose), DPI
+  scale setting (100/125/150/200 %), fullscreen toggle, "fit window" vs "scale to fit".
+- Keyboard: layout follows the host (US, zh-TW, others) through `XKB_DEFAULT_LAYOUT`; a guest IME
+  (`fcitx5` plus a zh-TW chewing/pinyin engine and Noto CJK fonts) as a switchable add-on,
+  because Windows IMEs cannot compose into a guest that receives scancodes.
+- Window title/icon, ungrabbed start, grab/release hint, resume the desktop where it was on the
+  next open (it never stopped).
+- Memory: engine RAM suggestion rises to 6 GiB when the desktop is on (Firefox plus desktop do not fit
+  comfortably in 4 GiB with containers running); the settings card warns before the engine is
+  restarted for the change.
+
+### Phase 4. Desktop agent: clipboard, resize, thumbnails (about 4 days)
+
+Section 3.8. Adds the agent binary (a small static Rust or Go program, built with the repo, copied
+into the desktop image), the forwarded port with the same localhost-only rule as the API, clipboard
+sync with a size limit and a setting to turn it off, exact resizing, `grim` screenshots for the
+manager, and drag-and-drop file copy through the archive endpoint.
+
+### Phase 5. Audio and extras (as needed)
+
+- Audio: enable the existing HDA device (`audio: true`), `pipewire-pulse` in the desktop
+  container, the Pulse socket in the shared volume, per-container opt-in. Mute/volume in the
+  manager.
+- Shared host folders into containers. There is no virtio-fs or 9p, so this is SMB or a managed
+  sync to a volume; needs its own design before it is promised.
+- virtio-gpu 2D (PLAN phase 8) to cut copying and enable a proper cursor plane.
+- Separate viewer process sharing the framebuffer.
+
+## 5. Interfaces that change
+
+| Where | Change |
+|---|---|
+| `[docker]` in vm.toml | `desktop`, `desktop_size`, `x11`, `audio`, `agent_port` (all defaulted, old files still load) |
+| IPC (`ipc.rs`) | `ShowDisplay`, `HideDisplay`; `Status.display` |
+| CLI | `myvm docker desktop enable\|disable\|open\|status\|term <container>`, `myvm docker run --desktop <image>`, `myvm run --gui-on-demand` |
+| Container labels | `io.myvm.open=desktop:<json>`, `io.myvm.desktop=1` |
+| `docker/templates.rs` | new fields, `OpenSpec::Desktop`, `Open::Desktop` |
+| New files | `docker/desktop.rs`, `docker/appimage.rs`, desktop card in `docker_panel.rs`, strings in `i18n.rs` |
+
+## 6. Budgets and acceptance (measured in phase 0, enforced after)
+
+| Metric | Target |
+|---|---|
+| Input to photon on the desktop | under 25 ms (HUD) |
+| Idle desktop, nothing moving | under 5 % of one host core, no VM exit storm |
+| Extra guest RAM for the idle desktop | under 300 MB |
+| Open desktop with the engine running and the desktop built | window visible in under 3 s |
+| First build of the desktop image | under 90 s on the dev network |
+| Open Firefox from a cold click (engine off) | engine 30 s + desktop 5 s + app 5 s, with a progress UI throughout |
+| Manager UI | never blocks on any of this; every call runs on a worker thread |
+
+## 7. Risks
+
+| # | Risk | Mitigation |
+|---|---|---|
+| R1 | Compositor cannot become DRM master from a container (VT, seat, permissions) | Spike first; fallback A (OpenRC service) with the same contract |
+| R2 | The guest does not follow window resizes: bochs polls connectors but may not reread EDID | Poller writing `status=detect` plus `wlr-randr --custom-mode`, then the phase-4 agent. Worst case: fixed size with scale-to-fit |
+| R3 | Absolute pointer through libinput/wlroots maps wrongly on multi-output or scaled setups | Single output only; check in the spike |
+| R4 | Software rendering is slow for video and WebGL | Documented limitation; llvmpipe thread count tied to vCPUs; virtio-gpu 2D later |
+| R5 | RAM pressure (4 GiB default) | Raise suggestion to 6 GiB with the desktop on; show guest memory in the card |
+| R6 | CJK input does not work through scancodes | Guest IME add-on (phase 3); fonts bundled with the desktop image |
+| R7 | Clipboard and window agent widen the attack surface | localhost only, off-by-default clipboard, size limits, no file paths accepted from the guest |
+| R8 | X11 compatibility lets containers snoop each other | Wayland by default, X11 per container |
+| R9 | A privileged desktop container is root in the VM | Already true of the unauthenticated daemon; the VM is the boundary, not the container. Same note as docker-runtime.md |
+| R10 | The on-demand window changes the process model (event loop on the main thread of a detached process) | Spike it in phase 1 behind `--gui-on-demand`; the headless path is unchanged |
+| R11 | Old containers cannot get desktop access | "Recreate with desktop" via commit; say so in the UI |
+
+## 8. Decisions
+
+Defaults chosen here; the first three are worth a conscious yes or no:
+
+1. **Desktop as a privileged container in the shared engine VM**, not a separate desktop VM or a
+   native guest service. (3.2)
+2. **The window lives in the engine process and is shown on demand**, not a separate viewer yet.
+   (3.3)
+3. **Apps are built on demand from Alpine packages**, not mirrored to a registry. (3.5)
+4. Wayland first, X11 per container. (3.4)
+5. Ship phases 0 to 2 as 0.3.0; phases 3 to 5 follow as 0.3.x. The web desktop entries (3.7) can
+   go into 0.2.x or 0.3.0 independently.
+
+## 9. Delivery
+
+- Branch `docker-desktop` from `docker-apps` after the tray work is committed or stashed.
+- One Haiku 5.5 high subagent per bullet group in phases 1 to 4, each with the exit criterion
+  above and the existing check commands; the primary session reviews diffs and does the live
+  verification on the dev host (WHPX is available), as in the first half.
+- Live checks to repeat per phase: boot the engine, enable the desktop, open it, run an app,
+  confirm in the HUD, read a `grim` screenshot (or a framebuffer dump) to prove the window
+  actually drew, stop the engine cleanly. Screenshots of the host window via the earlier helper
+  failed, so the proof of drawing must come from the guest or the framebuffer, not from a desktop
+  screenshot.
+- Update README.md (Docker section) and this document's status block at the end of each phase.
