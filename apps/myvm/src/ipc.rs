@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +18,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use devices::{AcpiPm, Ahci, NetControl, PortForward, Xhci};
+use frontend::{DEFAULT_DISPLAY_SIZE, DisplayController, DisplayState};
 use machine::ExitStats;
 use machine::pc::{StopHandle, StopReason};
 use machine::vm_config::VmEntry;
@@ -53,6 +55,17 @@ pub enum IpcRequest {
     Shutdown,
     Reset,
     Stop,
+    /// Open the display window, or raise it when it is open. Without a size the window opens at
+    /// `DEFAULT_DISPLAY_SIZE`. An open window keeps its size. Replies with an error when the VM
+    /// has no display.
+    ShowDisplay {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
+    },
+    /// Close the display window. The VM keeps running.
+    HideDisplay,
 }
 
 /// Live runtime telemetry returned by `IpcRequest::Status`.
@@ -67,7 +80,32 @@ pub struct VmLiveStatus {
     pub exits_per_sec: f64,
     pub iso_path: Option<String>,
     pub usb_devices: Vec<(u8, String)>,
+    /// Display window state. `None` when the VM has no display (started headless).
+    #[serde(default)]
+    pub display: Option<DisplayStatus>,
 }
+
+/// Display window state reported in `VmLiveStatus::display`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DisplayStatus {
+    Hidden,
+    Visible { width: u32, height: u32 },
+}
+
+impl From<DisplayState> for DisplayStatus {
+    fn from(state: DisplayState) -> Self {
+        match state {
+            DisplayState::Hidden => Self::Hidden,
+            DisplayState::Visible { width, height } => Self::Visible { width, height },
+        }
+    }
+}
+
+/// Sides accepted for a window requested over IPC, in logical pixels.
+const DISPLAY_SIDE_RANGE: RangeInclusive<u32> = 320..=4096;
+
+const NO_DISPLAY: &str = "VM has no display window (boot with --gui or --gui-on-demand)";
 
 /// Response returned over one JSON line from the VM process.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -110,6 +148,8 @@ struct SharedState {
     active: RwLock<Option<ActiveHandles>>,
     iso_path: Mutex<Option<String>>,
     usb_devices: Mutex<BTreeMap<u8, String>>,
+    /// Window control of a GUI boot. `None` when the VM runs headless.
+    display: RwLock<Option<DisplayController>>,
 }
 
 /// Background IPC listener owned by a running `myvm boot` process.
@@ -160,6 +200,7 @@ impl IpcServer {
             active: RwLock::new(None),
             iso_path: Mutex::new(initial_iso),
             usb_devices: Mutex::new(BTreeMap::new()),
+            display: RwLock::new(None),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -194,6 +235,12 @@ impl IpcServer {
         stop: StopHandle,
     ) {
         *self.shared.active.write().unwrap() = Some(ActiveHandles { ahci, xhci, stats, net, power, stop });
+    }
+
+    /// Give the IPC server the window controller of a GUI boot, so `ShowDisplay` and
+    /// `HideDisplay` reach the window. Headless boots never call this.
+    pub fn attach_display(&self, display: DisplayController) {
+        *self.shared.display.write().unwrap() = Some(display);
     }
 
     /// Detach after a boot attempt ends (before reset rebuild or process exit).
@@ -282,6 +329,12 @@ fn dispatch_request(req: IpcRequest, shared: &SharedState) -> IpcResponse {
                 exits_per_sec,
                 iso_path,
                 usb_devices,
+                display: shared
+                    .display
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .map(|d| DisplayStatus::from(d.state())),
             })
         }
         IpcRequest::SwapIso { path } => {
@@ -415,6 +468,50 @@ fn dispatch_request(req: IpcRequest, shared: &SharedState) -> IpcResponse {
                 IpcResponse::Error { message: "VM is not running".to_owned() }
             }
         }
+        IpcRequest::ShowDisplay { width, height } => {
+            let Some(display) = display_control(shared) else {
+                return IpcResponse::Error { message: NO_DISPLAY.to_owned() };
+            };
+            let (width, height) = match display_size(width, height) {
+                Ok(size) => size,
+                Err(message) => return IpcResponse::Error { message },
+            };
+            display.show(width, height);
+            match DisplayStatus::from(display.state()) {
+                DisplayStatus::Visible { width, height } => {
+                    IpcResponse::Ok { message: format!("display visible at {width}x{height}") }
+                }
+                DisplayStatus::Hidden => IpcResponse::Ok { message: "display hidden".to_owned() },
+            }
+        }
+        IpcRequest::HideDisplay => match display_control(shared) {
+            Some(display) => {
+                display.hide();
+                IpcResponse::Ok { message: "display hidden".to_owned() }
+            }
+            None => IpcResponse::Error { message: NO_DISPLAY.to_owned() },
+        },
+    }
+}
+
+/// Window control of a GUI boot, if the VM has one.
+fn display_control(shared: &SharedState) -> Option<DisplayController> {
+    shared.display.read().unwrap().clone()
+}
+
+/// The window size asked for over IPC: each side defaults to `DEFAULT_DISPLAY_SIZE` when omitted,
+/// and must lie in `DISPLAY_SIDE_RANGE`.
+fn display_size(width: Option<u32>, height: Option<u32>) -> Result<(u32, u32), String> {
+    let width = width.unwrap_or(DEFAULT_DISPLAY_SIZE.0);
+    let height = height.unwrap_or(DEFAULT_DISPLAY_SIZE.1);
+    if DISPLAY_SIDE_RANGE.contains(&width) && DISPLAY_SIDE_RANGE.contains(&height) {
+        Ok((width, height))
+    } else {
+        Err(format!(
+            "display size {width}x{height}: each side must be {} to {} pixels",
+            DISPLAY_SIDE_RANGE.start(),
+            DISPLAY_SIDE_RANGE.end(),
+        ))
     }
 }
 
@@ -466,6 +563,21 @@ pub fn query_status(state_path: &Path) -> Option<VmLiveStatus> {
         Ok(IpcResponse::Status(s)) => Some(s),
         _ => None,
     }
+}
+
+/// Open the VM's display window, at `size` (width, height) or at the default size. An open
+/// window is raised and keeps its size.
+pub fn show_display(state_path: &Path, size: Option<(u32, u32)>) -> Result<IpcResponse, String> {
+    let (width, height) = match size {
+        Some((w, h)) => (Some(w), Some(h)),
+        None => (None, None),
+    };
+    send_request(state_path, &IpcRequest::ShowDisplay { width, height })
+}
+
+/// Close the VM's display window. The VM keeps running.
+pub fn hide_display(state_path: &Path) -> Result<IpcResponse, String> {
+    send_request(state_path, &IpcRequest::HideDisplay)
 }
 
 /// Build the `myvm boot ...` CLI argument vector for launching `entry` as an
@@ -791,6 +903,149 @@ mod tests {
         assert_eq!(serde_json::to_string(&IpcRequest::Shutdown).unwrap(), r#"{"cmd":"shutdown"}"#);
         let parsed: IpcRequest = serde_json::from_str(r#"{"cmd":"shutdown"}"#).unwrap();
         assert_eq!(parsed, IpcRequest::Shutdown);
+    }
+
+    #[test]
+    fn display_requests_have_snake_case_names_and_older_requests_still_parse() {
+        assert_eq!(
+            serde_json::to_string(&IpcRequest::HideDisplay).unwrap(),
+            r#"{"cmd":"hide_display"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&IpcRequest::ShowDisplay { width: None, height: None }).unwrap(),
+            r#"{"cmd":"show_display"}"#
+        );
+        let sized = IpcRequest::ShowDisplay { width: Some(1280), height: Some(800) };
+        let json = serde_json::to_string(&sized).unwrap();
+        assert_eq!(json, r#"{"cmd":"show_display","width":1280,"height":800}"#);
+        assert_eq!(serde_json::from_str::<IpcRequest>(&json).unwrap(), sized);
+        assert_eq!(
+            serde_json::from_str::<IpcRequest>(r#"{"cmd":"show_display","height":900}"#).unwrap(),
+            IpcRequest::ShowDisplay { width: None, height: Some(900) }
+        );
+        assert_eq!(
+            serde_json::from_str::<IpcRequest>(r#"{"cmd":"stop"}"#).unwrap(),
+            IpcRequest::Stop
+        );
+    }
+
+    #[test]
+    fn display_status_serializes_its_state_and_is_absent_from_older_status_lines() {
+        let visible = DisplayStatus::Visible { width: 1280, height: 800 };
+        assert_eq!(
+            serde_json::to_value(visible).unwrap(),
+            serde_json::json!({"state": "visible", "width": 1280, "height": 800})
+        );
+        assert_eq!(
+            serde_json::to_value(DisplayStatus::Hidden).unwrap(),
+            serde_json::json!({"state": "hidden"})
+        );
+
+        let older = r#"{"vm_name":"demo","pid":7,"vcpus":1,"ram_bytes":1073741824,"uptime_secs":3,
+            "total_exits":0,"exits_per_sec":0.0,"iso_path":null,"usb_devices":[]}"#;
+        let parsed: VmLiveStatus = serde_json::from_str(older).unwrap();
+        assert_eq!(parsed.display, None, "a status line without the field parses as headless");
+
+        let newer = r#"{"vm_name":"demo","pid":7,"vcpus":1,"ram_bytes":1073741824,"uptime_secs":3,
+            "total_exits":0,"exits_per_sec":0.0,"iso_path":null,"usb_devices":[],
+            "display":{"state":"hidden"}}"#;
+        let parsed: VmLiveStatus = serde_json::from_str(newer).unwrap();
+        assert_eq!(parsed.display, Some(DisplayStatus::Hidden));
+    }
+
+    fn test_shared(display: Option<DisplayController>) -> SharedState {
+        SharedState {
+            vm_name: "demo".into(),
+            vcpus: 1,
+            ram_bytes: 1 << 30,
+            started_at: Instant::now(),
+            active: RwLock::new(None),
+            iso_path: Mutex::new(None),
+            usb_devices: Mutex::new(BTreeMap::new()),
+            display: RwLock::new(display),
+        }
+    }
+
+    fn status_display(shared: &SharedState) -> Option<DisplayStatus> {
+        match dispatch_request(IpcRequest::Status, shared) {
+            IpcResponse::Status(s) => s.display,
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_headless_vm_reports_no_display_and_refuses_display_requests() {
+        let shared = test_shared(None);
+        assert_eq!(status_display(&shared), None);
+        assert!(matches!(
+            dispatch_request(IpcRequest::ShowDisplay { width: None, height: None }, &shared),
+            IpcResponse::Error { .. }
+        ));
+        assert!(matches!(
+            dispatch_request(IpcRequest::HideDisplay, &shared),
+            IpcResponse::Error { .. }
+        ));
+    }
+
+    #[test]
+    fn show_and_hide_requests_drive_the_window_controller() {
+        let display = DisplayController::new();
+        let shared = test_shared(Some(display.clone()));
+        assert_eq!(status_display(&shared), Some(DisplayStatus::Hidden));
+
+        let shown = dispatch_request(
+            IpcRequest::ShowDisplay { width: Some(1920), height: Some(1080) },
+            &shared,
+        );
+        assert_eq!(
+            shown,
+            IpcResponse::Ok { message: "display visible at 1920x1080".to_owned() }
+        );
+        assert_eq!(display.state(), DisplayState::Visible { width: 1920, height: 1080 });
+        assert_eq!(
+            status_display(&shared),
+            Some(DisplayStatus::Visible { width: 1920, height: 1080 })
+        );
+
+        // An open window keeps its size, whatever size the second request names.
+        let again = dispatch_request(
+            IpcRequest::ShowDisplay { width: Some(800), height: Some(600) },
+            &shared,
+        );
+        assert_eq!(
+            again,
+            IpcResponse::Ok { message: "display visible at 1920x1080".to_owned() }
+        );
+
+        assert!(matches!(
+            dispatch_request(IpcRequest::HideDisplay, &shared),
+            IpcResponse::Ok { .. }
+        ));
+        assert_eq!(display.state(), DisplayState::Hidden);
+        assert_eq!(status_display(&shared), Some(DisplayStatus::Hidden));
+    }
+
+    #[test]
+    fn show_defaults_each_missing_side_and_rejects_sizes_out_of_range() {
+        let display = DisplayController::new();
+        let shared = test_shared(Some(display.clone()));
+
+        dispatch_request(IpcRequest::ShowDisplay { width: None, height: None }, &shared);
+        assert_eq!(
+            display.state(),
+            DisplayState::Visible { width: DEFAULT_DISPLAY_SIZE.0, height: DEFAULT_DISPLAY_SIZE.1 }
+        );
+        display.hide();
+
+        match dispatch_request(IpcRequest::ShowDisplay { width: Some(100), height: None }, &shared) {
+            IpcResponse::Error { message } => assert!(message.contains("320 to 4096"), "{message}"),
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert!(matches!(
+            dispatch_request(IpcRequest::ShowDisplay { width: Some(1280), height: Some(5000) }, &shared),
+            IpcResponse::Error { .. }
+        ));
+        assert_eq!(display.state(), DisplayState::Hidden, "a rejected request changes nothing");
     }
 
     #[test]

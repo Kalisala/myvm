@@ -53,7 +53,9 @@ options:
   --ram <size>          guest RAM, e.g. 512M or 2G (default 2G)
   --vcpus <n>           virtual CPUs, 1 to 255 (default 1)
   --gui                 open a host window showing the VM display with keyboard and mouse input
-  --hud                 show the live performance/stats overlay at startup (toggle with F12 in --gui)
+  --gui-on-demand       as --gui, but no window until `myvm ctl <vm> display show`; closing the
+                        window (or `display hide`) keeps the VM running
+  --hud                show the live performance/stats overlay at startup (toggle with F12 in --gui)
   -i, --interactive     forward stdin to COM1 (default when stdin is a terminal, --until and --gui are unset)
   --no-interactive      disable stdin forwarding even in a terminal
   --timeout <secs>      stop with failure after this many seconds (default 60, or none when interactive/--gui)
@@ -97,6 +99,8 @@ pub struct Options {
     pub timeout: Option<Duration>,
     pub interactive: Option<bool>,
     pub gui: bool,
+    /// Like `gui`, but the window opens only when asked over IPC (`ShowDisplay`).
+    pub gui_on_demand: bool,
     pub hud: bool,
     pub stats: bool,
     pub debugcon: Option<String>,
@@ -114,21 +118,27 @@ pub struct Options {
 }
 
 impl Options {
+    /// Whether the VM has a display window, either from the start (`--gui`) or on demand
+    /// (`--gui-on-demand`).
+    pub fn has_display(&self) -> bool {
+        self.gui || self.gui_on_demand
+    }
+
     /// Resolve whether interactive stdin forwarding is enabled, given whether
     /// host stdin is a terminal.
     pub fn resolve_interactive(&self, stdin_is_terminal: bool) -> bool {
         match self.interactive {
             Some(v) => v,
-            None => !self.gui && self.until.is_none() && stdin_is_terminal,
+            None => !self.has_display() && self.until.is_none() && stdin_is_terminal,
         }
     }
 
     /// Resolve the effective run timeout: explicit `--timeout` wins, otherwise
-    /// `None` in interactive or GUI mode and 60s in non-interactive headless mode.
+    /// `None` in interactive or display mode and 60s in non-interactive headless mode.
     pub fn resolve_timeout(&self, interactive: bool) -> Option<Duration> {
         match self.timeout {
             Some(t) => Some(t),
-            None if interactive || self.gui || self.no_timeout => None,
+            None if interactive || self.has_display() || self.no_timeout => None,
             None => Some(Duration::from_secs_f64(DEFAULT_TIMEOUT_SECS)),
         }
     }
@@ -168,6 +178,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut interactive_flag = false;
     let mut no_interactive_flag = false;
     let mut gui = false;
+    let mut gui_on_demand = false;
     let mut hud = false;
     let mut stats = false;
     let mut debugcon = None;
@@ -222,6 +233,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "-i" | "--interactive" => interactive_flag = true,
             "--no-interactive" => no_interactive_flag = true,
             "--gui" => gui = true,
+            "--gui-on-demand" => gui_on_demand = true,
             "--hud" => hud = true,
             "--timeout" => {
                 let secs = value()?
@@ -253,6 +265,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
 
     if interactive_flag && no_interactive_flag {
         return Err("cannot pass both --interactive and --no-interactive".to_owned());
+    }
+    if gui && gui_on_demand {
+        return Err("cannot pass both --gui and --gui-on-demand".to_owned());
     }
     if !net && !forwards.is_empty() {
         return Err("--forward needs the network adapter; remove --no-net".to_owned());
@@ -292,6 +307,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         timeout,
         interactive,
         gui,
+        gui_on_demand,
         hud,
         stats,
         debugcon,
@@ -512,7 +528,7 @@ fn boot(opts: &Options) -> ExitCode {
         None => None,
     };
 
-    if opts.gui {
+    if opts.has_display() {
         return boot_gui(hv, opts, firmware, storage, interactive, timeout, ipc_server, docker);
     }
 
@@ -557,6 +573,19 @@ fn boot_gui(
         None => "MyVM".to_string(),
     };
 
+    // The controller outlives both threads. IPC shows and hides the window through it. The VM
+    // thread quits the event loop when the VM ends, so the process exits with the VM's code even
+    // when no window is open.
+    let (default_width, default_height) = frontend::DEFAULT_DISPLAY_SIZE;
+    let controller = frontend::DisplayController::new();
+    if !opts.gui_on_demand {
+        controller.show(default_width, default_height);
+    }
+    if let Some(ipc) = &ipc_server {
+        ipc.attach_display(controller.clone());
+    }
+    let vm_controller = controller.clone();
+
     let vm_thread = std::thread::Builder::new()
         .name("myvm-vm".into())
         .spawn(move || {
@@ -566,7 +595,7 @@ fn boot_gui(
             } else {
                 None
             };
-            run_boot_loop(
+            let code = run_boot_loop(
                 &hv,
                 &opts_owned,
                 &mut firmware,
@@ -577,7 +606,9 @@ fn boot_gui(
                 Some(&vm_bridge),
                 ipc_server.as_deref(),
                 docker.as_deref(),
-            )
+            );
+            vm_controller.quit();
+            code
         })
         .expect("spawn VM thread");
 
@@ -587,23 +618,30 @@ fn boot_gui(
     };
     let window_cfg = frontend::WindowConfig {
         title,
-        initial_width: 1280,
-        initial_height: 800,
+        initial_width: default_width,
+        initial_height: default_height,
         start_grabbed: true,
         show_hud: opts.hud,
         window_icon,
     };
-    let close_bridge = Arc::clone(&bridge);
+    // `--gui` stops the VM when its window closes. `--gui-on-demand` only hides the window.
+    let close = if opts.gui_on_demand {
+        frontend::CloseAction::Hide
+    } else {
+        let close_bridge = Arc::clone(&bridge);
+        frontend::CloseAction::Exit(Box::new(move || close_bridge.request_close()))
+    };
     let display: Arc<dyn frontend::DisplaySource> = Arc::clone(&bridge) as Arc<dyn frontend::DisplaySource>;
     let input: Arc<dyn frontend::InputSink> = Arc::clone(&bridge) as Arc<dyn frontend::InputSink>;
     let stats_provider: Arc<dyn frontend::StatsProvider> = Arc::clone(&bridge) as Arc<dyn frontend::StatsProvider>;
 
-    let gui_res = frontend::run_window(
+    let gui_res = frontend::run_window_with_controller(
         window_cfg,
+        controller,
         display,
         input,
         stats_provider,
-        Box::new(move || close_bridge.request_close()),
+        close,
     );
     bridge.request_close();
     let vm_code = vm_thread.join().unwrap_or(ExitCode::FAILURE);
@@ -801,9 +839,13 @@ const MOUSE_WATCH_INTERVAL: Duration = Duration::from_millis(250);
 /// Queued mouse reports that the guest has not taken for longer than this are a stall.
 #[cfg(windows)]
 const MOUSE_STALL_AFTER: Duration = Duration::from_secs(1);
-/// While a stall lasts, the full report is repeated at most this often.
+/// While a stall lasts, it is reported this often (at debug level, except for the warn-level reports below).
 #[cfg(windows)]
 const MOUSE_STALL_REPEAT: Duration = Duration::from_secs(10);
+/// Reports of a stall that is still going are logged at warn level at most this often. Between
+/// them they go to debug. An idle guest that never reads its tablet stalls forever.
+#[cfg(windows)]
+const MOUSE_STALL_WARN_EVERY: Duration = Duration::from_secs(300);
 
 /// True when the tablet is configured, has reports queued, and the guest has not taken one recently.
 /// The watchdog arms only after the guest has read at least one report, so the window between
@@ -818,22 +860,79 @@ fn is_mouse_stalled(d: &TabletDiag) -> bool {
         }
 }
 
-/// Text of a stall log entry: a header line, then the tablet counters, then the controller dump.
+/// Header line of a stall log entry: the tablet counters, with the time since the stall started
+/// for a repeat.
 #[cfg(windows)]
-fn mouse_stall_report(stalled_for: Option<Duration>, d: &TabletDiag, controller: &str) -> String {
+fn mouse_stall_header(stalled_for: Option<Duration>, d: &TabletDiag) -> String {
     match stalled_for {
-        None => format!("mouse stall: tablet {d:?}\n{controller}"),
-        Some(t) => format!("mouse stall still in progress after {t:?}: tablet {d:?}\n{controller}"),
+        None => format!("mouse stall: tablet {d:?}"),
+        Some(t) => format!("mouse stall still in progress after {t:?}: tablet {d:?}"),
     }
 }
 
-/// Body of the `myvm-mouse-watchdog` thread. Logs once when a stall starts, again every
-/// [`MOUSE_STALL_REPEAT`] while it lasts, and once when consumption resumes.
+/// One stall, from its first sample until consumption resumes, and when it was last reported.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+struct StallEpisode {
+    start: Instant,
+    last_report: Instant,
+    last_warn: Instant,
+}
+
+/// What the watchdog logs for one sample.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StallReport {
+    /// The stall began. Logged at warn.
+    Started,
+    /// The stall is still going. Logged at warn when `warn` is set, otherwise at debug.
+    Repeat { stalled_for: Duration, warn: bool },
+    /// Consumption resumed after `stalled_for`. Logged at warn.
+    Recovered { stalled_for: Duration },
+}
+
+/// Advance the stall state by one sample and return what to log, if anything.
+#[cfg(windows)]
+fn mouse_stall_step(episode: &mut Option<StallEpisode>, stalled: bool, now: Instant) -> Option<StallReport> {
+    let Some(ep) = episode.as_mut() else {
+        if !stalled {
+            return None;
+        }
+        *episode = Some(StallEpisode { start: now, last_report: now, last_warn: now });
+        return Some(StallReport::Started);
+    };
+    if !stalled {
+        let stalled_for = now.duration_since(ep.start);
+        *episode = None;
+        return Some(StallReport::Recovered { stalled_for });
+    }
+    if now.duration_since(ep.last_report) < MOUSE_STALL_REPEAT {
+        return None;
+    }
+    ep.last_report = now;
+    let warn = now.duration_since(ep.last_warn) >= MOUSE_STALL_WARN_EVERY;
+    if warn {
+        ep.last_warn = now;
+    }
+    Some(StallReport::Repeat { stalled_for: now.duration_since(ep.start), warn })
+}
+
+/// The xHCI controller state, logged at debug. The dump is large, so it is built only when debug
+/// output is on.
+#[cfg(windows)]
+fn log_controller_dump(xhci: &Xhci) {
+    if log::log_enabled!(log::Level::Debug) {
+        log::debug!("{}", xhci.diag_dump());
+    }
+}
+
+/// Body of the `myvm-mouse-watchdog` thread. Logs when a stall starts, again every
+/// [`MOUSE_STALL_REPEAT`] while it lasts, and once when consumption resumes. An idle guest that
+/// never reads its tablet stalls for good, so after the first report most of them go to debug.
 #[cfg(windows)]
 fn mouse_watchdog(tablet: &UsbTablet, xhci: &Xhci, stop: &AtomicBool) {
     let mut announced_configured = false;
-    // Start of the current stall episode, and when its report was last logged.
-    let mut episode: Option<(Instant, Instant)> = None;
+    let mut episode: Option<StallEpisode> = None;
     while !stop.load(Ordering::SeqCst) {
         std::thread::sleep(MOUSE_WATCH_INTERVAL);
         let d = tablet.diag();
@@ -841,24 +940,24 @@ fn mouse_watchdog(tablet: &UsbTablet, xhci: &Xhci, stop: &AtomicBool) {
             announced_configured = true;
             log::info!("mouse: USB tablet configured by guest");
         }
-        let stalled = is_mouse_stalled(&d);
-        match episode {
-            None if stalled => {
-                log::warn!("{}", mouse_stall_report(None, &d, &xhci.diag_dump()));
-                let now = Instant::now();
-                episode = Some((now, now));
-            }
-            Some((start, logged)) if stalled => {
-                if logged.elapsed() >= MOUSE_STALL_REPEAT {
-                    log::warn!("{}", mouse_stall_report(Some(start.elapsed()), &d, &xhci.diag_dump()));
-                    episode = Some((start, Instant::now()));
-                }
-            }
-            Some((start, _)) => {
-                log::warn!("mouse stall recovered after {:?}", start.elapsed());
-                episode = None;
-            }
+        match mouse_stall_step(&mut episode, is_mouse_stalled(&d), Instant::now()) {
             None => {}
+            Some(StallReport::Started) => {
+                log::warn!("{}", mouse_stall_header(None, &d));
+                log_controller_dump(xhci);
+            }
+            Some(StallReport::Repeat { stalled_for, warn }) => {
+                let header = mouse_stall_header(Some(stalled_for), &d);
+                if warn {
+                    log::warn!("{header}");
+                } else {
+                    log::debug!("{header}");
+                }
+                log_controller_dump(xhci);
+            }
+            Some(StallReport::Recovered { stalled_for }) => {
+                log::warn!("mouse stall recovered after {stalled_for:?}");
+            }
         }
     }
 }
@@ -1128,6 +1227,26 @@ mod tests {
     }
 
     #[test]
+    fn gui_on_demand_has_a_display_without_the_headless_timeout() {
+        let o = parse(&args(&["--firmware", "fw", "--gui-on-demand"])).unwrap();
+        assert!(o.gui_on_demand);
+        assert!(!o.gui);
+        assert!(o.has_display());
+        assert!(!o.resolve_interactive(true), "stdin forwarding stays off, as with --gui");
+        assert_eq!(o.resolve_timeout(false), None, "no 60 s limit while a display can be shown");
+
+        let gui = parse(&args(&["--firmware", "fw", "--gui"])).unwrap();
+        assert!(!gui.gui_on_demand);
+        assert!(gui.has_display());
+
+        let headless = parse(&args(&["--firmware", "fw"])).unwrap();
+        assert!(!headless.has_display());
+
+        let both = parse(&args(&["--firmware", "fw", "--gui", "--gui-on-demand"])).unwrap_err();
+        assert!(both.contains("--gui-on-demand"), "{both}");
+    }
+
+    #[test]
     fn parses_repeatable_forward_options() {
         let o = parse(&args(&[
             "--firmware", "fw", "--forward", "2375:2375", "--forward", "0.0.0.0:8080:80", "--forward", "tcp:22:2222",
@@ -1224,21 +1343,50 @@ mod mouse_watchdog_tests {
     }
 
     #[test]
-    fn stall_report_has_header_then_tablet_then_controller_dump() {
+    fn stall_header_names_the_tablet_and_how_long_the_stall_has_lasted() {
         let d = diag(true, 2, 5, Some(Duration::from_millis(1250)));
-        let dump = "xhci: USBCMD=0x00000001 RS=1 INTE=1 HCRST=0\n  IMAN=0x00000002 IP=0 IE=1";
-        let first = mouse_stall_report(None, &d, dump);
+        let first = mouse_stall_header(None, &d);
         assert_eq!(
             first,
             format!(
                 "mouse stall: tablet TabletDiag {{ configured: true, queue_len: 2, injected: 5, consumed: 0, \
-                 dropped: 0, resets: 0, set_config_count: 1, since_last_consumed: Some({:?}) }}\n{dump}",
+                 dropped: 0, resets: 0, set_config_count: 1, since_last_consumed: Some({:?}) }}",
                 Duration::from_millis(1250)
             )
         );
-        let again = mouse_stall_report(Some(Duration::from_secs(10)), &d, dump);
+        let again = mouse_stall_header(Some(Duration::from_secs(10)), &d);
         assert!(again.starts_with("mouse stall still in progress after 10s: tablet TabletDiag {"));
-        assert!(again.ends_with(dump));
-        println!("--- example stall log block ---\n{first}\n--- end ---");
+    }
+
+    #[test]
+    fn a_stall_is_reported_once_then_repeats_quietly_and_warns_every_five_minutes() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let mut episode = None;
+        assert_eq!(mouse_stall_step(&mut episode, true, at(0)), Some(StallReport::Started));
+        assert_eq!(mouse_stall_step(&mut episode, true, at(5)), None, "inside the repeat interval");
+
+        let repeat = |secs: u64, warn: bool| Some(StallReport::Repeat { stalled_for: Duration::from_secs(secs), warn });
+        assert_eq!(mouse_stall_step(&mut episode, true, at(10)), repeat(10, false));
+        assert_eq!(mouse_stall_step(&mut episode, true, at(290)), repeat(290, false), "still under five minutes since the start");
+        assert_eq!(mouse_stall_step(&mut episode, true, at(300)), repeat(300, true), "five minutes since the start: warn");
+        assert_eq!(mouse_stall_step(&mut episode, true, at(310)), repeat(310, false), "the next warn is five minutes on");
+        assert_eq!(mouse_stall_step(&mut episode, true, at(600)), repeat(600, true));
+    }
+
+    #[test]
+    fn recovery_is_reported_once_and_a_new_stall_starts_a_new_episode() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let mut episode = None;
+        assert_eq!(mouse_stall_step(&mut episode, false, at(0)), None, "no stall, nothing to log");
+        mouse_stall_step(&mut episode, true, at(1));
+        assert_eq!(
+            mouse_stall_step(&mut episode, false, at(61)),
+            Some(StallReport::Recovered { stalled_for: Duration::from_secs(60) })
+        );
+        assert!(episode.is_none());
+        assert_eq!(mouse_stall_step(&mut episode, false, at(70)), None);
+        assert_eq!(mouse_stall_step(&mut episode, true, at(80)), Some(StallReport::Started));
     }
 }
