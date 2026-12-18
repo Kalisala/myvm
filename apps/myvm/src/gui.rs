@@ -145,6 +145,12 @@ impl DisplaySource for GuiBridge {
             active.display.set_preferred_size(w, h);
         }
     }
+
+    fn request_full_refresh(&self) {
+        if let Some(active) = self.active.read().unwrap().as_ref() {
+            active.display.request_full_refresh();
+        }
+    }
 }
 
 impl InputSink for GuiBridge {

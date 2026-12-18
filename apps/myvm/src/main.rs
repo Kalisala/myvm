@@ -6,7 +6,7 @@
 //! - `myvm snapshot list|create|restore|delete …`  manage VM disk + NVRAM snapshots
 //! - `myvm docker create|start|stop|status|env`    a Docker engine in a small Alpine VM
 //! - `myvm docker apps|run|shell`                  one-click apps, and a terminal in a container
-//! - `myvm ctl <vm> status|swap-iso|eject-iso|usb-attach|usb-detach|forward|reset|shutdown|stop`
+//! - `myvm ctl <vm> status|swap-iso|eject-iso|usb-attach|usb-detach|forward|reset|shutdown|stop|display`
 //! - `myvm caps`                                   report whether a hypervisor backend is usable
 //! - `myvm hello [--stats]`                        boot the built-in real-mode test guest
 //! - `myvm disk create <path> <size>`              create a virtual disk (.raw/.qcow2/.vhdx)
@@ -46,7 +46,7 @@ const USAGE: &str = "usage:
   myvm vm list | create | delete ...     manage VM definitions (vm.toml)
   myvm run <name|vm.toml> [--headless]   boot a managed VM (GUI by default)
   myvm snapshot list|create|restore|delete <vm> ...
-  myvm ctl <vm> status|swap-iso|eject-iso|usb-attach|usb-detach|forward|reset|shutdown|stop
+  myvm ctl <vm> status|swap-iso|eject-iso|usb-attach|usb-detach|forward|reset|shutdown|stop|display
   myvm docker create [--name docker] [--disk-size 32G] [--ram 4G] [--vcpus 2] [--api-port 2375] [--image <qcow2>] [--force]
   myvm docker start|stop|status|env [--name docker]
   myvm docker apps                       list the one-click apps
@@ -57,7 +57,9 @@ const USAGE: &str = "usage:
   myvm disk create <path> <size>         create a virtual disk (.raw/.qcow2/.vhdx, e.g. 4G)
   myvm usb list                          list USB devices connected to the host
   myvm serial list                       list COM / serial ports on the host
-  myvm boot --firmware <dir> [options]   (myvm boot --help)";
+  myvm boot --firmware <dir> [--gui|--gui-on-demand] [options]
+                                         (myvm boot --help; --gui-on-demand opens no window until
+                                         `myvm ctl <vm> display show`)";
 
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
@@ -463,7 +465,7 @@ fn ctl_cmd(args: &[String]) -> ExitCode {
     let strs: Vec<&str> = args.iter().map(String::as_str).collect();
     if strs.len() < 2 {
         eprintln!(
-            "usage: myvm ctl <vm|state.json> status|swap-iso <iso>|eject-iso|usb-attach <VID:PID>|usb-detach <port>|forward add|rm|list [spec]|reset|shutdown|stop"
+            "usage: myvm ctl <vm|state.json> status|swap-iso <iso>|eject-iso|usb-attach <VID:PID>|usb-detach <port>|forward add|rm|list [spec]|reset|shutdown|stop|display show [<width> <height>]|display hide|display status"
         );
         return ExitCode::from(2);
     }
@@ -499,15 +501,37 @@ fn ctl_cmd(args: &[String]) -> ExitCode {
         ["reset"] => ipc::IpcRequest::Reset,
         ["shutdown"] => ipc::IpcRequest::Shutdown,
         ["stop"] => ipc::IpcRequest::Stop,
+        ["display", "show"] => ipc::IpcRequest::ShowDisplay { width: None, height: None },
+        ["display", "show", width, height] => match (width.parse::<u32>(), height.parse::<u32>()) {
+            (Ok(width), Ok(height)) => ipc::IpcRequest::ShowDisplay { width: Some(width), height: Some(height) },
+            _ => {
+                eprintln!("ctl display show: the width and height must be whole numbers of pixels");
+                return ExitCode::from(2);
+            }
+        },
+        ["display", "hide"] => ipc::IpcRequest::HideDisplay,
+        ["display", "status"] => ipc::IpcRequest::Status,
         _ => {
             eprintln!("unknown ctl command: {:?}", &strs[1..]);
             return ExitCode::from(2);
         }
     };
-    match ipc::send_request(&state_path, &req) {
+    let display_only = matches!(&strs[1..], ["display", "status"]);
+    let sent = match req {
+        ipc::IpcRequest::ShowDisplay { width, height } => {
+            ipc::show_display(&state_path, width.zip(height))
+        }
+        ipc::IpcRequest::HideDisplay => ipc::hide_display(&state_path),
+        other => ipc::send_request(&state_path, &other),
+    };
+    match sent {
+        Ok(ipc::IpcResponse::Status(st)) if display_only => {
+            println!("display: {}", display_text(st.display));
+            ExitCode::SUCCESS
+        }
         Ok(ipc::IpcResponse::Status(st)) => {
             println!(
-                "vm={} pid={} vcpus={} ram={}MiB uptime={}s exits={} ({:.0}/s) iso={} usb={:?}",
+                "vm={} pid={} vcpus={} ram={}MiB uptime={}s exits={} ({:.0}/s) iso={} usb={:?} display={}",
                 st.vm_name,
                 st.pid,
                 st.vcpus,
@@ -517,6 +541,7 @@ fn ctl_cmd(args: &[String]) -> ExitCode {
                 st.exits_per_sec,
                 st.iso_path.as_deref().unwrap_or("none"),
                 st.usb_devices,
+                display_text(st.display),
             );
             ExitCode::SUCCESS
         }
@@ -536,6 +561,15 @@ fn ctl_cmd(args: &[String]) -> ExitCode {
             eprintln!("ctl: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The display window state as `myvm ctl` prints it.
+fn display_text(display: Option<ipc::DisplayStatus>) -> String {
+    match display {
+        None => "none (headless VM)".to_owned(),
+        Some(ipc::DisplayStatus::Hidden) => "hidden".to_owned(),
+        Some(ipc::DisplayStatus::Visible { width, height }) => format!("visible {width}x{height}"),
     }
 }
 
