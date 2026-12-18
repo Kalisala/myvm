@@ -85,20 +85,15 @@ pub struct VmLiveStatus {
     pub display: Option<DisplayStatus>,
 }
 
-/// Display window state reported in `VmLiveStatus::display`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum DisplayStatus {
-    Hidden,
-    Visible { width: u32, height: u32 },
-}
+/// Display window state reported in `VmLiveStatus::display`. The type lives in dockerkit, where the
+/// desktop UI reads it too; its JSON form is unchanged.
+pub use dockerkit::display::DisplayStatus;
 
-impl From<DisplayState> for DisplayStatus {
-    fn from(state: DisplayState) -> Self {
-        match state {
-            DisplayState::Hidden => Self::Hidden,
-            DisplayState::Visible { width, height } => Self::Visible { width, height },
-        }
+/// The IPC form of the window controller's state.
+fn display_status(state: DisplayState) -> DisplayStatus {
+    match state {
+        DisplayState::Hidden => DisplayStatus::Hidden,
+        DisplayState::Visible { width, height } => DisplayStatus::Visible { width, height },
     }
 }
 
@@ -334,7 +329,7 @@ fn dispatch_request(req: IpcRequest, shared: &SharedState) -> IpcResponse {
                     .read()
                     .unwrap()
                     .as_ref()
-                    .map(|d| DisplayStatus::from(d.state())),
+                    .map(|d| display_status(d.state())),
             })
         }
         IpcRequest::SwapIso { path } => {
@@ -477,7 +472,7 @@ fn dispatch_request(req: IpcRequest, shared: &SharedState) -> IpcResponse {
                 Err(message) => return IpcResponse::Error { message },
             };
             display.show(width, height);
-            match DisplayStatus::from(display.state()) {
+            match display_status(display.state()) {
                 DisplayStatus::Visible { width, height } => {
                     IpcResponse::Ok { message: format!("display visible at {width}x{height}") }
                 }

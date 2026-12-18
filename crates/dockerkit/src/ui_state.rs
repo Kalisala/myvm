@@ -553,8 +553,8 @@ pub fn size_mib(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::docker::api::{ImageInfo, Proto as P};
-    use crate::docker::templates::{Open as O, Taken};
+    use crate::api::{ImageInfo, Proto as P};
+    use crate::templates::{Open as O, Taken};
 
     fn t0() -> Instant {
         Instant::now()

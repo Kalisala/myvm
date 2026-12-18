@@ -5,9 +5,9 @@
 //! Nothing here touches egui or the engine. The panel feeds in what it knows and draws what comes
 //! back, so the rules are unit-tested here.
 
-use super::desktop::DesktopStatus;
+use super::desktop_status::DesktopStatus;
 use super::state::EngineView;
-use crate::ipc::DisplayStatus;
+use super::display::DisplayStatus;
 
 /// What the card's status line says.
 #[derive(Debug, Clone, PartialEq, Eq)]

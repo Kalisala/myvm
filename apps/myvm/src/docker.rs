@@ -10,14 +10,16 @@
 //! - `desktop` runs the graphical desktop container in the engine (see [`desktop`]).
 
 // Portable Docker code lives in the dockerkit crate; these re-exports keep the old paths.
-pub use dockerkit::{api, hub, tar, templates};
+pub use dockerkit::common::{
+    CreateOpts, DEFAULT_API_PORT, DEFAULT_DISK_BYTES, DEFAULT_RAM_MIB, DEFAULT_VCPUS, DEFAULT_VM_NAME, DockerProgress,
+    Stage,
+};
+pub use dockerkit::{api, desktop_ui_state, hub, tar, templates, ui_state};
 pub mod desktop;
-pub mod desktop_ui_state;
 pub mod publish;
 pub mod run;
 pub mod shell;
 pub mod state;
-pub mod ui_state;
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -56,12 +58,6 @@ const ALPINE_FALLBACK_URL: &str =
     "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/cloud/alpine-3.25.1-x86_64-tiny-r0.qcow2";
 const ALPINE_SHA512: &str = "b5a7672d0198ae33c8681652b58157a0ecb8b6d6731dff01cdda280df0279c96f51a85474b59fecd06d31e680159929d4bb526619eaa90f04aaf74c27cf51849";
 
-/// Name of the engine VM folder and VM when none is given.
-pub const DEFAULT_VM_NAME: &str = "docker";
-pub const DEFAULT_DISK_BYTES: u64 = 32 << 30;
-pub const DEFAULT_RAM_MIB: u64 = 4096;
-pub const DEFAULT_VCPUS: u32 = 2;
-pub const DEFAULT_API_PORT: u16 = 2375;
 /// The engine's API port inside the guest (`DOCKER_OPTS` in the provisioning script).
 const GUEST_API_PORT: u16 = 2375;
 const DISK_FILE: &str = "disk.qcow2";
@@ -104,40 +100,6 @@ if docker info >/dev/null 2>&1; then echo MYVM-DOCKER-READY; else tail -20 /var/
 for f in $(find /boot -maxdepth 3 -iname limine.conf 2>/dev/null); do sed -i 's/^timeout:.*/timeout: 0/' "$f"; done
 sync; poweroff
 "##;
-
-/// One step of setup, in order. The manager's stepper shows these four.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stage {
-    /// Fetch and verify the pinned base image (or reuse the cached copy).
-    Download,
-    /// Copy the image into the VM folder, grow the disk and write the configuration seed.
-    Prepare,
-    /// First boot: the guest installs Docker and reports ready.
-    Install,
-    /// Setup is complete.
-    Ready,
-}
-
-impl Stage {
-    /// Position of the stage in setup order, from 0 (download) to 3 (ready).
-    pub fn index(self) -> usize {
-        self as usize
-    }
-}
-
-/// Progress from the long-running Docker operations. The CLI prints it (see [`print_cli`]); the
-/// manager's Docker panel turns it into its stepper, progress bar and log.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DockerProgress {
-    /// A setup step has started.
-    Stage(Stage),
-    /// Base-image download progress, reported about every 5 % (or every 16 MiB when the size is unknown).
-    Download { done: u64, total: Option<u64> },
-    /// A status line for the user. The CLI prints it on stdout.
-    Info(String),
-    /// A diagnostic line. The CLI prints it on stderr.
-    Log(String),
-}
 
 /// Print one progress event the way `myvm docker` always has.
 fn print_cli(event: DockerProgress) {
@@ -191,19 +153,6 @@ pub fn docker_cmd(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-/// Parsed `docker create` options.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CreateOpts {
-    pub name: String,
-    pub disk_bytes: u64,
-    pub ram_mib: u64,
-    pub vcpus: u32,
-    pub api_port: u16,
-    /// A local qcow2 to use instead of the downloaded Alpine image (not hash-checked).
-    pub image: Option<PathBuf>,
-    pub force: bool,
 }
 
 /// Parse the arguments after `docker create`. Every option has a default.
@@ -1249,14 +1198,6 @@ mod tests {
         let sed_at = USER_DATA.find(line).unwrap();
         let poweroff_at = USER_DATA.find("sync; poweroff").expect("the script ends with sync; poweroff");
         assert!(sed_at < poweroff_at, "the menu fix must run before the power-off");
-    }
-
-    #[test]
-    fn stages_follow_setup_order() {
-        assert_eq!(
-            [Stage::Download, Stage::Prepare, Stage::Install, Stage::Ready].map(Stage::index),
-            [0, 1, 2, 3]
-        );
     }
 
     #[test]

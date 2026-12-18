@@ -8,7 +8,6 @@
 //! without a VM. The functions that talk to the engine are thin wrappers around them.
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::io::Read;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -191,32 +190,7 @@ pub fn open_terminal(port: u16, container: &str) -> Result<(), String> {
         .map_err(|e| format!("open a terminal on the desktop: {e}"))
 }
 
-/// What the desktop is doing, as `myvm docker desktop status` shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DesktopStatus {
-    /// The desktop image is not on the engine yet.
-    NotBuilt,
-    /// The image is there, but the desktop container is not running.
-    Stopped,
-    /// The container runs, but its Wayland socket is not there yet.
-    Starting,
-    /// The compositor's socket exists, so apps can connect.
-    Ready,
-    /// The engine could not say. The text says why.
-    Failed(String),
-}
-
-impl fmt::Display for DesktopStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotBuilt => f.write_str("not built yet (the first start builds it)"),
-            Self::Stopped => f.write_str("stopped"),
-            Self::Starting => f.write_str("starting"),
-            Self::Ready => f.write_str("ready"),
-            Self::Failed(reason) => write!(f, "failed: {reason}"),
-        }
-    }
-}
+pub use dockerkit::desktop_status::DesktopStatus;
 
 /// The status from what the engine reports: whether the image is built, the desktop container's state
 /// (`None` when there is no container), and `socket`, which asks whether the compositor's socket
@@ -574,13 +548,6 @@ mod tests {
             classify(true, Some("running"), || Err("exec refused".to_owned())),
             DesktopStatus::Failed("exec refused".to_owned())
         );
-    }
-
-    #[test]
-    fn status_text_reads_well_in_the_cli() {
-        assert_eq!(DesktopStatus::NotBuilt.to_string(), "not built yet (the first start builds it)");
-        assert_eq!(DesktopStatus::Ready.to_string(), "ready");
-        assert_eq!(DesktopStatus::Failed("boom".into()).to_string(), "failed: boom");
     }
 
     #[test]

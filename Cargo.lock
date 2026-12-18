@@ -1013,6 +1013,7 @@ dependencies = [
 name = "dockerkit"
 version = "0.2.2"
 dependencies = [
+ "log",
  "serde",
  "serde_json",
  "ureq",
