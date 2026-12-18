@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use super::api::{self, ContainerAction, ContainerSpec, ContainerSummary};
+use super::dock;
 use super::tar::TarBuilder;
 use super::{DockerProgress, GUEST_API_PORT};
 // The terminal helpers live in dockerkit so the Linux dock can open terminals too; these re-exports
@@ -33,7 +34,7 @@ pub const RUN_VOLUME: &str = "myvm-desktop-run";
 /// Named volume with the X11 socket directory, shared with other containers when X11 is on.
 pub const X11_VOLUME: &str = "myvm-desktop-x11";
 
-const WAYLAND_SOCKET: &str = "/run/myvm/wl/wayland-0";
+const WAYLAND_READY: &str = "/run/myvm/wl/ready";
 const ENTRY_LOG: &str = "/run/myvm/entry.log";
 /// The X11 socket directory, in the desktop and in the apps that share it.
 const X11_DIR: &str = "/tmp/.X11-unix";
@@ -62,12 +63,13 @@ pub fn desktop_image_tag() -> String {
 }
 
 /// The first 12 hex digits of a SHA-256 over `parts`. Each part is preceded by its length, so moving
-/// bytes from one part into the next changes the hash.
-fn asset_hash(parts: &[&str]) -> String {
+/// bytes from one part into the next changes the hash. The dock's image tag uses it too (`dock.rs`).
+pub(super) fn asset_hash<T: AsRef<[u8]>>(parts: &[T]) -> String {
     let mut hasher = Sha256::new();
     for part in parts {
-        hasher.update((part.len() as u64).to_be_bytes());
-        hasher.update(part.as_bytes());
+        let bytes = part.as_ref();
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
     }
     hasher.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
@@ -284,8 +286,10 @@ pub fn stop_desktop(port: u16) -> Result<(), String> {
 }
 
 /// Remove the desktop container, stopping it first if needed. Its image and volumes stay, so the next
-/// start is quick.
+/// start is quick. The dock draws on the same Wayland socket and cannot run without the desktop, so
+/// its container goes first (`dock::remove_dock`). Both the CLI and the manager card come through here.
 pub fn remove_desktop(port: u16) -> Result<(), String> {
+    dock::remove_dock(port)?;
     match find_desktop(port)? {
         Some(_) => api::container_action(port, DESKTOP_CONTAINER, ContainerAction::Remove),
         None => Ok(()),
@@ -299,9 +303,10 @@ fn find_desktop(port: u16) -> Result<Option<ContainerSummary>, String> {
         .find(|c| c.names.iter().any(|name| name.trim_start_matches('/') == DESKTOP_CONTAINER)))
 }
 
-/// Whether the compositor's Wayland socket exists in the running desktop.
+/// Whether the compositor's Wayland socket is ready in the running desktop: it exists and the entrypoint
+/// has made it connectable by other users (it then writes the marker file).
 fn socket_ready(port: u16) -> Result<bool, String> {
-    Ok(desktop_exec_code(port, &["test", "-S", WAYLAND_SOCKET])? == 0)
+    Ok(desktop_exec_code(port, &["test", "-f", WAYLAND_READY])? == 0)
 }
 
 /// Run `argv` in the desktop container and return its exit code. Gives up after [`PROBE_TIMEOUT`].
@@ -535,7 +540,7 @@ mod tests {
         assert!(!recorded.iter().any(|(head, _)| head.starts_with("POST /build")), "nothing to build");
         let exec = recorded.iter().find(|(h, _)| h.starts_with("POST /containers/myvm-desktop/exec")).unwrap();
         let probe: serde_json::Value = serde_json::from_slice(&exec.1).unwrap();
-        assert_eq!(probe["Cmd"], serde_json::json!(["test", "-S", "/run/myvm/wl/wayland-0"]));
+        assert_eq!(probe["Cmd"], serde_json::json!(["test", "-f", "/run/myvm/wl/ready"]));
     }
 
     #[test]

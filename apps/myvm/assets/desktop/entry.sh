@@ -23,5 +23,8 @@ trap 'kill $LAB 2>/dev/null; exit 0' TERM INT
 for i in $(seq 1 100); do [ -S $XDG_RUNTIME_DIR/wayland-0 ] && break; sleep 0.1; done
 chmod 666 $XDG_RUNTIME_DIR/wayland-0
 chmod 1777 /tmp/.X11-unix 2>/dev/null; chmod 666 /tmp/.X11-unix/X0 2>/dev/null
+# The marker the host waits for: clients may connect only once the socket is world-writable, and a client
+# that starts between the bind and the chmod fails with "Could not find wayland compositor".
+touch $XDG_RUNTIME_DIR/ready
 sh /poller.sh &
 wait $LAB

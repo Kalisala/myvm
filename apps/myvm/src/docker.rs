@@ -7,7 +7,8 @@
 //!   containers' TCP ports on the host (see [`publish`]).
 //! - `run` and `apps` start curated apps (see [`templates`]), and `shell` opens a terminal in a
 //!   container. None of them needs the Windows `docker` CLI.
-//! - `desktop` runs the graphical desktop container in the engine (see [`desktop`]).
+//! - `desktop` runs the graphical desktop container in the engine (see [`desktop`]), and `dock` the Docker
+//!   manager that runs on that desktop (see [`dock`]).
 
 // Portable Docker code lives in the dockerkit crate; these re-exports keep the old paths.
 pub use dockerkit::common::{
@@ -16,6 +17,7 @@ pub use dockerkit::common::{
 };
 pub use dockerkit::{api, desktop_ui_state, hub, tar, templates};
 pub mod desktop;
+pub mod dock;
 pub mod publish;
 pub mod run;
 pub mod shell;
@@ -440,11 +442,16 @@ pub fn start_engine(entry: &VmEntry, progress: &mut dyn FnMut(DockerProgress)) -
 
     let version = api::version(port).unwrap_or_else(|e| format!("(unknown: {e})"));
     progress(DockerProgress::Info(format!("Docker engine ready: server {version} on tcp://127.0.0.1:{port}")));
-    if settings.desktop
-        && let Err(e) = desktop::ensure_desktop(port, settings.desktop_x11, progress)
-    {
-        // The engine is up either way; a desktop that does not start is reported, not fatal.
-        progress(DockerProgress::Log(format!("warning: the desktop did not start: {e}")));
+    if settings.desktop {
+        // The engine is up either way; a desktop or a dock that does not start is reported, not fatal.
+        match desktop::ensure_desktop(port, settings.desktop_x11, progress) {
+            Ok(()) => {
+                if let Err(e) = dock::ensure_dock(port, progress) {
+                    progress(DockerProgress::Log(format!("warning: the dock did not start: {e}")));
+                }
+            }
+            Err(e) => progress(DockerProgress::Log(format!("warning: the desktop did not start: {e}"))),
+        }
     }
     Ok(version)
 }
@@ -544,7 +551,7 @@ fn env(name: &str) -> Result<(), String> {
 pub enum DesktopCommand {
     /// Turn the desktop on in the engine's settings, and start it now if the engine runs.
     Enable,
-    /// Turn the desktop off, and remove its container if the engine runs.
+    /// Turn the desktop off, and remove its container and the dock's if the engine runs.
     Disable,
     /// Print the setting and what the desktop is doing.
     Status,
@@ -619,6 +626,10 @@ fn run_desktop(opts: &DesktopOpts) -> Result<(), String> {
             if answering {
                 desktop::ensure_desktop(port, settings.desktop_x11, &mut print_cli)?;
                 println!("desktop: ready");
+                match dock::ensure_dock(port, &mut print_cli) {
+                    Ok(status) => println!("dock: {status}"),
+                    Err(e) => eprintln!("docker desktop: warning: the dock did not start: {e}"),
+                }
             } else {
                 println!("desktop: it starts with the engine (myvm docker start)");
             }
@@ -632,8 +643,9 @@ fn run_desktop(opts: &DesktopOpts) -> Result<(), String> {
             set_desktop(&entry, false)?;
             println!("desktop: off for '{}'", entry.def.name);
             if answering {
+                // remove_desktop also removes the dock's container, which cannot run without the desktop.
                 desktop::remove_desktop(port)?;
-                println!("desktop: container removed (its image and volumes are kept)");
+                println!("desktop: containers removed, the dock's too (images and volumes are kept)");
             }
             Ok(())
         }
@@ -641,8 +653,10 @@ fn run_desktop(opts: &DesktopOpts) -> Result<(), String> {
             println!("desktop setting: {}, X11 for containers: {}", on_off(settings.desktop), on_off(settings.desktop_x11));
             if !running {
                 println!("desktop: engine stopped");
+                println!("dock: engine stopped");
             } else {
                 println!("desktop: {}", desktop::desktop_status(port));
+                println!("dock: {}", dock::dock_status(port));
             }
             Ok(())
         }

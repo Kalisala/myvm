@@ -22,13 +22,19 @@
     The engine's API port on 127.0.0.1. Default: 2375.
 
 .PARAMETER Image
-    Also build the myvm/dock runtime image from the binary.
+    Also build the myvm/dock runtime image from the binary. That image is built on the desktop image (the
+    Dockerfile's BASE argument), so the engine must have a myvm/desktop image: turn the desktop on first.
+
+.PARAMETER Base
+    The desktop image the dock is built on, such as myvm/desktop:b6d63e5ab892. Default: the newest
+    myvm/desktop image on the engine. Only used with -Image.
 #>
 [CmdletBinding()]
 param(
     [string]$MyVm = '',
     [int]$Port = 2375,
-    [switch]$Image
+    [switch]$Image,
+    [string]$Base = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -166,13 +172,22 @@ try {
 
     # ----- the runtime image (optional) --------------------------------------------------------
     if ($Image) {
+        # The Dockerfile starts FROM ${BASE}, the desktop image, so the dock shares its layers.
+        $baseTag = $Base
+        if (-not $baseTag) {
+            $baseTag = [string](& docker -H $DockerHost image ls myvm/desktop --format '{{.Repository}}:{{.Tag}}' | Select-Object -First 1)
+        }
+        if (-not $baseTag) {
+            throw 'No myvm/desktop image is on the engine, and the dock is built on it. Turn the desktop on (myvm docker desktop enable), or pass -Base.'
+        }
+        Write-Host "Building the dock on $baseTag"
         $ImageCtx = Join-Path $Work 'image'
         New-Item -ItemType Directory -Force -Path $ImageCtx | Out-Null
         Copy-Item -Path (Join-Path $DockDir 'Dockerfile') -Destination $ImageCtx
         Copy-Item -Path $Output -Destination (Join-Path $ImageCtx 'myvm-dock')
         Push-Location $ImageCtx
         try {
-            & docker -H $DockerHost build -t myvm/dock .
+            & docker -H $DockerHost build --build-arg "BASE=$baseTag" -t myvm/dock .
             if ($LASTEXITCODE -ne 0) { throw "docker build of myvm/dock failed with exit code $LASTEXITCODE." }
         }
         finally {

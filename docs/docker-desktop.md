@@ -321,15 +321,29 @@ The phase 0b toolkit gates have passed (section 11), so this can start.
 Exit: with the desktop open, the dock window lists containers, starts, stops and removes them, and
 opens a terminal; closing and reopening it is instant; idle CPU is not above the phase 0 baseline.
 
-**Phase 1b progress (2026-12-18, uncommitted on `docker-desktop`).** Exists now: `crates/dockerkit`
-(portable Docker code, plus `dockerkit::terminal`, the terminal helpers moved from `docker/desktop.rs`),
-`crates/dockui` (the shared egui UI, behind the `dockui::host` seam), `apps/myvm-dock` (the Linux dock:
-containers table with start, stop and remove (optionally with the saved volumes), images, the apps gallery,
-and terminals through the desktop; 18 unit tests), the build pipeline (`apps/myvm/assets/dock/Dockerfile.build`
-and `Dockerfile`, `scripts/build-dock.ps1`). The build context is checked on Windows; the Linux binary has not
-been built yet. Left: the first build on the engine, `docker/dock.rs` (the `myvm/dock` container with the
-Wayland volume, host network, the data volume and `/srv/myvm`), autostart with the desktop, and a browser in
-the dock image for links.
+**Phase 1b progress (2026-12-18, `docker-desktop`; steps 3a committed as `d6c7122`, step 3b uncommitted).**
+Step 3a: `crates/dockerkit`, `crates/dockui` (the shared egui UI, behind the `dockui::host` seam),
+`apps/myvm-dock` (the Linux dock: containers table, images, apps gallery, terminals; 18 unit tests) and the build
+pipeline (`apps/myvm/assets/dock/Dockerfile.build`, `scripts/build-dock.ps1`).
+Step 3b: `docker/dock.rs`. The `myvm/dock:<hash>` image is built `FROM ${BASE}` on the desktop image, so it adds
+about 144 MB rather than a second 600 MB. `ensure_dock` runs after `ensure_desktop` in `start_engine`.
+`remove_desktop` removes the dock container too, so the CLI disable and the manager card both do it.
+`myvm docker desktop status` prints a `dock:` line. Installer: `myvm-dock` is an optional WiX component
+(`HasDockBinary`). `wix/build-msi.ps1 -Publish` refuses to run without the binary. Tests: 19 new (tag, context tar,
+spec and create body, locator order, ensure and status against the fake engine, `buildargs` in `POST /build`).
+
+Live on 2026-12-18 (engine Alpine 3.25, Docker 29.10.2): the first start with the dock built took 88 s, which
+includes the dock image build (about a minute of it: `apk add` of the missing packages). A later stop and start
+took 24 s, and the dock container was not recreated. `lswt` lists a "MyVM Docker" window. Disable removed both
+containers and enable brought both back.
+
+Open: (1) right after a fresh desktop starts, the dock restarted up to three times within about a second
+("Could not find wayland compositor"). The restart policy recovers it. The cause is not pinned down. (2) The
+manager card's Desktop on/off (`docker_panel.rs`, not touched in this step) calls `ensure_desktop` directly, so
+turning the desktop on from the card starts no dock until the next engine start. (3) `scripts/build-dock.ps1
+-Image` and the WiX component are not run end to end. (4) A change to `dock_spec` alone does not recreate a running
+dock: the image tag covers the Dockerfile, the base and the binary only. (5) The spike's `myvm/dock:latest` (667 MB)
+is still on the engine; it can be removed. Left: the dock's own features (phase 2b), the browser for links, and `/srv/myvm`.
 
 ### Phase 2. GUI apps and terminals (about 3 to 4 days)
 

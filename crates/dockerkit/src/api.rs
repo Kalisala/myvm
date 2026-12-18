@@ -749,7 +749,19 @@ fn read_build_stream(body: impl Read, on_line: &mut dyn FnMut(String)) -> Result
 /// fails. `on_line` gets each line of output as the engine streams it. A refused request or an error
 /// in the stream is `Err` with the engine's message.
 pub fn build_image(port: u16, tag: &str, context_tar: &[u8], on_line: &mut dyn FnMut(String)) -> Result<(), String> {
-    let path = format!("/build?t={}&rm=1&forcerm=1", encode_query(tag));
+    build_image_with_args(port, tag, &[], context_tar, on_line)
+}
+
+/// [`build_image`] with build arguments: each `(name, value)` is a `--build-arg`, which the Dockerfile
+/// reads with `ARG name`. The engine takes them as one JSON object in the `buildargs` query parameter.
+pub fn build_image_with_args(
+    port: u16,
+    tag: &str,
+    build_args: &[(&str, &str)],
+    context_tar: &[u8],
+    on_line: &mut dyn FnMut(String),
+) -> Result<(), String> {
+    let path = build_path(tag, build_args);
     let mut stream = connect(port, STREAM_TIMEOUT).map_err(|e| format!("POST {path}: {e}"))?;
     write_request(&mut stream, port, "POST", &path, &[("Content-Type", "application/x-tar")], Some(context_tar))
         .map_err(|e| format!("POST {path}: {e}"))?;
@@ -762,6 +774,19 @@ pub fn build_image(port: u16, tag: &str, context_tar: &[u8], on_line: &mut dyn F
         return Err(error_message(head.status, &bytes));
     }
     read_build_stream(body, on_line)
+}
+
+/// The request target of `POST /build`: the tag, the forced removal of intermediate containers, and
+/// the build arguments as a JSON object when there are any.
+fn build_path(tag: &str, build_args: &[(&str, &str)]) -> String {
+    let mut path = format!("/build?t={}&rm=1&forcerm=1", encode_query(tag));
+    if !build_args.is_empty() {
+        let map: serde_json::Map<String, serde_json::Value> =
+            build_args.iter().map(|(name, value)| ((*name).to_owned(), json!(value))).collect();
+        path.push_str("&buildargs=");
+        path.push_str(&encode_query(&serde_json::Value::Object(map).to_string()));
+    }
+    path
 }
 
 /// What `GET /images/{name}/json` says about an image, as `myvm` needs it to run one.
@@ -2070,6 +2095,28 @@ pub mod tests {
         )]);
         let err = build_image(port, "myvm/desktop:nope", b"", &mut |_| {}).unwrap_err();
         assert_eq!(err, "Docker said: Cannot locate specified Dockerfile: Dockerfile");
+    }
+
+    #[test]
+    fn build_path_carries_build_args_as_one_json_object_only_when_there_are_some() {
+        assert_eq!(build_path("myvm/desktop:abc", &[]), "/build?t=myvm%2Fdesktop%3Aabc&rm=1&forcerm=1");
+        assert_eq!(
+            build_path("myvm/dock:abc", &[("BASE", "myvm/desktop:def")]),
+            "/build?t=myvm%2Fdock%3Aabc&rm=1&forcerm=1&buildargs=%7B%22BASE%22%3A%22myvm%2Fdesktop%3Adef%22%7D"
+        );
+    }
+
+    #[test]
+    fn build_with_args_sends_the_arguments_in_the_query() {
+        let path = "/build?t=myvm%2Fdock%3Aabc&rm=1&forcerm=1&buildargs=%7B%22BASE%22%3A%22myvm%2Fdesktop%3Adef%22%7D";
+        let reply = "{\"stream\":\"Step 1/3 : ARG BASE\\n\"}\n";
+        let (port, seen) = scripted_engine(vec![(path, chunked_reply("200 OK", &[reply.as_bytes()]))]);
+        let mut lines = Vec::new();
+        build_image_with_args(port, "myvm/dock:abc", &[("BASE", "myvm/desktop:def")], b"ctx", &mut |l| lines.push(l))
+            .unwrap();
+        assert_eq!(lines, vec!["Step 1/3 : ARG BASE"]);
+        let recorded = seen.lock().unwrap().clone();
+        assert!(recorded[0].0.starts_with(&format!("POST {path} HTTP/1.1")), "{}", recorded[0].0);
     }
 
     #[test]

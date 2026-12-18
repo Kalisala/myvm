@@ -810,7 +810,12 @@ impl DockerPanel {
                 let Some(port) = self.api_port() else { return };
                 let x11 = self.desktop_x11();
                 self.spawn(ctx, JobKind::Desktop(DesktopTask::Enable), move |progress| {
-                    desktop::ensure_desktop(port, x11, progress).map(|()| i18n::desktop_on_and_ready(l).to_owned())
+                    desktop::ensure_desktop(port, x11, progress)?;
+                    // The dock is a bonus: without its binary or image the desktop is still ready.
+                    if let Err(e) = crate::docker::dock::ensure_dock(port, progress) {
+                        progress(DockerProgress::Log(format!("warning: the dock did not start: {e}")));
+                    }
+                    Ok(i18n::desktop_on_and_ready(l).to_owned())
                 });
             }
             ToggleStep::SaveAndRemove => {

@@ -43,6 +43,17 @@ try {
         }
     }
 
+    # The Linux Docker manager is built inside the engine by scripts\build-dock.ps1. A development build may go
+    # without it, with a warning. A release may not.
+    $dockBinary = "apps\myvm\assets\dock\myvm-dock"
+    $hasDock = Test-Path $dockBinary
+    if (-not $hasDock) {
+        if ($Publish) {
+            throw "'$dockBinary' is missing. Run scripts\build-dock.ps1 first: a release ships the Docker manager."
+        }
+        Write-Warning "'$dockBinary' is missing, so the MSI will not include the Docker manager. Run scripts\build-dock.ps1 first for a complete build."
+    }
+
     if ($Build) {
         # Windows PowerShell 5.1 turns native stderr (cargo's progress output) into a terminating
         # error under ErrorActionPreference=Stop, so relax it for this call and check the exit code.
@@ -90,6 +101,10 @@ try {
         "-pdbtype", "none",
         "-o", $msiPath
     )
+
+    if ($hasDock) {
+        $wixArgs += @("-d", "HasDockBinary=1", "-d", "DockBinary=$dockBinary")
+    }
 
     Write-Host "Building MSI: $msiPath"
     & wix @wixArgs

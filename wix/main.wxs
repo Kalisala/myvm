@@ -68,6 +68,16 @@
                     Source="$(var.CargoTargetBinDir)\myvm-img.exe"
                     KeyPath="yes" />
             </Component>
+            <?ifdef HasDockBinary?>
+            <!-- The Linux Docker manager, built by scripts\build-dock.ps1. The desktop finds it next to myvm.exe. -->
+            <Component Id="DockExecutable" Guid="*">
+                <File
+                    Id="MyVmDockBin"
+                    Name="myvm-dock"
+                    Source="$(var.DockBinary)"
+                    KeyPath="yes" />
+            </Component>
+            <?endif?>
         </ComponentGroup>
 
         <ComponentGroup Id="FirmwareComponents" Directory="OVMFDIR">
