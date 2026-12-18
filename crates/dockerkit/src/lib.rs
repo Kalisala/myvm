@@ -12,4 +12,5 @@ pub mod run;
 pub mod state;
 pub mod templates;
 pub mod tar;
+pub mod terminal;
 pub mod ui_state;

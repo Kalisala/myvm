@@ -1,0 +1,338 @@
+//! The pure rules of the Linux dock: the environment settings, the engine snapshot and when it counts as
+//! changed, the routing of the shared UI's requests, and the notices the dock writes itself. Nothing here
+//! touches the window, the network or the process environment, so the unit tests run on any host.
+
+use std::path::PathBuf;
+
+use dockerkit::api::{ContainerAction, ContainerSummary};
+use dockerkit::common::DEFAULT_API_PORT;
+use dockui::docker_apps_ui::AppsRequest;
+use dockui::i18n::Locale;
+
+/// The settings the dock reads from its environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Config {
+    /// The engine's API port on `127.0.0.1`.
+    pub port: u16,
+    /// The language of the UI at start.
+    pub locale: Locale,
+}
+
+/// Build the settings from the two environment values (`None` when unset). The values are passed in
+/// so the tests need no environment. An unset or blank value takes the default: port 2375, en-US.
+pub fn parse_config(port: Option<&str>, locale: Option<&str>) -> Result<Config, String> {
+    Ok(Config { port: parse_port(port)?, locale: parse_locale(locale)? })
+}
+
+fn non_blank(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|text| !text.is_empty())
+}
+
+fn parse_port(text: Option<&str>) -> Result<u16, String> {
+    match non_blank(text) {
+        None => Ok(DEFAULT_API_PORT),
+        Some(text) => match text.parse::<u16>() {
+            Ok(port) if port != 0 => Ok(port),
+            _ => Err(format!("MYVM_DOCKER_PORT must be a TCP port from 1 to 65535, not '{text}'")),
+        },
+    }
+}
+
+fn parse_locale(text: Option<&str>) -> Result<Locale, String> {
+    match non_blank(text) {
+        None => Ok(Locale::EnUs),
+        Some(text) if text.eq_ignore_ascii_case("en-US") => Ok(Locale::EnUs),
+        Some(text) if text.eq_ignore_ascii_case("zh-TW") => Ok(Locale::ZhTw),
+        Some(text) => Err(format!("MYVM_LOCALE must be en-US or zh-TW, not '{text}'")),
+    }
+}
+
+/// The dock's own cache folder: `$XDG_CACHE_HOME/myvm-dock`, or `/tmp/myvm-dock` when that is unset.
+pub fn cache_dir(xdg_cache_home: Option<&str>) -> PathBuf {
+    let base = non_blank(xdg_cache_home).map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+    base.join("myvm-dock")
+}
+
+/// One reading of the engine, taken by the poller.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    /// The engine answered its ping.
+    pub reachable: bool,
+    /// The containers (running or not), or why they could not be read. `None` until the first poll ends.
+    pub containers: Option<Result<Vec<ContainerSummary>, String>>,
+}
+
+/// What the top bar and the banner show about the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineState {
+    /// No poll has finished yet.
+    Checking,
+    /// The engine answers.
+    Reachable,
+    /// The engine does not answer.
+    Unreachable,
+}
+
+impl Snapshot {
+    pub fn engine_state(&self) -> EngineState {
+        if self.containers.is_none() {
+            EngineState::Checking
+        } else if self.reachable {
+            EngineState::Reachable
+        } else {
+            EngineState::Unreachable
+        }
+    }
+}
+
+/// The snapshot to publish after a poll, or `None` when it equals the last one. The poller asks egui to
+/// repaint only in the first case, so an unchanged engine costs no frames.
+pub fn changed(previous: &Snapshot, next: Snapshot) -> Option<Snapshot> {
+    (*previous != next).then_some(next)
+}
+
+/// What the dock does with one request from the shared UI.
+pub enum Action {
+    /// Start, stop or remove a container on a background thread.
+    Container { id: String, name: String, action: ContainerAction },
+    /// Remove a container after the user confirms, and offer to delete its saved data.
+    AskRemove { id: String, name: String, volumes: Vec<String> },
+    /// Anything else: the shared UI carries it out.
+    Dispatch(AppsRequest),
+}
+
+/// Sort a request from the shared UI into the dock's own actions and the shared UI's.
+pub fn route(request: AppsRequest) -> Action {
+    match request {
+        AppsRequest::ContainerAction { id, name, action } => Action::Container { id, name, action },
+        AppsRequest::AskRemove { id, name, volumes } => Action::AskRemove { id, name, volumes },
+        other => Action::Dispatch(other),
+    }
+}
+
+/// The short status beside the engine dot in the top bar.
+pub fn status_text(l: Locale, state: EngineState) -> &'static str {
+    match state {
+        EngineState::Checking => l.pick("Checking the engine…", "正在檢查引擎…"),
+        EngineState::Reachable => l.pick("Engine running", "引擎運作中"),
+        EngineState::Unreachable => l.pick("Engine not reachable", "無法連線到引擎"),
+    }
+}
+
+/// The banner shown while the engine does not answer.
+pub fn unreachable_text(l: Locale, port: u16) -> String {
+    match l {
+        Locale::EnUs => format!("Docker engine not reachable on 127.0.0.1:{port}"),
+        Locale::ZhTw => format!("無法連線到 127.0.0.1:{port} 上的 Docker 引擎"),
+    }
+}
+
+/// The notice after a container start, stop or removal succeeded. `delete_data` is set only for a removal
+/// that also deleted the container's saved volumes.
+pub fn done_message(l: Locale, name: &str, action: ContainerAction, delete_data: bool) -> String {
+    match (l, action) {
+        (Locale::EnUs, ContainerAction::Start) => format!("Started '{name}'."),
+        (Locale::EnUs, ContainerAction::Stop) => format!("Stopped '{name}'."),
+        (Locale::EnUs, ContainerAction::Remove) if delete_data => {
+            format!("Removed '{name}' and its saved data.")
+        }
+        (Locale::EnUs, ContainerAction::Remove) => format!("Removed '{name}'."),
+        (Locale::ZhTw, ContainerAction::Start) => format!("已啟動「{name}」。"),
+        (Locale::ZhTw, ContainerAction::Stop) => format!("已停止「{name}」。"),
+        (Locale::ZhTw, ContainerAction::Remove) if delete_data => {
+            format!("已移除「{name}」及其保存資料。")
+        }
+        (Locale::ZhTw, ContainerAction::Remove) => format!("已移除「{name}」。"),
+    }
+}
+
+/// The error when the container is gone but one of its saved volumes would not delete.
+pub fn volume_error(l: Locale, name: &str, volume: &str, error: &str) -> String {
+    match l {
+        Locale::EnUs => format!("Removed '{name}', but its saved data '{volume}' is still there: {error}"),
+        Locale::ZhTw => format!("已移除「{name}」，但保存資料「{volume}」未能刪除：{error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    use super::*;
+
+    fn container(id: &str) -> ContainerSummary {
+        ContainerSummary {
+            id: id.to_owned(),
+            names: Vec::new(),
+            image: "alpine".to_owned(),
+            state: "running".to_owned(),
+            status: "Up 1 minute".to_owned(),
+            ports: Vec::new(),
+            labels: BTreeMap::new(),
+            mounts: Vec::new(),
+        }
+    }
+
+    fn reachable_with(ids: &[&str]) -> Snapshot {
+        Snapshot { reachable: true, containers: Some(Ok(ids.iter().map(|id| container(id)).collect())) }
+    }
+
+    fn listed_ids(snapshot: &Snapshot) -> Vec<String> {
+        match &snapshot.containers {
+            Some(Ok(list)) => list.iter().map(|c| c.id.clone()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn port_defaults_to_the_engine_port_when_unset_or_blank() {
+        assert_eq!(parse_config(None, None).unwrap().port, DEFAULT_API_PORT);
+        assert_eq!(parse_config(Some(""), None).unwrap().port, DEFAULT_API_PORT);
+        assert_eq!(parse_config(Some("   "), None).unwrap().port, DEFAULT_API_PORT);
+    }
+
+    #[test]
+    fn port_reads_a_valid_number_with_surrounding_space() {
+        assert_eq!(parse_config(Some(" 2376 "), None).unwrap().port, 2376);
+    }
+
+    #[test]
+    fn port_rejects_zero_out_of_range_and_text() {
+        for bad in ["0", "65536", "-1", "abc", "2375x"] {
+            let err = parse_config(Some(bad), None).unwrap_err();
+            assert!(err.contains("MYVM_DOCKER_PORT"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn locale_defaults_to_en_us_and_accepts_both_tags_in_any_case() {
+        assert_eq!(parse_config(None, None).unwrap().locale, Locale::EnUs);
+        assert_eq!(parse_config(None, Some("en-US")).unwrap().locale, Locale::EnUs);
+        assert_eq!(parse_config(None, Some("zh-TW")).unwrap().locale, Locale::ZhTw);
+        assert_eq!(parse_config(None, Some("ZH-tw")).unwrap().locale, Locale::ZhTw);
+    }
+
+    #[test]
+    fn locale_rejects_other_languages() {
+        let err = parse_config(None, Some("fr-FR")).unwrap_err();
+        assert!(err.contains("MYVM_LOCALE") && err.contains("fr-FR"), "{err}");
+    }
+
+    #[test]
+    fn cache_folder_is_under_the_xdg_cache_home_or_tmp() {
+        assert_eq!(cache_dir(Some("/home/app/.cache")), Path::new("/home/app/.cache").join("myvm-dock"));
+        assert_eq!(cache_dir(None), Path::new("/tmp").join("myvm-dock"));
+        assert_eq!(cache_dir(Some("  ")), Path::new("/tmp").join("myvm-dock"));
+    }
+
+    #[test]
+    fn engine_state_is_checking_until_a_poll_ends() {
+        assert_eq!(Snapshot::default().engine_state(), EngineState::Checking);
+        let ping_only = Snapshot { reachable: true, containers: None };
+        assert_eq!(ping_only.engine_state(), EngineState::Checking);
+    }
+
+    #[test]
+    fn engine_state_follows_the_ping_once_polled() {
+        assert_eq!(reachable_with(&["a"]).engine_state(), EngineState::Reachable);
+        let down = Snapshot { reachable: false, containers: Some(Err("connection refused".to_owned())) };
+        assert_eq!(down.engine_state(), EngineState::Unreachable);
+    }
+
+    #[test]
+    fn an_identical_poll_is_not_a_change() {
+        let previous = reachable_with(&["a", "b"]);
+        assert_eq!(changed(&previous, reachable_with(&["a", "b"])), None);
+        assert_eq!(changed(&Snapshot::default(), Snapshot::default()), None);
+    }
+
+    #[test]
+    fn the_first_poll_is_a_change() {
+        let next = reachable_with(&[]);
+        assert_eq!(changed(&Snapshot::default(), next.clone()), Some(next));
+    }
+
+    #[test]
+    fn a_container_added_or_gone_is_a_change() {
+        let before = reachable_with(&["a"]);
+        let added = changed(&before, reachable_with(&["a", "b"])).expect("added");
+        assert_eq!(listed_ids(&added), ["a", "b"]);
+        assert!(changed(&before, reachable_with(&[])).is_some());
+    }
+
+    #[test]
+    fn losing_the_engine_is_a_change_even_when_the_list_was_empty() {
+        let before = reachable_with(&[]);
+        let down = Snapshot { reachable: false, containers: Some(Err("refused".to_owned())) };
+        assert_eq!(changed(&before, down.clone()), Some(down));
+    }
+
+    #[test]
+    fn route_keeps_container_actions_and_removals_for_the_dock() {
+        let start = AppsRequest::ContainerAction {
+            id: "x1".to_owned(),
+            name: "web".to_owned(),
+            action: ContainerAction::Start,
+        };
+        match route(start) {
+            Action::Container { id, name, action } => {
+                assert_eq!((id.as_str(), name.as_str(), action), ("x1", "web", ContainerAction::Start));
+            }
+            _ => panic!("a container action must stay with the dock"),
+        }
+        let ask = AppsRequest::AskRemove { id: "x2".to_owned(), name: "db".to_owned(), volumes: vec!["data".to_owned()] };
+        match route(ask) {
+            Action::AskRemove { id, volumes, .. } => assert_eq!((id.as_str(), volumes.len()), ("x2", 1)),
+            _ => panic!("a removal must ask first"),
+        }
+    }
+
+    #[test]
+    fn route_hands_everything_else_to_the_shared_ui_unchanged() {
+        match route(AppsRequest::Terminal { name: "web".to_owned() }) {
+            Action::Dispatch(AppsRequest::Terminal { name }) => assert_eq!(name, "web"),
+            _ => panic!("a terminal goes to the shared UI"),
+        }
+        match route(AppsRequest::OpenUrl("http://127.0.0.1:8080/".to_owned())) {
+            Action::Dispatch(AppsRequest::OpenUrl(url)) => assert_eq!(url, "http://127.0.0.1:8080/"),
+            _ => panic!("a link goes to the shared UI"),
+        }
+    }
+
+    #[test]
+    fn done_messages_follow_the_action_and_the_language() {
+        assert_eq!(done_message(Locale::EnUs, "web", ContainerAction::Start, false), "Started 'web'.");
+        assert_eq!(done_message(Locale::EnUs, "web", ContainerAction::Stop, false), "Stopped 'web'.");
+        assert_eq!(done_message(Locale::EnUs, "web", ContainerAction::Remove, false), "Removed 'web'.");
+        assert_eq!(
+            done_message(Locale::EnUs, "web", ContainerAction::Remove, true),
+            "Removed 'web' and its saved data."
+        );
+        assert_eq!(done_message(Locale::ZhTw, "web", ContainerAction::Start, false), "已啟動「web」。");
+        assert_eq!(done_message(Locale::ZhTw, "web", ContainerAction::Remove, true), "已移除「web」及其保存資料。");
+    }
+
+    #[test]
+    fn a_failed_volume_delete_names_the_container_and_the_volume() {
+        let text = volume_error(Locale::EnUs, "web", "pgdata", "in use");
+        assert!(text.contains("'web'") && text.contains("'pgdata'") && text.contains("in use"), "{text}");
+        assert!(volume_error(Locale::ZhTw, "web", "pgdata", "in use").contains("「pgdata」"));
+    }
+
+    #[test]
+    fn the_banner_names_the_port_the_dock_tried() {
+        assert_eq!(unreachable_text(Locale::EnUs, 2375), "Docker engine not reachable on 127.0.0.1:2375");
+        assert!(unreachable_text(Locale::ZhTw, 2375).contains("127.0.0.1:2375"));
+    }
+
+    #[test]
+    fn status_text_has_a_translation_for_every_state() {
+        for state in [EngineState::Checking, EngineState::Reachable, EngineState::Unreachable] {
+            assert!(!status_text(Locale::EnUs, state).is_empty());
+            assert!(!status_text(Locale::ZhTw, state).is_empty());
+            assert_ne!(status_text(Locale::EnUs, state), status_text(Locale::ZhTw, state));
+        }
+    }
+
+}

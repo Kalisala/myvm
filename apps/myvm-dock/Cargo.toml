@@ -1,0 +1,17 @@
+[package]
+name = "myvm-dock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The Docker manager that runs on the Linux desktop inside the engine VM (doc section 3.9). It is built
+# inside Alpine by apps/myvm/assets/dock/Dockerfile.build; the Windows build checks and tests it too, so
+# the workspace stays green on the dev host.
+[dependencies]
+dockerkit.workspace = true
+dockui.workspace = true
+eframe.workspace = true
+
+# Wayland and X11 windowing for the Linux build only, so the Windows build is unchanged.
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { workspace = true, features = ["wayland", "x11"] }

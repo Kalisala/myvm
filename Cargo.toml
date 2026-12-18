@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/hv", "crates/devices", "crates/machine", "crates/usb", "crates/frontend", "crates/storage", "crates/dockerkit", "crates/dockui", "apps/myvm", "apps/myvm-img"]
+members = ["crates/hv", "crates/devices", "crates/machine", "crates/usb", "crates/frontend", "crates/storage", "crates/dockerkit", "crates/dockui", "apps/myvm", "apps/myvm-img", "apps/myvm-dock"]
 
 [workspace.package]
 version = "0.2.2"

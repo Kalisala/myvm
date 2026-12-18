@@ -1,0 +1,39 @@
+# Builds the Linux Docker manager (myvm-dock) inside Alpine, so a Windows host needs no Linux toolchain.
+#
+# The build context is assembled by scripts/build-dock.ps1: a generated workspace with the three crates
+# (dockerkit, dockui, myvm-dock), the root Cargo.lock and the icon assets that dockui embeds. The last stage
+# is the binary alone; the script copies it out with `docker create` and `docker cp`.
+#
+#   docker build -f Dockerfile.build -t myvm/dock-build <context>
+
+FROM rust:alpine AS build
+RUN apk add --no-cache musl-dev gcc binutils
+WORKDIR /src
+# Link musl dynamically, so the binary can load Mesa's EGL and GL drivers at run time.
+ENV RUSTFLAGS="-C target-feature=-crt-static" CARGO_BUILD_JOBS=2
+
+# Layer 1: the dependency tree. Stub sources stand in for the crates, so an edit to a source file rebuilds
+# only that crate and not the dependencies.
+COPY Cargo.toml Cargo.lock ./
+COPY crates/dockerkit/Cargo.toml crates/dockerkit/Cargo.toml
+COPY crates/dockui/Cargo.toml crates/dockui/Cargo.toml
+COPY apps/myvm-dock/Cargo.toml apps/myvm-dock/Cargo.toml
+RUN mkdir -p crates/dockerkit/src crates/dockui/src apps/myvm-dock/src \
+ && echo '' > crates/dockerkit/src/lib.rs \
+ && echo '' > crates/dockui/src/lib.rs \
+ && echo 'fn main() {}' > apps/myvm-dock/src/main.rs \
+ && cargo build --release -p myvm-dock
+
+# Layer 2: the real sources. The copied files may be older than the stubs, and cargo compares modification
+# times, so the sources are touched first to make sure the three crates are rebuilt.
+COPY crates/dockerkit/src crates/dockerkit/src
+COPY crates/dockui/src crates/dockui/src
+COPY apps/myvm-dock/src apps/myvm-dock/src
+COPY assets assets
+RUN find crates apps assets -type f -exec touch {} + \
+ && cargo build --release -p myvm-dock \
+ && strip --strip-unneeded target/release/myvm-dock
+
+# The export stage holds the binary and nothing else.
+FROM scratch AS export
+COPY --from=build /src/target/release/myvm-dock /myvm-dock

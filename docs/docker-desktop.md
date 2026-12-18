@@ -321,6 +321,16 @@ The phase 0b toolkit gates have passed (section 11), so this can start.
 Exit: with the desktop open, the dock window lists containers, starts, stops and removes them, and
 opens a terminal; closing and reopening it is instant; idle CPU is not above the phase 0 baseline.
 
+**Phase 1b progress (2026-12-18, uncommitted on `docker-desktop`).** Exists now: `crates/dockerkit`
+(portable Docker code, plus `dockerkit::terminal`, the terminal helpers moved from `docker/desktop.rs`),
+`crates/dockui` (the shared egui UI, behind the `dockui::host` seam), `apps/myvm-dock` (the Linux dock:
+containers table with start, stop and remove (optionally with the saved volumes), images, the apps gallery,
+and terminals through the desktop; 18 unit tests), the build pipeline (`apps/myvm/assets/dock/Dockerfile.build`
+and `Dockerfile`, `scripts/build-dock.ps1`). The build context is checked on Windows; the Linux binary has not
+been built yet. Left: the first build on the engine, `docker/dock.rs` (the `myvm/dock` container with the
+Wayland volume, host network, the data volume and `/srv/myvm`), autostart with the desktop, and a browser in
+the dock image for links.
+
 ### Phase 2. GUI apps and terminals (about 3 to 4 days)
 
 - `Open::Desktop { cmd }` (label `desktop:<json>`) alongside Browser, Shell, None, with

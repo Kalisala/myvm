@@ -1,3 +1,4 @@
 /target
 /firmware/ovmf/
 /firmware/ovmf-debug/
+/apps/myvm/assets/dock/myvm-dock

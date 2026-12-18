@@ -17,9 +17,11 @@ use sha2::{Digest, Sha256};
 use super::api::{self, ContainerAction, ContainerSpec, ContainerSummary};
 use super::tar::TarBuilder;
 use super::{DockerProgress, GUEST_API_PORT};
+// The terminal helpers live in dockerkit so the Linux dock can open terminals too; these re-exports
+// keep the old paths.
+pub use dockerkit::terminal::open_terminal;
+use dockerkit::terminal::{DESKTOP_CONTAINER, DESKTOP_RUN_DIR};
 
-/// Name of the desktop container.
-pub const DESKTOP_CONTAINER: &str = "myvm-desktop";
 /// Repository of the desktop image. The tag is a short hash of the assets.
 const DESKTOP_REPO: &str = "myvm/desktop";
 /// Label on the desktop container, and on every app container that draws on the desktop.
@@ -31,8 +33,6 @@ pub const RUN_VOLUME: &str = "myvm-desktop-run";
 /// Named volume with the X11 socket directory, shared with other containers when X11 is on.
 pub const X11_VOLUME: &str = "myvm-desktop-x11";
 
-/// Where the desktop container sees its runtime directory and the Wayland socket.
-const DESKTOP_RUN_DIR: &str = "/run/myvm";
 const WAYLAND_SOCKET: &str = "/run/myvm/wl/wayland-0";
 const ENTRY_LOG: &str = "/run/myvm/entry.log";
 /// The X11 socket directory, in the desktop and in the apps that share it.
@@ -166,28 +166,6 @@ pub fn apply_desktop_access(spec: &mut ContainerSpec, x11: bool) {
 /// The name part of a `NAME=value` environment entry.
 fn env_key(entry: &str) -> &str {
     entry.split_once('=').map_or(entry, |(key, _)| key)
-}
-
-/// The argv that a terminal window runs on the desktop: `foot` with a shell that is `docker exec -it`
-/// into `container`. The container name is a single argument, never part of a shell string.
-pub fn terminal_argv(container: &str) -> Vec<String> {
-    ["foot", "-e", "docker", "exec", "-it", container, "sh"].into_iter().map(str::to_owned).collect()
-}
-
-/// The environment a terminal needs to reach the desktop's compositor.
-pub fn terminal_env() -> Vec<String> {
-    vec![format!("XDG_RUNTIME_DIR={DESKTOP_RUN_DIR}/wl"), "WAYLAND_DISPLAY=wayland-0".to_owned()]
-}
-
-/// Open a terminal window on the desktop, attached to `container`. The exec is detached, so the
-/// window belongs to the desktop and this call returns once the engine has started it.
-pub fn open_terminal(port: u16, container: &str) -> Result<(), String> {
-    if !api::valid_container_ref(container) {
-        return Err(format!("'{container}' is not a container name or id"));
-    }
-    api::exec_start_detached(port, DESKTOP_CONTAINER, &terminal_argv(container), &terminal_env())
-        .map(|_| ())
-        .map_err(|e| format!("open a terminal on the desktop: {e}"))
 }
 
 pub use dockerkit::desktop_status::DesktopStatus;
@@ -511,25 +489,6 @@ mod tests {
         apply_desktop_access(&mut plain, false);
         assert_eq!(plain.shm_size, Some(1 << 30));
         assert_eq!(plain.volumes.len(), 1);
-    }
-
-    #[test]
-    fn terminal_argv_passes_the_container_as_one_argument() {
-        let argv = terminal_argv("web;rm -rf /");
-        assert_eq!(argv, ["foot", "-e", "docker", "exec", "-it", "web;rm -rf /", "sh"]);
-        assert!(!argv.iter().any(|a| a == "-c"), "no shell string is built");
-    }
-
-    #[test]
-    fn terminal_env_reaches_the_compositor_socket() {
-        assert_eq!(terminal_env(), ["XDG_RUNTIME_DIR=/run/myvm/wl", "WAYLAND_DISPLAY=wayland-0"]);
-    }
-
-    #[test]
-    fn open_terminal_refuses_a_bad_container_before_contacting_the_engine() {
-        // Port 1 is never open, so an attempt to connect would fail with a different message.
-        let err = open_terminal(1, "bad name").unwrap_err();
-        assert!(err.contains("not a container name or id"), "{err}");
     }
 
     #[test]

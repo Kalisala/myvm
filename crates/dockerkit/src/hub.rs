@@ -91,6 +91,12 @@ pub fn cache_path(vms_dir: &Path) -> PathBuf {
     vms_dir.parent().unwrap_or(vms_dir).join(CACHE_FILE)
 }
 
+/// The catalogue cache file inside `dir`, for hosts with no manager folder (the Linux dock keeps its cache
+/// in its own cache folder).
+pub fn cache_file_in(dir: &Path) -> PathBuf {
+    dir.join(CACHE_FILE)
+}
+
 /// Current Unix timestamp in seconds.
 pub fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
