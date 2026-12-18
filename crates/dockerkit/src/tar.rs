@@ -58,9 +58,9 @@ fn write_octal(field: &mut [u8], value: u64, digits: usize) {
 }
 
 /// Read every entry of an archive back by hand: `(name, mode, data)`. Checks each header's checksum
-/// and that the archive ends with exactly the two zero blocks. Used by tests only.
-#[cfg(test)]
-pub(crate) fn read_back(archive: &[u8]) -> Vec<(String, u32, Vec<u8>)> {
+/// and that the archive ends with exactly the two zero blocks. Used by tests only (the app's tests too, through the `test-support` feature).
+#[cfg(any(test, feature = "test-support"))]
+pub fn read_back(archive: &[u8]) -> Vec<(String, u32, Vec<u8>)> {
     assert_eq!(archive.len() % BLOCK, 0, "archives are whole blocks");
     let mut entries = Vec::new();
     let mut at = 0;
@@ -88,7 +88,7 @@ pub(crate) fn read_back(archive: &[u8]) -> Vec<(String, u32, Vec<u8>)> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn parse_octal(field: &[u8]) -> u64 {
     let text: String = field.iter().take_while(|&&b| b != 0 && b != b' ').map(|&b| char::from(b)).collect();
     u64::from_str_radix(&text, 8).expect("octal field")

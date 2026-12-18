@@ -985,7 +985,7 @@ pub struct ContainerSpec {
 }
 
 /// The JSON body of `POST /containers/create`.
-pub(super) fn create_body(spec: &ContainerSpec) -> serde_json::Value {
+pub fn create_body(spec: &ContainerSpec) -> serde_json::Value {
     let mut body = json!({
         "Image": spec.image,
         "Env": spec.env,
@@ -1461,8 +1461,9 @@ pub fn decode_chunked(mut data: &[u8]) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+pub mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
@@ -1568,7 +1569,7 @@ pub(crate) mod tests {
     }
 
     /// A complete response with a correct `Content-Length`.
-    pub(crate) fn http(status_line: &str, body: &str) -> Vec<u8> {
+    pub fn http(status_line: &str, body: &str) -> Vec<u8> {
         format!("HTTP/1.1 {status_line}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
     }
 
@@ -1693,12 +1694,12 @@ pub(crate) mod tests {
         (text, body)
     }
 
-    pub(crate) type Recorded = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+    pub type Recorded = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
     /// Like [`recording_engine`], but each route's reply is a list of parts, written one after the
     /// other with a short pause, so the client sees the bytes arrive piecemeal. Records each request's
     /// head text and body.
-    pub(crate) fn scripted_engine(routes: Vec<(&'static str, Vec<Vec<u8>>)>) -> (u16, Recorded) {
+    pub fn scripted_engine(routes: Vec<(&'static str, Vec<Vec<u8>>)>) -> (u16, Recorded) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen: Recorded = Arc::new(Mutex::new(Vec::new()));
@@ -1730,7 +1731,7 @@ pub(crate) mod tests {
     }
 
     /// A chunked reply: the head, then each slice as its own chunk, each written separately.
-    pub(crate) fn chunked_reply(status: &str, chunks: &[&[u8]]) -> Vec<Vec<u8>> {
+    pub fn chunked_reply(status: &str, chunks: &[&[u8]]) -> Vec<Vec<u8>> {
         let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n");
         let mut parts = vec![head.into_bytes()];
         for chunk in chunks {

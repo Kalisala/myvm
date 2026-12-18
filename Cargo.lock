@@ -1010,6 +1010,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dockerkit"
+version = "0.2.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "document-features"
 version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2314,6 +2323,7 @@ name = "myvm"
 version = "0.2.2"
 dependencies = [
  "devices",
+ "dockerkit",
  "eframe",
  "env_logger",
  "frontend",

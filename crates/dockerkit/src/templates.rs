@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
 use std::net::TcpListener;
 
-use super::api::{self, ContainerSpec, ImageInfo, PortMap, Proto};
+use crate::api::{self, ContainerSpec, ImageInfo, PortMap, Proto};
 
 /// How the UI opens a running app. Static form, for the catalogue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -537,7 +537,7 @@ const INTERACTIVE_PROGRAMS: &[&str] = &[
 ];
 
 /// TCP ports that usually serve a web page, so a browser button makes sense for them.
-pub(crate) const WEB_PORTS: &[u16] = &[80, 443, 3000, 4000, 5000, 5173, 8000, 8080, 8081, 8888, 9000, 9443];
+pub const WEB_PORTS: &[u16] = &[80, 443, 3000, 4000, 5000, 5173, 8000, 8080, 8081, 8888, 9000, 9443];
 
 fn is_interactive_program(program: &str) -> bool {
     let base = program.rsplit('/').next().unwrap_or(program);
@@ -545,7 +545,7 @@ fn is_interactive_program(program: &str) -> bool {
 }
 
 /// A short name from an image reference: `quay.io/jupyter/base-notebook:latest` gives `base-notebook`.
-pub(crate) fn name_stem(image: &str) -> String {
+pub fn name_stem(image: &str) -> String {
     let repo = image.split('@').next().unwrap_or(image);
     let last = repo.rsplit('/').next().unwrap_or(repo);
     let last = last.split(':').next().unwrap_or(last);

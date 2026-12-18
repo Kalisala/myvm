@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/hv", "crates/devices", "crates/machine", "crates/usb", "crates/frontend", "crates/storage", "apps/myvm", "apps/myvm-img"]
+members = ["crates/hv", "crates/devices", "crates/machine", "crates/usb", "crates/frontend", "crates/storage", "crates/dockerkit", "apps/myvm", "apps/myvm-img"]
 
 [workspace.package]
 version = "0.2.2"
@@ -14,6 +14,7 @@ machine = { path = "crates/machine" }
 usb = { path = "crates/usb" }
 frontend = { path = "crates/frontend" }
 storage = { path = "crates/storage" }
+dockerkit = { path = "crates/dockerkit" }
 thiserror = "2"
 log = "0.4"
 memmap2 = "0.9"
@@ -22,5 +23,6 @@ acpi_tables = "0.2"
 env_logger = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ureq = "3"
 toml = "0.8"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }

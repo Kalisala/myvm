@@ -9,16 +9,14 @@
 //!   container. None of them needs the Windows `docker` CLI.
 //! - `desktop` runs the graphical desktop container in the engine (see [`desktop`]).
 
-pub mod api;
+// Portable Docker code lives in the dockerkit crate; these re-exports keep the old paths.
+pub use dockerkit::{api, hub, tar, templates};
 pub mod desktop;
 pub mod desktop_ui_state;
-pub mod hub;
 pub mod publish;
 pub mod run;
 pub mod shell;
 pub mod state;
-pub mod tar;
-pub mod templates;
 pub mod ui_state;
 
 use std::fs::{self, File};
