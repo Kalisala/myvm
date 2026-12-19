@@ -16,8 +16,13 @@ use dockerkit::api::Proto;
 use dockerkit::desktop_ui_state::{CardStatus, Hint, OpenLabel};
 use dockerkit::edit::{
     CommandChange, CommandField, DiffItem, FormField, PortRow, ProblemKind, RestartChoice, VolumeKind, VolumeRow,
+    is_config_bind,
 };
 use dockerkit::editor_state::LossWarning;
+use dockerkit::file_editor_state::{
+    ConfigBlock, ConfigPathProblem, OpenError, Place, PlaceKind, SaveStatus, TextStats, human_size,
+};
+use dockerkit::files::{FileError, PathProblem, Persistence, ProblemKind as FileProblemKind};
 use dockerkit::recreate::RecreateStep;
 use dockerkit::state::EngineView;
 use dockerkit::templates::{AppTemplate, OpenSpec};
@@ -554,9 +559,13 @@ fn port_text_zh(port: &PortRow) -> String {
 }
 
 fn volume_text_zh(volume: &VolumeRow) -> String {
-    let kind = match volume.kind {
-        VolumeKind::Named => "具名磁碟區",
-        VolumeKind::Bind => "綁定掛載",
+    let kind = if is_config_bind(volume) {
+        "設定檔"
+    } else {
+        match volume.kind {
+            VolumeKind::Named => "具名磁碟區",
+            VolumeKind::Bind => "綁定掛載",
+        }
     };
     let read_only = if volume.read_only { "（唯讀）" } else { "" };
     format!("{kind} {} → {}{read_only}", volume.source, volume.target)
@@ -616,6 +625,215 @@ pub fn recreate_step_label(l: Locale, step: RecreateStep) -> &'static str {
         RecreateStep::RollingBack => l.pick("Putting the old container back", "正在還原舊容器"),
         RecreateStep::Done => l.pick("Done", "完成"),
     }
+}
+
+// ----- file editor -------------------------------------------------------------------------------
+
+/// The text of a file error. The engine's own message passes through unchanged, because it is the engine's.
+pub fn file_error_text(l: Locale, error: &FileError) -> String {
+    match error {
+        FileError::Path(problem) => path_problem_text(l, problem),
+        FileError::NotFound => l.pick("The file does not exist.", "檔案不存在。").to_owned(),
+        FileError::IsDirectory => l.pick("This is a folder, not a file.", "這是資料夾，不是檔案。").to_owned(),
+        FileError::IsSymlink { target } => match l {
+            Locale::EnUs => format!("This is a link to {target}."),
+            Locale::ZhTw => format!("這是連結，指向 {target}。"),
+        },
+        FileError::NotDirectory => l.pick("This is a file, not a folder.", "這是檔案，不是資料夾。").to_owned(),
+        FileError::AlreadyExists => l.pick("A file with this name already exists.", "已有同名檔案。").to_owned(),
+        FileError::ParentMissing => l
+            .pick(
+                "The folder does not exist. Start the container so it can be made.",
+                "資料夾不存在。請啟動容器後再試。",
+            )
+            .to_owned(),
+        FileError::ParentNotDirectory => {
+            l.pick("A part of the path is a file, not a folder.", "路徑中有一段是檔案，不是資料夾。").to_owned()
+        }
+        FileError::TooLarge { size, max } => match l {
+            Locale::EnUs => format!(
+                "The file is {} and the editor opens files up to {}.",
+                human_size(*size),
+                human_size(*max)
+            ),
+            Locale::ZhTw => format!("檔案大小為 {}，編輯器最多開啟 {}。", human_size(*size), human_size(*max)),
+        },
+        FileError::NotUtf8 => {
+            l.pick("The file is not UTF-8 text, so it cannot be edited here.", "檔案不是 UTF-8 文字，無法在此編輯。")
+                .to_owned()
+        }
+        FileError::Binary => l.pick("The file is binary, so it cannot be edited here.", "這是二進位檔，無法在此編輯。").to_owned(),
+        FileError::NotRunning => l.pick("Start the container first.", "請先啟動容器。").to_owned(),
+        FileError::TooManySymlinks => l.pick("There are too many links to follow.", "連結層數過多，無法追蹤。").to_owned(),
+        FileError::NameTooLong => l.pick("The file name is longer than 100 bytes.", "檔名超過 100 位元組。").to_owned(),
+        FileError::BadContainerName => l
+            .pick(
+                "This container's name cannot name a folder under /srv/myvm.",
+                "此容器名稱無法作為 /srv/myvm 下的資料夾名稱。",
+            )
+            .to_owned(),
+        FileError::Archive(error) => match l {
+            Locale::EnUs => format!("The engine sent an archive that could not be read: {error}"),
+            Locale::ZhTw => format!("引擎傳回無法讀取的封存檔：{error}"),
+        },
+        FileError::Engine(message) => message.clone(),
+    }
+}
+
+/// Why a path cannot be used.
+pub fn path_problem_text(l: Locale, problem: &PathProblem) -> String {
+    let text: &'static str = match problem {
+        PathProblem::Empty => l.pick("Enter a path.", "請輸入路徑。"),
+        PathProblem::NotAbsolute => l.pick("The path must start with /.", "路徑必須以 / 開頭。"),
+        PathProblem::ParentRef => l.pick("A file to save cannot have .. in its path.", "要儲存的檔案路徑不可包含 ..。"),
+        PathProblem::Nul => l.pick("The path contains a NUL character.", "路徑含有 NUL 字元。"),
+        PathProblem::Backslash => l.pick("Container paths use /, not \\.", "容器路徑請使用 /，不要用反斜線。"),
+        PathProblem::DriveLetter => l.pick("A Windows drive letter is not a container path.", "Windows 磁碟機代號不是容器路徑。"),
+        PathProblem::TrailingSlash => l.pick("That names a folder, not a file.", "這是資料夾，不是檔案。"),
+        PathProblem::Root => l.pick("The root folder is not a file.", "根目錄不是檔案。"),
+        PathProblem::OutsideSrvMyvm => l.pick("A config file must be under /srv/myvm.", "設定檔必須位於 /srv/myvm 之下。"),
+    };
+    text.to_owned()
+}
+
+/// The text of a refused edit or load (see [`dockerkit::files::ProblemKind`]).
+pub fn file_problem_text(l: Locale, kind: FileProblemKind) -> String {
+    let text: &'static str = match kind {
+        FileProblemKind::Unsaved => l.pick("There are unsaved changes.", "有尚未儲存的變更。"),
+        FileProblemKind::Busy => l.pick("Wait for the running operation to finish.", "請等候目前的作業完成。"),
+        FileProblemKind::NotEditing => l.pick("No file is open.", "沒有開啟的檔案。"),
+        FileProblemKind::NoRequest => l.pick("That result was not expected, so nothing changed.", "收到非預期的結果，未做任何變更。"),
+    };
+    text.to_owned()
+}
+
+/// Why the editor refused to open a path.
+pub fn open_error_text(l: Locale, error: &OpenError) -> String {
+    match error {
+        OpenError::Unsaved => file_problem_text(l, FileProblemKind::Unsaved),
+        OpenError::Busy => file_problem_text(l, FileProblemKind::Busy),
+        OpenError::NothingOpen => file_problem_text(l, FileProblemKind::NotEditing),
+        OpenError::Path(problem) => path_problem_text(l, problem),
+    }
+}
+
+/// Why "Keep as config file" is not available.
+pub fn config_block_text(l: Locale, block: &ConfigBlock) -> &'static str {
+    match block {
+        ConfigBlock::NotRead => l.pick("The container is still being read.", "正在讀取容器。"),
+        ConfigBlock::NoFile => l.pick("Open a text file first.", "請先開啟文字檔。"),
+        ConfigBlock::NewDocument => l.pick("Save the new file first.", "請先儲存新檔案。"),
+        ConfigBlock::Unsaved => l.pick("Save your changes first. The copy is of the saved file.", "請先儲存變更，複製的是已儲存的檔案。"),
+        ConfigBlock::InVolume => {
+            l.pick("This file is in a named volume, which a recreate keeps. No copy is needed.", "此檔案位於具名磁碟區，重建容器時會保留，無需複製。")
+        }
+        ConfigBlock::AlreadyInSrv => l.pick("This file is already a config file in /srv/myvm.", "此檔案已是 /srv/myvm 中的設定檔。"),
+        ConfigBlock::DockStopped => {
+            l.pick("Start the dock container first, so the file can be copied into /srv/myvm.", "請先啟動 dock 容器，才能將檔案複製到 /srv/myvm。")
+        }
+        ConfigBlock::DockWithoutSrvMount => {
+            l.pick("The dock does not mount /srv/myvm yet. Start the dock again to add the mount.", "dock 尚未掛載 /srv/myvm，請重新啟動 dock 以加入掛載。")
+        }
+        ConfigBlock::BadContainerName => {
+            l.pick("This container's name cannot be a folder name under /srv/myvm.", "此容器名稱無法作為 /srv/myvm 下的資料夾名稱。")
+        }
+        ConfigBlock::Busy => l.pick("Wait for the running operation to finish.", "請等候目前的作業完成。"),
+    }
+}
+
+/// Why a name for a config file is refused.
+pub fn config_path_problem_text(l: Locale, problem: &ConfigPathProblem) -> String {
+    match problem {
+        ConfigPathProblem::Path(problem) => path_problem_text(l, problem),
+        ConfigPathProblem::Taken => {
+            l.pick("Another container already uses this file. Choose another name.", "其他容器已在使用此檔案，請改用其他名稱。").to_owned()
+        }
+    }
+}
+
+/// The badge for where the open file is kept: a volume, a bind, or the container's own layer, which a recreate loses.
+pub fn persistence_label(l: Locale, persistence: &Persistence) -> String {
+    match (l, persistence) {
+        (Locale::EnUs, Persistence::Volume { name, .. }) => format!("Volume {name}"),
+        (Locale::ZhTw, Persistence::Volume { name, .. }) => format!("磁碟區 {name}"),
+        (Locale::EnUs, Persistence::Bind { source, read_only, .. }) => {
+            format!("Bind {source}{}", if *read_only { " (read-only)" } else { "" })
+        }
+        (Locale::ZhTw, Persistence::Bind { source, read_only, .. }) => {
+            format!("綁定 {source}{}", if *read_only { "（唯讀）" } else { "" })
+        }
+        (Locale::EnUs, Persistence::Layer) => {
+            "Container layer: lost when the container is recreated, unless you commit it or keep the file in /srv/myvm"
+                .to_owned()
+        }
+        (Locale::ZhTw, Persistence::Layer) => "容器內部層：重建容器時會遺失，除非提交容器或將檔案保存在 /srv/myvm".to_owned(),
+    }
+}
+
+/// The line after a save: saved, saved and restarted, or saved with the restart failed.
+pub fn save_status_text(l: Locale, status: &SaveStatus) -> String {
+    match status {
+        SaveStatus::Saved => l.pick("Saved.", "已儲存。").to_owned(),
+        SaveStatus::Restarted => l.pick("Saved. The container was restarted.", "已儲存，容器已重新啟動。").to_owned(),
+        SaveStatus::RestartFailed(message) => match l {
+            Locale::EnUs => format!("Saved, but the restart failed: {message}"),
+            Locale::ZhTw => format!("已儲存，但重新啟動失敗：{message}"),
+        },
+    }
+}
+
+/// The status line of the text: the line count, the encoding, the line ending and the size.
+pub fn file_stats_text(l: Locale, stats: TextStats) -> String {
+    let ending = match stats.line_ending {
+        dockerkit::files::LineEnding::Lf => "LF",
+        dockerkit::files::LineEnding::Crlf => "CRLF",
+    };
+    let size = human_size(stats.bytes as u64);
+    match l {
+        Locale::EnUs => format!("{} lines · UTF-8 · {ending} · {size}", stats.lines),
+        Locale::ZhTw => format!("{} 行 · UTF-8 · {ending} · {size}", stats.lines),
+    }
+}
+
+/// The label of a place in the places list.
+pub fn place_label(l: Locale, place: &Place) -> String {
+    match &place.kind {
+        PlaceKind::Volume { name } => match l {
+            Locale::EnUs => format!("Volume {name}"),
+            Locale::ZhTw => format!("磁碟區 {name}"),
+        },
+        PlaceKind::Bind { source } => match l {
+            Locale::EnUs => format!("Bind {source}"),
+            Locale::ZhTw => format!("綁定 {source}"),
+        },
+        PlaceKind::WorkingDir => l.pick("Working directory", "工作目錄").to_owned(),
+        PlaceKind::Etc => l.pick("System config (/etc)", "系統設定 (/etc)").to_owned(),
+        PlaceKind::Root => l.pick("Root (/)", "根目錄 (/)").to_owned(),
+    }
+}
+
+/// The hint on the review screen when the change adds a config file from `/srv/myvm`.
+pub fn config_bind_hint(l: Locale) -> &'static str {
+    l.pick(
+        "The file now lives in /srv/myvm on the engine; edit it in the file editor, restart the container to apply",
+        "此檔案現在位於引擎上的 /srv/myvm；請在檔案編輯器中編輯，並重新啟動容器以套用",
+    )
+}
+
+/// The first lines of the "Keep as config file" dialog: what the copy does.
+pub fn config_copy_intro(l: Locale) -> &'static str {
+    l.pick(
+        "Copies this file to /srv/myvm on the engine. The container editor then opens with a bind mount that puts the copy at the same path; review and apply it there.",
+        "會把此檔案複製到引擎上的 /srv/myvm。接著會開啟容器編輯視窗，加入一個綁定掛載，讓容器內的同一路徑使用這份副本；請在該視窗檢視並套用。",
+    )
+}
+
+/// The file editor's note when the file is on a read-only mount.
+pub fn file_read_only_text(l: Locale) -> &'static str {
+    l.pick(
+        "This mount is read-only. The file can be read but not changed.",
+        "此掛載為唯讀，檔案可以讀取但無法變更。",
+    )
 }
 
 #[cfg(test)]
@@ -859,5 +1077,167 @@ mod editor_text_tests {
         for choice in [RestartChoice::No, RestartChoice::UnlessStopped, RestartChoice::Always, RestartChoice::OnFailure] {
             assert_ne!(restart_label(Locale::EnUs, choice), restart_label(Locale::ZhTw, choice), "{choice:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod file_editor_text_tests {
+    use super::*;
+    use dockerkit::file_editor_state::{ConfigBlock, ConfigPathProblem, OpenError, Place, PlaceKind, SaveStatus, TextStats};
+    use dockerkit::files::{FileError, LineEnding, PathProblem, Persistence, ProblemKind as FileProblemKind};
+
+    #[test]
+    fn every_file_error_has_both_texts_and_the_engine_text_passes_through() {
+        let errors = [
+            FileError::Path(PathProblem::Empty),
+            FileError::NotFound,
+            FileError::IsDirectory,
+            FileError::IsSymlink { target: "/etc/hosts".into() },
+            FileError::NotDirectory,
+            FileError::AlreadyExists,
+            FileError::ParentMissing,
+            FileError::ParentNotDirectory,
+            FileError::TooLarge { size: 2_000_000, max: 1 << 20 },
+            FileError::NotUtf8,
+            FileError::Binary,
+            FileError::NotRunning,
+            FileError::TooManySymlinks,
+            FileError::NameTooLong,
+            FileError::BadContainerName,
+            FileError::Archive(dockerkit::tar::TarError::Truncated),
+            FileError::Engine("HTTP 500: no room".into()),
+        ];
+        for error in &errors {
+            let (en, zh) = (file_error_text(Locale::EnUs, error), file_error_text(Locale::ZhTw, error));
+            assert!(!en.is_empty() && !zh.is_empty(), "{error:?}");
+            if !matches!(error, FileError::Engine(_)) {
+                assert_ne!(en, zh, "{error:?}");
+            }
+        }
+        assert_eq!(file_error_text(Locale::EnUs, &FileError::Engine("HTTP 500: no room".into())), "HTTP 500: no room");
+        assert_eq!(file_error_text(Locale::ZhTw, &FileError::Engine("HTTP 500: no room".into())), "HTTP 500: no room");
+        assert_eq!(
+            file_error_text(Locale::EnUs, &FileError::TooLarge { size: 2_000_000, max: 1 << 20 }),
+            "The file is 1.9 MB and the editor opens files up to 1.0 MB."
+        );
+        assert_eq!(file_error_text(Locale::ZhTw, &FileError::NotFound), "檔案不存在。");
+    }
+
+    #[test]
+    fn every_path_and_file_problem_has_both_texts() {
+        let paths = [
+            PathProblem::Empty,
+            PathProblem::NotAbsolute,
+            PathProblem::ParentRef,
+            PathProblem::Nul,
+            PathProblem::Backslash,
+            PathProblem::DriveLetter,
+            PathProblem::TrailingSlash,
+            PathProblem::Root,
+            PathProblem::OutsideSrvMyvm,
+        ];
+        for problem in &paths {
+            let (en, zh) = (path_problem_text(Locale::EnUs, problem), path_problem_text(Locale::ZhTw, problem));
+            assert!(!en.is_empty() && !zh.is_empty(), "{problem:?}");
+            assert_ne!(en, zh, "{problem:?}");
+        }
+        for kind in [FileProblemKind::Unsaved, FileProblemKind::Busy, FileProblemKind::NotEditing, FileProblemKind::NoRequest] {
+            assert_ne!(file_problem_text(Locale::EnUs, kind), file_problem_text(Locale::ZhTw, kind), "{kind:?}");
+        }
+        assert_eq!(file_problem_text(Locale::ZhTw, FileProblemKind::Unsaved), "有尚未儲存的變更。");
+        assert_eq!(path_problem_text(Locale::EnUs, &PathProblem::NotAbsolute), "The path must start with /.");
+    }
+
+    #[test]
+    fn every_open_error_has_both_texts() {
+        let errors = [
+            OpenError::Unsaved,
+            OpenError::Busy,
+            OpenError::NothingOpen,
+            OpenError::Path(PathProblem::NotAbsolute),
+        ];
+        for error in &errors {
+            assert_ne!(open_error_text(Locale::EnUs, error), open_error_text(Locale::ZhTw, error), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn every_config_block_and_name_problem_has_both_texts() {
+        let blocks = [
+            ConfigBlock::NotRead,
+            ConfigBlock::NoFile,
+            ConfigBlock::NewDocument,
+            ConfigBlock::Unsaved,
+            ConfigBlock::InVolume,
+            ConfigBlock::AlreadyInSrv,
+            ConfigBlock::DockStopped,
+            ConfigBlock::DockWithoutSrvMount,
+            ConfigBlock::BadContainerName,
+            ConfigBlock::Busy,
+        ];
+        for block in &blocks {
+            assert_ne!(config_block_text(Locale::EnUs, block), config_block_text(Locale::ZhTw, block), "{block:?}");
+        }
+        let problems = [ConfigPathProblem::Path(PathProblem::OutsideSrvMyvm), ConfigPathProblem::Taken];
+        for problem in &problems {
+            assert_ne!(config_path_problem_text(Locale::EnUs, problem), config_path_problem_text(Locale::ZhTw, problem));
+        }
+    }
+
+    #[test]
+    fn every_persistence_badge_names_its_place_in_both_languages() {
+        let volume = Persistence::Volume { name: "data".into(), mount_dest: "/data".into() };
+        let bind = Persistence::Bind { source: "/home/me/a".into(), mount_dest: "/etc".into(), read_only: true };
+        let layer = Persistence::Layer;
+        assert_eq!(persistence_label(Locale::EnUs, &volume), "Volume data");
+        assert_eq!(persistence_label(Locale::EnUs, &bind), "Bind /home/me/a (read-only)");
+        assert_eq!(persistence_label(Locale::ZhTw, &bind), "綁定 /home/me/a（唯讀）");
+        assert!(persistence_label(Locale::EnUs, &layer).contains("lost when the container is recreated"));
+        assert!(persistence_label(Locale::ZhTw, &layer).contains("遺失"));
+        for p in [&volume, &bind, &layer] {
+            assert_ne!(persistence_label(Locale::EnUs, p), persistence_label(Locale::ZhTw, p), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn save_statuses_stats_places_and_the_hint_are_translated() {
+        for status in [SaveStatus::Saved, SaveStatus::Restarted, SaveStatus::RestartFailed("no".into())] {
+            assert_ne!(save_status_text(Locale::EnUs, &status), save_status_text(Locale::ZhTw, &status), "{status:?}");
+        }
+        assert_eq!(save_status_text(Locale::EnUs, &SaveStatus::RestartFailed("paused".into())), "Saved, but the restart failed: paused");
+
+        let stats = TextStats { lines: 12, line_ending: LineEnding::Crlf, bytes: 1229 };
+        assert_eq!(file_stats_text(Locale::EnUs, stats), "12 lines · UTF-8 · CRLF · 1.2 KB");
+        assert_eq!(file_stats_text(Locale::ZhTw, stats), "12 行 · UTF-8 · CRLF · 1.2 KB");
+
+        let places = [
+            Place { path: "/data".into(), kind: PlaceKind::Volume { name: "data".into() }, read_only: false },
+            Place { path: "/etc/app".into(), kind: PlaceKind::Bind { source: "/home/me".into() }, read_only: true },
+            Place { path: "/app".into(), kind: PlaceKind::WorkingDir, read_only: false },
+            Place { path: "/etc".into(), kind: PlaceKind::Etc, read_only: false },
+            Place { path: "/".into(), kind: PlaceKind::Root, read_only: false },
+        ];
+        for place in &places {
+            assert_ne!(place_label(Locale::EnUs, place), place_label(Locale::ZhTw, place), "{place:?}");
+        }
+        assert_eq!(place_label(Locale::EnUs, &places[1]), "Bind /home/me");
+        assert_ne!(config_bind_hint(Locale::EnUs), config_bind_hint(Locale::ZhTw));
+        assert!(config_bind_hint(Locale::EnUs).contains("/srv/myvm"));
+        assert_ne!(config_copy_intro(Locale::EnUs), config_copy_intro(Locale::ZhTw));
+        assert!(config_copy_intro(Locale::EnUs).contains("/srv/myvm"));
+        assert_ne!(file_read_only_text(Locale::EnUs), file_read_only_text(Locale::ZhTw));
+    }
+
+    #[test]
+    fn a_config_file_in_a_diff_reads_as_a_config_file_in_both_languages() {
+        use dockerkit::edit::{DiffItem, VolumeKind, VolumeRow};
+        let item = DiffItem::VolumeAdded(VolumeRow {
+            kind: VolumeKind::Bind,
+            source: "/srv/myvm/web/nginx.conf".into(),
+            target: "/etc/nginx/nginx.conf".into(),
+            read_only: false,
+        });
+        assert_eq!(diff_text(Locale::EnUs, &item), "Config file /srv/myvm/web/nginx.conf -> /etc/nginx/nginx.conf added");
+        assert_eq!(diff_text(Locale::ZhTw, &item), "已新增設定檔 /srv/myvm/web/nginx.conf → /etc/nginx/nginx.conf");
     }
 }

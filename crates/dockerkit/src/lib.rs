@@ -10,6 +10,8 @@ pub mod desktop_ui_state;
 pub mod display;
 pub mod edit;
 pub mod editor_state;
+pub mod file_editor_state;
+pub mod files;
 pub mod hub;
 pub mod publish;
 pub mod recreate;

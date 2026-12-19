@@ -570,6 +570,17 @@ impl EditorState {
         self.edit_form(|f| move_row(&mut f.volumes, from, to));
     }
 
+    /// Mount `source` (a config file under `/srv/myvm`) at `target`, as the file editor's "Keep as config file" asks.
+    /// A row that already uses `target` is replaced (see [`edit::add_config_bind`]). Returns whether the change was
+    /// made: it is refused outside `Editing`, as every other edit is.
+    pub fn apply_config_bind(&mut self, source: &str, target: &str, read_only: bool) -> bool {
+        if self.phase != Phase::Editing {
+            return false;
+        }
+        self.edit_form(|f| edit::add_config_bind(f, source.to_owned(), target.to_owned(), read_only));
+        true
+    }
+
     /// The entrypoint from the text. Empty text means the image's entrypoint. Text that cannot be read keeps the
     /// last good entrypoint and is reported as a problem.
     pub fn set_entrypoint_text(&mut self, text: &str) {
@@ -1359,5 +1370,54 @@ mod tests {
         assert!(!state.desktop_requested());
         assert!(!state.form().labels_add.contains_key(LABEL_DESKTOP));
         assert_eq!(state.form().shm_size, None);
+    }
+
+    #[test]
+    fn apply_config_bind_adds_the_bind_and_the_review_lists_it() {
+        let mut state = editing();
+        assert!(state.apply_config_bind("/srv/myvm/web/nginx.conf", "/etc/nginx/nginx.conf", false));
+        assert_eq!(state.phase(), &Phase::Editing);
+        assert!(state.problems().is_empty(), "{:?}", state.problems());
+        assert!(state.dirty());
+        assert!(state.can_review());
+        assert_eq!(
+            state.diff_lines(),
+            vec!["Config file /srv/myvm/web/nginx.conf -> /etc/nginx/nginx.conf added".to_owned()]
+        );
+        assert!(state.request_apply());
+        let job = state.confirm().expect("a job");
+        let binds = job.body["HostConfig"]["Binds"].as_array().expect("binds");
+        assert!(binds.iter().any(|b| b == "/srv/myvm/web/nginx.conf:/etc/nginx/nginx.conf"), "{binds:?}");
+    }
+
+    #[test]
+    fn apply_config_bind_replaces_the_row_with_the_same_target_and_keeps_the_form_valid() {
+        let mut state = editing();
+        // `data` is a named volume at /data; the config file takes that target instead of adding a second row.
+        let rows_before = state.form().volumes.len();
+        assert!(state.apply_config_bind("/srv/myvm/web/data.conf", "/data", true));
+        assert_eq!(state.form().volumes.len(), rows_before, "the row with that target is replaced");
+        let row = state.form().volumes.iter().find(|v| v.target == "/data").expect("a /data row");
+        assert_eq!(row.kind, VolumeKind::Bind);
+        assert_eq!(row.source, "/srv/myvm/web/data.conf");
+        assert!(row.read_only);
+        assert!(state.problems().is_empty(), "{:?}", state.problems());
+        assert_eq!(state.diff_lines(), vec![
+            "Config file /srv/myvm/web/data.conf -> /data (read-only) added".to_owned(),
+            "Volume data -> /data removed".to_owned(),
+        ]);
+    }
+
+    #[test]
+    fn apply_config_bind_is_refused_outside_editing_and_changes_nothing() {
+        let mut state = confirming();
+        let before = state.form().clone();
+        assert!(!state.apply_config_bind("/srv/myvm/web/a.conf", "/a", false));
+        assert_eq!(state.form(), &before);
+        assert_eq!(state.phase(), &Phase::Confirming);
+
+        let mut loading = EditorState::new(OWN, "web", false);
+        assert!(!loading.apply_config_bind("/srv/myvm/web/a.conf", "/a", false));
+        assert_eq!(loading.form(), &ContainerForm::default());
     }
 }

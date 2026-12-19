@@ -133,12 +133,14 @@ pub fn done_message(l: Locale, name: &str, action: ContainerAction, delete_data:
     match (l, action) {
         (Locale::EnUs, ContainerAction::Start) => format!("Started '{name}'."),
         (Locale::EnUs, ContainerAction::Stop) => format!("Stopped '{name}'."),
+        (Locale::EnUs, ContainerAction::Restart) => format!("Restarted '{name}'."),
         (Locale::EnUs, ContainerAction::Remove) if delete_data => {
             format!("Removed '{name}' and its saved data.")
         }
         (Locale::EnUs, ContainerAction::Remove) => format!("Removed '{name}'."),
         (Locale::ZhTw, ContainerAction::Start) => format!("已啟動「{name}」。"),
         (Locale::ZhTw, ContainerAction::Stop) => format!("已停止「{name}」。"),
+        (Locale::ZhTw, ContainerAction::Restart) => format!("已重新啟動「{name}」。"),
         (Locale::ZhTw, ContainerAction::Remove) if delete_data => {
             format!("已移除「{name}」及其保存資料。")
         }
@@ -309,7 +311,9 @@ mod tests {
             done_message(Locale::EnUs, "web", ContainerAction::Remove, true),
             "Removed 'web' and its saved data."
         );
+        assert_eq!(done_message(Locale::EnUs, "web", ContainerAction::Restart, false), "Restarted 'web'.");
         assert_eq!(done_message(Locale::ZhTw, "web", ContainerAction::Start, false), "已啟動「web」。");
+        assert_eq!(done_message(Locale::ZhTw, "web", ContainerAction::Restart, false), "已重新啟動「web」。");
         assert_eq!(done_message(Locale::ZhTw, "web", ContainerAction::Remove, true), "已移除「web」及其保存資料。");
     }
 

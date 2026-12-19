@@ -29,6 +29,7 @@ use dockerkit::ui_state::{
     size_mib,
 };
 use crate::container_editor::ContainerEditor;
+use crate::file_editor::FileEditor;
 use crate::host;
 use crate::i18n::{self, Locale};
 use crate::icons::{self, Icon};
@@ -104,6 +105,11 @@ pub enum AppsRequest {
     Edit { id: String, name: String },
     /// Open the edit window of a container with the desktop settings applied: it goes straight to the confirm step.
     RecreateWithDesktop { id: String, name: String },
+    /// Open the file editor of a container: on `path` (a file or a folder), or on its places when `path` is `None`.
+    OpenFiles { container: String, name: String, path: Option<String> },
+    /// A config file was copied into `/srv/myvm`: the container's edit window adds it as a bind mount at `target`
+    /// (see `ContainerEditor::config_bind`). The bind is applied there, on the review step.
+    ConfigBind { container: String, name: String, source: String, target: String, read_only: bool },
     /// Delete an image, after the user confirmed.
     DeleteImage { target: String, label: String },
     /// Start, stop or the like for a container. The panel handles it directly.
@@ -269,6 +275,7 @@ pub struct AppsUi {
     logs: LogsRegistry,
     log_views: Vec<LogsView>,
     editors: Vec<ContainerEditor>,
+    file_editors: Vec<FileEditor>,
 }
 
 fn category_icon(category: &str) -> Icon {
@@ -373,7 +380,7 @@ fn compact_accent_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 /// Draw a subtle rounded tag / badge pill.
-fn pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32, monospace: bool) {
+pub(crate) fn pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32, monospace: bool) {
     let rt = if monospace {
         RichText::new(text).size(11.0).monospace().color(fg)
     } else {
@@ -549,6 +556,10 @@ fn container_buttons(
     }
     if button(ui, running && !is_busy, Icon::Terminal, l.pick("Terminal", "終端機"), pal.accent).clicked() {
         requests.push(AppsRequest::Terminal { name: name.clone() });
+    }
+    // Files browses and edits the container's text files. A stopped container can still be browsed by typing a path.
+    if button(ui, true, Icon::FolderOpen, l.pick("Files", "檔案"), pal.accent).clicked() {
+        requests.push(AppsRequest::OpenFiles { container: c.id.clone(), name: name.clone(), path: None });
     }
     if button(ui, true, Icon::File, l.pick("Logs", "紀錄"), pal.muted).clicked() {
         requests.push(AppsRequest::Logs { id: c.id.clone(), name: name.clone() });
@@ -743,6 +754,9 @@ impl AppsUi {
         for editor in &mut self.editors {
             editor.poll(ctx);
         }
+        for editor in &mut self.file_editors {
+            editor.poll(ctx);
+        }
         if let Some(wake) = self.debounce.wake_in(Instant::now()) {
             ctx.request_repaint_after(wake.max(Duration::from_millis(20)));
         }
@@ -850,6 +864,15 @@ impl AppsUi {
             }
             AppsRequest::Edit { id, name } => self.open_editor(ctx, port, id, &name, false),
             AppsRequest::RecreateWithDesktop { id, name } => self.open_editor(ctx, port, id, &name, true),
+            AppsRequest::OpenFiles { container, name, path } => {
+                self.open_file_editor(ctx, port, container, &name, path);
+            }
+            AppsRequest::ConfigBind { container, name, source, target, read_only } => {
+                self.open_editor(ctx, port, container.clone(), &name, false);
+                if let Some(editor) = self.editors.iter_mut().find(|editor| editor.id() == container) {
+                    editor.config_bind(source, target, read_only);
+                }
+            }
             other @ (AppsRequest::ContainerAction { .. } | AppsRequest::AskRemove { .. }) => return Some(other),
         }
         None
@@ -861,6 +884,17 @@ impl AppsUi {
         match self.editors.iter_mut().find(|editor| editor.id() == id) {
             Some(editor) => editor.raise(),
             None => self.editors.push(ContainerEditor::start(ctx, port, id, name, desktop)),
+        }
+    }
+
+    /// Open the file editor of container `id` (on `path` when one is given), or show the one already open.
+    fn open_file_editor(&mut self, ctx: &egui::Context, port: u16, id: String, name: &str, path: Option<String>) {
+        match self.file_editors.iter_mut().find(|editor| editor.id() == id) {
+            Some(editor) => match path {
+                Some(path) => editor.open_request(ctx, &path),
+                None => editor.raise(),
+            },
+            None => self.file_editors.push(FileEditor::start(ctx, port, id, name, path)),
         }
     }
 
@@ -1115,16 +1149,24 @@ impl AppsUi {
             self.window_open = open;
         }
         self.show_logs(ctx);
-        self.show_editors(ctx);
+        requests.extend(self.show_editors(ctx));
         requests
     }
 
-    /// Draw the edit windows, and drop the ones the user closed.
-    fn show_editors(&mut self, ctx: &egui::Context) {
+    /// Draw the edit and file windows, drop the ones the user closed, and return what they asked for.
+    fn show_editors(&mut self, ctx: &egui::Context) -> Vec<AppsRequest> {
+        let mut requests = Vec::new();
         for editor in &mut self.editors {
             editor.show(ctx);
+            requests.extend(editor.take_requests());
         }
         self.editors.retain(ContainerEditor::is_open);
+        for editor in &mut self.file_editors {
+            editor.show(ctx);
+            requests.extend(editor.take_requests());
+        }
+        self.file_editors.retain(FileEditor::is_open);
+        requests
     }
 
     fn window_body(&mut self, ui: &mut egui::Ui, ready: bool, starting: bool, requests: &mut Vec<AppsRequest>) {

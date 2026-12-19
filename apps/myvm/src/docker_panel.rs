@@ -677,9 +677,11 @@ impl DockerPanel {
         let message = match (l, action) {
             (Locale::EnUs, ContainerAction::Start) => format!("Started '{name}'."),
             (Locale::EnUs, ContainerAction::Stop) => format!("Stopped '{name}'."),
+            (Locale::EnUs, ContainerAction::Restart) => format!("Restarted '{name}'."),
             (Locale::EnUs, ContainerAction::Remove) => format!("Removed '{name}'."),
             (Locale::ZhTw, ContainerAction::Start) => format!("已啟動「{name}」。"),
             (Locale::ZhTw, ContainerAction::Stop) => format!("已停止「{name}」。"),
+            (Locale::ZhTw, ContainerAction::Restart) => format!("已重新啟動「{name}」。"),
             (Locale::ZhTw, ContainerAction::Remove) => format!("已移除「{name}」。"),
         };
         let job_id = id.clone();

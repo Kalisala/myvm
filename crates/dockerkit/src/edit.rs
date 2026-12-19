@@ -14,6 +14,7 @@ use serde_json::{json, Map, Value};
 
 use crate::api::{parse_image_ref, parse_port_key, valid_container_ref, valid_volume_name, Proto};
 use crate::desktop_access;
+use crate::files::SRV_MYVM;
 
 /// The restart policy as the form offers it. `OnFailure` keeps the old retry count when the old policy
 /// was also `on-failure`.
@@ -761,12 +762,23 @@ fn port_text(port: &PortRow) -> String {
 }
 
 fn volume_text(volume: &VolumeRow) -> String {
-    let kind = match volume.kind {
-        VolumeKind::Named => "Volume",
-        VolumeKind::Bind => "Bind",
+    let kind = if is_config_bind(volume) {
+        "Config file"
+    } else {
+        match volume.kind {
+            VolumeKind::Named => "Volume",
+            VolumeKind::Bind => "Bind",
+        }
     };
     let read_only = if volume.read_only { " (read-only)" } else { "" };
     format!("{kind} {} -> {}{read_only}", volume.source, volume.target)
+}
+
+/// Whether a mount is a config file kept in `/srv/myvm` on the engine (see the file editor, doc 3.9): a bind whose
+/// source is that folder or a path under it. The diff and the review screen describe these as config files.
+pub fn is_config_bind(volume: &VolumeRow) -> bool {
+    volume.kind == VolumeKind::Bind
+        && (volume.source == SRV_MYVM || volume.source.strip_prefix(SRV_MYVM).is_some_and(|rest| rest.starts_with('/')))
 }
 
 fn yes_no(flag: bool) -> &'static str {
@@ -813,6 +825,17 @@ pub fn apply_desktop(form: &mut ContainerForm, x11: bool) {
     }
     form.shm_size = Some(form.shm_size.map_or(access.shm_size, |size| size.max(access.shm_size)));
     form.labels_add.insert(desktop_access::LABEL_DESKTOP.to_owned(), "1".to_owned());
+}
+
+/// Make `form` mount `source` (a file under `/srv/myvm`, on the engine) at `target` read-only or read-write, as a
+/// config file. A row with the same target is replaced, so a layer file or a volume at that path becomes the bind
+/// rather than a second row for the same path.
+pub fn add_config_bind(form: &mut ContainerForm, source: String, target: String, read_only: bool) {
+    let row = VolumeRow { kind: VolumeKind::Bind, source, target: target.clone(), read_only };
+    match form.volumes.iter_mut().find(|volume| volume.target == target) {
+        Some(existing) => *existing = row,
+        None => form.volumes.push(row),
+    }
 }
 
 #[cfg(test)]
@@ -1240,7 +1263,7 @@ mod tests {
                 "Command: overridden",
                 "Port 9090 -> 80 added",
                 "Port 8080 -> 80 removed",
-                "Bind /srv/myvm/nginx/default.conf -> /etc/nginx/conf.d/default.conf (read-only) removed",
+                "Config file /srv/myvm/nginx/default.conf -> /etc/nginx/conf.d/default.conf (read-only) removed",
                 "Restart policy: unless-stopped -> always",
                 "Label io.myvm.desktop added",
                 "Shared memory: default -> 1 GiB",
@@ -1309,5 +1332,65 @@ mod tests {
         assert_eq!(own.env.iter().filter(|(k, _)| k.as_str() == "WAYLAND_DISPLAY").count(), 1);
         assert!(own.env.contains(&("WAYLAND_DISPLAY".into(), "custom-0".into())));
         assert_eq!(own.shm_size, Some(2 << 30), "the larger shared memory is kept");
+    }
+
+    #[test]
+    fn add_config_bind_adds_a_bind_row_and_replaces_a_row_with_the_same_target() {
+        let mut form = valid_form();
+        let before = form.volumes.len();
+        add_config_bind(&mut form, "/srv/myvm/web/app.conf".into(), "/etc/app/app.conf".into(), false);
+        assert_eq!(form.volumes.len(), before + 1);
+        let row = form.volumes.last().unwrap();
+        assert_eq!(
+            (row.kind, row.source.as_str(), row.target.as_str(), row.read_only),
+            (VolumeKind::Bind, "/srv/myvm/web/app.conf", "/etc/app/app.conf", false)
+        );
+
+        // A named volume at the same target is converted, not duplicated.
+        add_config_bind(&mut form, "/srv/myvm/web/data.conf".into(), "/usr/share/nginx/html".into(), true);
+        assert_eq!(form.volumes.len(), before + 1, "the row with that target is replaced");
+        let converted = form.volumes.iter().find(|v| v.target == "/usr/share/nginx/html").unwrap();
+        assert_eq!(
+            (converted.kind, converted.source.as_str(), converted.read_only),
+            (VolumeKind::Bind, "/srv/myvm/web/data.conf", true)
+        );
+    }
+
+    #[test]
+    fn add_config_bind_keeps_a_form_that_validates_and_binds_in_the_create_body() {
+        let mut form = valid_form();
+        add_config_bind(&mut form, "/srv/myvm/web/app.conf".into(), "/etc/app/app.conf".into(), true);
+        assert!(validate_form(&form, &HashSet::new()).is_empty(), "{:?}", validate_form(&form, &HashSet::new()));
+        let old = json!({
+            "Config": {"Image": "nginx:alpine", "Env": ["APP_MODE=production"]},
+            "HostConfig": {"NetworkMode": "bridge"},
+        });
+        let body = create_body_from_form(&old, &form).unwrap();
+        let binds: Vec<&str> = body["HostConfig"]["Binds"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(binds.contains(&"/srv/myvm/web/app.conf:/etc/app/app.conf:ro"), "{binds:?}");
+    }
+
+    #[test]
+    fn a_bind_from_srv_myvm_is_described_as_a_config_file_in_the_diff() {
+        let before = valid_form();
+        let mut after = valid_form();
+        add_config_bind(&mut after, "/srv/myvm/web/app.conf".into(), "/etc/app/app.conf".into(), true);
+        assert_eq!(
+            diff_forms(&before, &after),
+            vec!["Config file /srv/myvm/web/app.conf -> /etc/app/app.conf (read-only) added".to_owned()]
+        );
+        // A bind from another host folder keeps the plain wording, and so does a name that only starts the same way.
+        let plain = VolumeRow { kind: VolumeKind::Bind, source: "/srv/myvm2/x".into(), target: "/x".into(), read_only: false };
+        assert!(!is_config_bind(&plain));
+        assert!(is_config_bind(&VolumeRow { source: "/srv/myvm".into(), ..plain.clone() }), "the folder itself");
+        assert!(!is_config_bind(&VolumeRow { kind: VolumeKind::Named, source: "/srv/myvm/x".into(), ..plain.clone() }));
+        assert_eq!(
+            diff_forms(&before, &{
+                let mut form = valid_form();
+                form.volumes.push(plain.clone());
+                form
+            }),
+            vec!["Bind /srv/myvm2/x -> /x added".to_owned()]
+        );
     }
 }

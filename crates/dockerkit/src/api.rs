@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -26,6 +26,15 @@ const MAX_RESPONSE_BYTES: usize = 8 << 20;
 pub struct HttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
+    /// The reply's headers as `(name, value)`, in the order they arrived.
+    pub headers: Vec<(String, String)>,
+}
+
+impl HttpResponse {
+    /// The first header called `name`, compared without regard to case.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
 }
 
 /// One entry of the `Ports` array in `GET /containers/json` (other keys are ignored).
@@ -88,6 +97,8 @@ pub struct MountEntry {
 pub enum ContainerAction {
     Start,
     Stop,
+    /// Stop and start again (`POST /containers/{id}/restart`). Used after a config file is saved.
+    Restart,
     /// Forced removal (`DELETE ...?force=1`), so a running container is removed too.
     Remove,
 }
@@ -190,6 +201,7 @@ pub fn container_action(port: u16, id: &str, action: ContainerAction) -> Result<
     let (method, path) = match action {
         ContainerAction::Start => ("POST", format!("/containers/{id}/start")),
         ContainerAction::Stop => ("POST", format!("/containers/{id}/stop")),
+        ContainerAction::Restart => ("POST", format!("/containers/{id}/restart")),
         ContainerAction::Remove => ("DELETE", format!("/containers/{id}?force=1")),
     };
     let resp = request(port, method, &path, CONTAINER_ACTION_TIMEOUT).map_err(|e| format!("{method} {path}: {e}"))?;
@@ -288,6 +300,7 @@ struct Head {
     status: u16,
     chunked: bool,
     content_length: Option<u64>,
+    headers: Vec<(String, String)>,
 }
 
 /// Read a reply's status line and headers, leaving the reader positioned at the body.
@@ -297,7 +310,7 @@ fn read_head(reader: &mut impl BufRead) -> io::Result<Head> {
         return Err(invalid("engine closed the connection without a reply"));
     }
     let status = parse_status_line(line.trim_end()).map_err(invalid)?;
-    let mut head = Head { status, chunked: false, content_length: None };
+    let mut head = Head { status, chunked: false, content_length: None, headers: Vec::new() };
     for _ in 0..MAX_HEADER_LINES {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
@@ -309,6 +322,7 @@ fn read_head(reader: &mut impl BufRead) -> io::Result<Head> {
         }
         if let Some((name, value)) = text.split_once(':') {
             let value = value.trim();
+            head.headers.push((name.trim().to_owned(), value.to_owned()));
             if name.eq_ignore_ascii_case("transfer-encoding") {
                 head.chunked = value.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"));
             } else if name.eq_ignore_ascii_case("content-length") {
@@ -445,7 +459,17 @@ pub fn request_full(
     if out.len() as u64 > MAX_BODY_BYTES {
         return Err(invalid("HTTP response is too large"));
     }
-    Ok(HttpResponse { status: head.status, body: out })
+    Ok(HttpResponse { status: head.status, body: out, headers: head.headers })
+}
+
+/// A `HEAD` request: the status and headers only. The body, which a HEAD reply may announce but does not
+/// send, is never read.
+fn head_request(port: u16, path: &str, timeout: Duration) -> io::Result<HttpResponse> {
+    let mut stream = connect(port, timeout)?;
+    write_request(&mut stream, port, "HEAD", path, &[], None)?;
+    let mut reader = BufReader::new(stream);
+    let head = read_head(&mut reader)?;
+    Ok(HttpResponse { status: head.status, body: Vec::new(), headers: head.headers })
 }
 
 /// `POST path` with a JSON body; returns the reply without judging its status.
@@ -1127,7 +1151,11 @@ pub fn create_body(spec: &ContainerSpec) -> serde_json::Value {
             mount
         })
         .collect();
-    mounts.extend(spec.binds.iter().map(|(source, target)| json!({"Type": "bind", "Source": source, "Target": target})));
+    // CreateMountpoint: the engine makes a missing host folder, as `-v` does. Without it a mount whose source
+    // is absent fails the create (the dock's /srv/myvm is such a folder on a fresh engine).
+    mounts.extend(spec.binds.iter().map(|(source, target)| {
+        json!({"Type": "bind", "Source": source, "Target": target, "BindOptions": {"CreateMountpoint": true}})
+    }));
 
     let mut host_config = json!({"PortBindings": bindings, "Mounts": mounts});
     if !spec.binds_ro.is_empty() {
@@ -1439,17 +1467,117 @@ pub fn container_changes(port: u16, id: &str) -> Result<Vec<Change>, String> {
     parse_changes(&resp.body)
 }
 
-/// Split a non-TTY log stream into its payload bytes (stdout and stderr, in arrival order).
+/// Header of a `HEAD /containers/{id}/archive` reply: the path's stat, as base64 of a JSON object.
+const PATH_STAT_HEADER: &str = "X-Docker-Container-Path-Stat";
+/// Go's `os.FileMode` bits, as the engine reports them in a path stat: directory and symbolic link.
+const GO_MODE_DIR: u32 = 1 << 31;
+const GO_MODE_SYMLINK: u32 = 1 << 27;
+
+/// What a path is inside a container, from `HEAD /containers/{id}/archive?path=`. The path is not followed when
+/// it is a symbolic link: the link itself is described.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathStat {
+    /// The base name of the path.
+    pub name: String,
+    pub size: u64,
+    /// Permission bits only (`0o777` at most).
+    pub mode: u32,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    /// Where the link points, as the link holds it. Empty unless `is_symlink`.
+    pub link_target: String,
+}
+
+#[derive(Deserialize)]
+struct PathStatJson {
+    #[serde(rename = "name", default)]
+    name: String,
+    #[serde(rename = "size", default)]
+    size: u64,
+    #[serde(rename = "mode", default)]
+    mode: u32,
+    #[serde(rename = "linkTarget", default)]
+    link_target: String,
+}
+
+/// The stat of `path` in container `id`, from `HEAD /containers/{id}/archive?path=`. Works on a stopped
+/// container. `Ok(None)` when the engine answers 404, which it does for a missing path and for a missing
+/// container alike.
+pub fn stat_path(port: u16, id: &str, path: &str) -> Result<Option<PathStat>, String> {
+    if !valid_container_ref(id) {
+        return Err(format!("'{id}' is not a container id"));
+    }
+    let target = format!("/containers/{id}/archive?path={}", encode_query(path));
+    let resp = head_request(port, &target, REQUEST_TIMEOUT).map_err(|e| format!("HEAD {target}: {e}"))?;
+    if resp.status == 404 {
+        return Ok(None);
+    }
+    if !(200..300).contains(&resp.status) {
+        return Err(error_message(resp.status, &resp.body));
+    }
+    let encoded = resp.header(PATH_STAT_HEADER).ok_or_else(|| "the engine sent no path stat".to_owned())?;
+    let json = decode_base64(encoded)?;
+    let stat: PathStatJson = serde_json::from_slice(&json).map_err(|e| format!("path stat JSON: {e}"))?;
+    Ok(Some(PathStat {
+        name: stat.name,
+        size: stat.size,
+        mode: stat.mode & 0o777,
+        is_dir: stat.mode & GO_MODE_DIR != 0,
+        is_symlink: stat.mode & GO_MODE_SYMLINK != 0,
+        link_target: stat.link_target,
+    }))
+}
+
+/// The tar archive of `path` in container `id`, from `GET /containers/{id}/archive?path=`: one entry for a
+/// file, or the directory and what is under it. Works on a stopped container. The reply is capped at 8 MiB.
+pub fn get_archive(port: u16, id: &str, path: &str) -> Result<Vec<u8>, String> {
+    if !valid_container_ref(id) {
+        return Err(format!("'{id}' is not a container id"));
+    }
+    let target = format!("/containers/{id}/archive?path={}", encode_query(path));
+    let resp = request_full(port, "GET", &target, &[], None, CONTAINER_ACTION_TIMEOUT)
+        .map_err(|e| format!("GET {target}: {e}"))?;
+    if !(200..300).contains(&resp.status) {
+        return Err(error_message(resp.status, &resp.body));
+    }
+    Ok(resp.body)
+}
+
+/// Unpack the tar archive `tar` into directory `dir` of container `id`, from `PUT /containers/{id}/archive?path=`.
+/// The directory must exist. Works on a stopped container. Files take the owner the archive gives them (root).
+pub fn put_archive(port: u16, id: &str, dir: &str, tar: &[u8]) -> Result<(), String> {
+    if !valid_container_ref(id) {
+        return Err(format!("'{id}' is not a container id"));
+    }
+    let target = format!("/containers/{id}/archive?path={}", encode_query(dir));
+    let resp = request_full(
+        port,
+        "PUT",
+        &target,
+        &[("Content-Type", "application/x-tar")],
+        Some(tar),
+        CONTAINER_ACTION_TIMEOUT,
+    )
+    .map_err(|e| format!("PUT {target}: {e}"))?;
+    if (200..300).contains(&resp.status) {
+        Ok(())
+    } else {
+        Err(error_message(resp.status, &resp.body))
+    }
+}
+
+/// The frames of a non-TTY stream as `(stream, payload)`: stream 1 is stdout and 2 is stderr.
 ///
-/// Each frame is an 8-byte header `[stream, 0, 0, 0, size as big-endian u32]` followed by `size`
-/// bytes. A truncated payload keeps what arrived, and a truncated header at the very end is dropped.
-/// Data that does not start with a frame header is passed through unchanged.
-pub fn demux_frames(mut data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
+/// Each frame is an 8-byte header `[stream, 0, 0, 0, size as big-endian u32]` followed by `size` bytes. A
+/// truncated payload keeps what arrived, and a truncated header at the very end is dropped. Data that does
+/// not start with a frame header is one stdout frame.
+fn split_frames(mut data: &[u8]) -> Vec<(u8, &[u8])> {
+    let mut frames = Vec::new();
     while !data.is_empty() {
-        let looks_framed = matches!(data[0], 0..=2) && data.iter().skip(1).take(3).all(|&b| b == 0);
+        let stream = data[0];
+        let looks_framed = matches!(stream, 0..=2) && data.iter().skip(1).take(3).all(|&b| b == 0);
         if !looks_framed {
-            out.extend_from_slice(data);
+            frames.push((1, data));
             break;
         }
         if data.len() < 8 {
@@ -1458,10 +1586,31 @@ pub fn demux_frames(mut data: &[u8]) -> Vec<u8> {
         let size = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
         data = &data[8..];
         let take = size.min(data.len());
-        out.extend_from_slice(&data[..take]);
+        frames.push((stream, &data[..take]));
         data = &data[take..];
     }
-    out
+    frames
+}
+
+/// Split a non-TTY log stream into its payload bytes (stdout and stderr, in arrival order). See
+/// [`split_frames`] for the framing. Data without a frame header passes through unchanged.
+pub fn demux_frames(data: &[u8]) -> Vec<u8> {
+    split_frames(data).into_iter().flat_map(|(_, payload)| payload.iter().copied()).collect()
+}
+
+/// Split a non-TTY exec or log stream into stdout and stderr, each in arrival order. Stream 0 (stdin) is
+/// not expected in output and is counted as stdout.
+pub fn demux_streams(data: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    for (stream, payload) in split_frames(data) {
+        if stream == 2 {
+            stderr.extend_from_slice(payload);
+        } else {
+            stdout.extend_from_slice(payload);
+        }
+    }
+    (stdout, stderr)
 }
 
 /// The last `tail` lines of a container's output (`0` means all of it), with optional timestamps.
@@ -1615,6 +1764,96 @@ pub fn exec_resize(port: u16, exec_id: &str, rows: u16, cols: u16) -> Result<(),
     }
 }
 
+/// What a command printed, split by stream, and its exit code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecOutput {
+    pub exit_code: i64,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Most output (stdout and stderr together) that [`exec_capture`] keeps. A command that prints more fails.
+pub const EXEC_OUTPUT_MAX: usize = 1 << 20;
+/// Most raw stream bytes [`exec_capture`] reads before giving up. Framing adds 8 bytes to each piece of output.
+const EXEC_RAW_MAX: usize = 16 << 20;
+/// How long [`exec_capture`] waits between asks for the exit code while the command finishes.
+const EXIT_POLL: Duration = Duration::from_millis(50);
+const EXEC_TIMED_OUT: &str = "the command did not finish in time";
+
+/// Run `cmd` in the running container `id`, without a TTY, and wait for it to finish within `timeout`.
+/// Stdout and stderr are captured separately. A container that is not running fails with a message that says
+/// so (the engine answers 409). Output over [`EXEC_OUTPUT_MAX`] fails too.
+pub fn exec_capture(port: u16, id: &str, cmd: &[String], timeout: Duration) -> Result<ExecOutput, String> {
+    if !valid_container_ref(id) {
+        return Err(format!("'{id}' is not a container id"));
+    }
+    let deadline = Instant::now() + timeout;
+    let body = json!({
+        "AttachStdin": false,
+        "AttachStdout": true,
+        "AttachStderr": true,
+        "Tty": false,
+        "Cmd": cmd,
+    });
+    let resp = post_json(port, &format!("/containers/{id}/exec"), &body, REQUEST_TIMEOUT)?;
+    if resp.status == 409 {
+        return Err(format!("container '{id}' is not running"));
+    }
+    if !(200..300).contains(&resp.status) {
+        return Err(error_message(resp.status, &resp.body));
+    }
+    let exec_id =
+        serde_json::from_slice::<IdReply>(&resp.body).map(|r| r.id).map_err(|e| format!("exec JSON: {e}"))?;
+
+    let (mut reader, _writer) = exec_start_hijacked(port, &exec_id, false)?.into_parts();
+    let raw = read_until_closed(&mut reader, deadline)?;
+    let (stdout, stderr) = demux_streams(&raw);
+    if stdout.len() + stderr.len() > EXEC_OUTPUT_MAX {
+        return Err(format!("the command printed more than {EXEC_OUTPUT_MAX} bytes"));
+    }
+    let exit_code = wait_for_exit(port, &exec_id, deadline)?;
+    Ok(ExecOutput { exit_code, stdout, stderr })
+}
+
+/// Read a stream to its end. The engine closes an exec stream when its command exits. Gives up at `deadline`.
+fn read_until_closed(reader: &mut BufReader<TcpStream>, deadline: Instant) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(EXEC_TIMED_OUT.to_owned());
+        }
+        reader.get_ref().set_read_timeout(Some(left)).map_err(|e| format!("exec socket: {e}"))?;
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(out),
+            Ok(n) => {
+                out.extend_from_slice(&chunk[..n]);
+                if out.len() > EXEC_RAW_MAX {
+                    return Err("the command printed too much output".to_owned());
+                }
+            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                return Err(EXEC_TIMED_OUT.to_owned());
+            }
+            Err(e) => return Err(format!("read exec output: {e}")),
+        }
+    }
+}
+
+/// The exit code of exec `exec_id`, polling until it has one or `deadline` passes.
+fn wait_for_exit(port: u16, exec_id: &str, deadline: Instant) -> Result<i64, String> {
+    loop {
+        if let Some(code) = exec_exit_code(port, exec_id)? {
+            return Ok(code);
+        }
+        if Instant::now() >= deadline {
+            return Err(EXEC_TIMED_OUT.to_owned());
+        }
+        std::thread::sleep(EXIT_POLL);
+    }
+}
+
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
@@ -1638,9 +1877,11 @@ pub fn parse_response(buf: &[u8], eof: bool) -> Result<Option<HttpResponse>, Str
     let status = parse_status_line(lines.next().unwrap_or_default())?;
     let mut chunked = false;
     let mut content_length: Option<usize> = None;
+    let mut headers = Vec::new();
     for line in lines {
         let Some((name, value)) = line.split_once(':') else { continue };
         let value = value.trim();
+        headers.push((name.trim().to_owned(), value.to_owned()));
         if name.eq_ignore_ascii_case("transfer-encoding") {
             chunked = value.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"));
         } else if name.eq_ignore_ascii_case("content-length") {
@@ -1650,14 +1891,14 @@ pub fn parse_response(buf: &[u8], eof: bool) -> Result<Option<HttpResponse>, Str
 
     if chunked {
         return match decode_chunked(body)? {
-            Some(bytes) => Ok(Some(HttpResponse { status, body: bytes })),
+            Some(bytes) => Ok(Some(HttpResponse { status, body: bytes, headers })),
             None if eof => Err("truncated chunked body".to_owned()),
             None => Ok(None),
         };
     }
     if let Some(len) = content_length {
         if body.len() >= len {
-            return Ok(Some(HttpResponse { status, body: body[..len].to_vec() }));
+            return Ok(Some(HttpResponse { status, body: body[..len].to_vec(), headers }));
         }
         return if eof {
             Err(format!("body is {} bytes but Content-Length says {len}", body.len()))
@@ -1666,10 +1907,51 @@ pub fn parse_response(buf: &[u8], eof: bool) -> Result<Option<HttpResponse>, Str
         };
     }
     if eof {
-        Ok(Some(HttpResponse { status, body: body.to_vec() }))
+        Ok(Some(HttpResponse { status, body: body.to_vec(), headers }))
     } else {
         Ok(None)
     }
+}
+
+/// Decode standard base64 (RFC 4648). Padding is optional and whitespace is ignored. Any other character is an error.
+fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    let mut data_chars = 0usize;
+    let mut padding = false;
+    for byte in text.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            padding = true;
+            continue;
+        }
+        if padding {
+            return Err("base64 data continues after its padding".to_owned());
+        }
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            other => return Err(format!("bad base64 character '{}'", char::from(other))),
+        };
+        acc = (acc << 6) | u32::from(value);
+        bits += 6;
+        data_chars += 1;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    if data_chars % 4 == 1 {
+        return Err("base64 data is cut short".to_owned());
+    }
+    Ok(out)
 }
 
 fn parse_status_line(line: &str) -> Result<u16, String> {
@@ -1886,16 +2168,19 @@ pub mod tests {
         let (port, seen) = recording_engine(vec![
             ("/containers/web1/start", http("204 No Content", "")),
             ("/containers/web1/stop", http("204 No Content", "")),
+            ("/containers/web1/restart", http("204 No Content", "")),
             ("/containers/web1?force=1", http("204 No Content", "")),
         ]);
         container_action(port, "web1", ContainerAction::Start).unwrap();
         container_action(port, "web1", ContainerAction::Stop).unwrap();
+        container_action(port, "web1", ContainerAction::Restart).unwrap();
         container_action(port, "web1", ContainerAction::Remove).unwrap();
         assert_eq!(
             seen.lock().unwrap().as_slice(),
             [
                 "POST /containers/web1/start HTTP/1.1",
                 "POST /containers/web1/stop HTTP/1.1",
+                "POST /containers/web1/restart HTTP/1.1",
                 "DELETE /containers/web1?force=1 HTTP/1.1",
             ]
         );
@@ -2269,7 +2554,10 @@ pub mod tests {
             binds_ro: vec![("/ro".into(), "/mnt/ro".into())],
             ..Default::default()
         });
-        assert_eq!(mixed["HostConfig"]["Mounts"][0], serde_json::json!({"Type": "bind", "Source": "/rw", "Target": "/mnt/rw"}));
+        assert_eq!(
+            mixed["HostConfig"]["Mounts"][0],
+            serde_json::json!({"Type": "bind", "Source": "/rw", "Target": "/mnt/rw", "BindOptions": {"CreateMountpoint": true}})
+        );
         assert_eq!(mixed["HostConfig"]["Binds"], serde_json::json!(["/ro:/mnt/ro:ro"]));
     }
 
@@ -2713,6 +3001,188 @@ pub mod tests {
         ]);
         assert_eq!(create_volume(port, "data-1", &BTreeMap::new()).unwrap_err(), "Docker said: volume name in use");
         assert!(create_volume(port, "x/y", &labels).unwrap_err().contains("not a valid volume name"));
+    }
+
+    /// Path stats as the engine sends them: base64 of the JSON for a file, a directory and a link.
+    const FILE_STAT: &str = "eyJuYW1lIjoiaG9zdHMiLCJzaXplIjo0MiwibW9kZSI6NDIwLCJtdGltZSI6IjIwMjYtMTItMTlUMDA6MDA6MDBaIiwibGlua1RhcmdldCI6IiJ9";
+    const DIR_STAT: &str = "eyJuYW1lIjoid2ViIiwic2l6ZSI6NDA5NiwibW9kZSI6MjE0NzQ4NDE0MSwibXRpbWUiOiIyMDI2LTEyLTE5VDAwOjAwOjAwWiIsImxpbmtUYXJnZXQiOiIifQ==";
+    const LINK_STAT: &str = "eyJuYW1lIjoibGF0ZXN0Iiwic2l6ZSI6NSwibW9kZSI6MTM0MjE4MjM5LCJtdGltZSI6IjIwMjYtMTItMTlUMDA6MDA6MDBaIiwibGlua1RhcmdldCI6Ii9ldGMvaG9zdHMifQ==";
+
+    #[test]
+    fn response_headers_are_kept_in_order_and_found_without_regard_to_case() {
+        let raw = b"HTTP/1.1 200 OK\r\nX-Thing:  spaced \r\nContent-Length: 2\r\n\r\nok";
+        let resp = parse_response(raw, false).unwrap().unwrap();
+        assert_eq!(resp.headers[0], ("X-Thing".to_owned(), "spaced".to_owned()));
+        assert_eq!(resp.header("x-thing"), Some("spaced"));
+        assert_eq!(resp.header("CONTENT-LENGTH"), Some("2"));
+        assert_eq!(resp.header("missing"), None);
+        assert_eq!(resp.body, b"ok");
+    }
+
+    #[test]
+    fn base64_decodes_the_rfc_vectors_with_or_without_padding() {
+        let vectors = [("", ""), ("Zg==", "f"), ("Zg", "f"), ("Zm8=", "fo"), ("Zm9v", "foo"), ("Zm9vYmFy", "foobar"), ("Zm9v\nYmFy", "foobar")];
+        for (text, bytes) in vectors {
+            assert_eq!(decode_base64(text).unwrap(), bytes.as_bytes(), "{text:?}");
+        }
+        assert!(decode_base64("Zm9v!").unwrap_err().contains("bad base64 character"));
+        assert!(decode_base64("Z").unwrap_err().contains("cut short"));
+        assert!(decode_base64("Zg==Zg").unwrap_err().contains("padding"));
+    }
+
+    /// A HEAD reply carrying a path stat in its header, and no body.
+    fn stat_reply(encoded: &str) -> Vec<u8> {
+        format!("HTTP/1.1 200 OK\r\n{PATH_STAT_HEADER}: {encoded}\r\nContent-Length: 0\r\n\r\n").into_bytes()
+    }
+
+    #[test]
+    fn stat_path_reads_the_path_stat_header_and_maps_the_go_mode_bits() {
+        let (port, seen) = scripted_engine(vec![
+            ("/containers/web/archive?path=%2Fetc%2Fhosts", vec![stat_reply(FILE_STAT)]),
+            ("/containers/web/archive?path=%2Fsrv%2Fweb", vec![stat_reply(DIR_STAT)]),
+            ("/containers/web/archive?path=%2Fetc%2Flatest", vec![stat_reply(LINK_STAT)]),
+        ]);
+        let file = stat_path(port, "web", "/etc/hosts").unwrap().unwrap();
+        assert_eq!(
+            file,
+            PathStat { name: "hosts".into(), size: 42, mode: 0o644, is_dir: false, is_symlink: false, link_target: String::new() }
+        );
+        let dir = stat_path(port, "web", "/srv/web").unwrap().unwrap();
+        assert!(dir.is_dir && !dir.is_symlink);
+        assert_eq!(dir.mode, 0o755);
+        let link = stat_path(port, "web", "/etc/latest").unwrap().unwrap();
+        assert!(link.is_symlink && !link.is_dir);
+        assert_eq!(link.link_target, "/etc/hosts");
+        assert_eq!(link.mode, 0o777);
+        let heads: Vec<String> = seen.lock().unwrap().iter().map(|(h, _)| h.lines().next().unwrap().to_owned()).collect();
+        assert_eq!(heads[0], "HEAD /containers/web/archive?path=%2Fetc%2Fhosts HTTP/1.1");
+    }
+
+    #[test]
+    fn stat_path_is_none_for_a_404_and_an_error_for_other_failures() {
+        let (port, _) = scripted_engine(vec![
+            ("/containers/web/archive?path=%2Fnope", vec![b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()]),
+            ("/containers/web/archive?path=%2Fbusy", vec![b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_vec()]),
+            ("/containers/web/archive?path=%2Fnoheader", vec![http("200 OK", "")]),
+        ]);
+        assert_eq!(stat_path(port, "web", "/nope").unwrap(), None);
+        assert_eq!(stat_path(port, "web", "/busy").unwrap_err(), "Docker answered HTTP 500");
+        assert!(stat_path(port, "web", "/noheader").unwrap_err().contains("no path stat"));
+        assert!(stat_path(port, "../x", "/a").unwrap_err().contains("not a container id"));
+    }
+
+    #[test]
+    fn a_stat_header_that_is_not_base64_is_an_error() {
+        let reply = format!("HTTP/1.1 200 OK\r\n{PATH_STAT_HEADER}: !!\r\nContent-Length: 0\r\n\r\n").into_bytes();
+        let (port, _) = scripted_engine(vec![("/containers/web/archive?path=%2Fx", vec![reply])]);
+        assert!(stat_path(port, "web", "/x").unwrap_err().contains("bad base64"));
+    }
+
+    #[test]
+    fn get_archive_returns_the_tar_bytes_and_put_archive_sends_them_unchanged() {
+        let mut builder = crate::tar::TarBuilder::new();
+        builder.add_file("hosts", 0o644, b"127.0.0.1 localhost\n").unwrap();
+        let archive = builder.finish();
+        let mut reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n", archive.len())
+            .into_bytes();
+        reply.extend_from_slice(&archive);
+        let (port, seen) = scripted_engine(vec![
+            ("/containers/web/archive?path=%2Fetc%2Fhosts", vec![reply]),
+            ("/containers/web/archive?path=%2Fsrv%2Fmyvm", vec![http("200 OK", "")]),
+            ("/containers/web/archive?path=%2Fnone", vec![http("404 Not Found", r#"{"message":"no such directory"}"#)]),
+        ]);
+        assert_eq!(get_archive(port, "web", "/etc/hosts").unwrap(), archive);
+        put_archive(port, "web", "/srv/myvm", &archive).unwrap();
+        assert_eq!(put_archive(port, "web", "/none", &archive).unwrap_err(), "Docker said: no such directory");
+        let recorded = seen.lock().unwrap().clone();
+        let (head, body) = &recorded[1];
+        assert!(head.starts_with("PUT /containers/web/archive?path=%2Fsrv%2Fmyvm HTTP/1.1"), "{head}");
+        assert!(head.to_ascii_lowercase().contains("content-type: application/x-tar"), "{head}");
+        assert_eq!(body, &archive, "the tar goes out unchanged");
+    }
+
+    /// A framed exec or log stream: `(stream, payload)` pairs with their 8-byte headers.
+    fn framed(parts: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (stream, payload) in parts {
+            out.extend_from_slice(&[*stream, 0, 0, 0]);
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(payload);
+        }
+        out
+    }
+
+    /// The 101 reply that starts an exec stream, followed by `body`.
+    fn upgraded(body: &[u8]) -> Vec<u8> {
+        let mut reply = b"HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n".to_vec();
+        reply.extend_from_slice(body);
+        reply
+    }
+
+    #[test]
+    fn exec_capture_splits_stdout_from_stderr_and_reads_the_exit_code() {
+        let stream = framed(&[(1, b"hello\n"), (2, b"warn\n"), (1, b"bye\n")]);
+        let (port, seen) = scripted_engine(vec![
+            ("/containers/web/exec", vec![http("201 Created", r#"{"Id":"e1"}"#)]),
+            ("/exec/e1/start", vec![upgraded(&stream)]),
+            ("/exec/e1/json", vec![http("200 OK", r#"{"Running":false,"ExitCode":3}"#)]),
+        ]);
+        let out = exec_capture(port, "web", &["ls".to_owned(), "/x".to_owned()], REQUEST_TIMEOUT).unwrap();
+        assert_eq!(out, ExecOutput { exit_code: 3, stdout: b"hello\nbye\n".to_vec(), stderr: b"warn\n".to_vec() });
+        let recorded = seen.lock().unwrap().clone();
+        let create: serde_json::Value = serde_json::from_slice(&recorded[0].1).unwrap();
+        assert_eq!(
+            create,
+            serde_json::json!({"AttachStdin": false, "AttachStdout": true, "AttachStderr": true, "Tty": false, "Cmd": ["ls", "/x"]})
+        );
+        assert!(recorded[1].0.starts_with("POST /exec/e1/start HTTP/1.1"), "{}", recorded[1].0);
+    }
+
+    #[test]
+    fn exec_capture_reports_a_stopped_container_as_not_running() {
+        let (port, _) = scripted_engine(vec![(
+            "/containers/web/exec",
+            vec![http("409 Conflict", r#"{"message":"Container web is not running"}"#)],
+        )]);
+        let err = exec_capture(port, "web", &["ls".to_owned()], REQUEST_TIMEOUT).unwrap_err();
+        assert_eq!(err, "container 'web' is not running");
+    }
+
+    #[test]
+    fn exec_capture_refuses_output_over_the_cap() {
+        let big = vec![b'x'; EXEC_OUTPUT_MAX + 1];
+        let stream = framed(&[(1, &big)]);
+        let (port, _) = scripted_engine(vec![
+            ("/containers/web/exec", vec![http("201 Created", r#"{"Id":"e2"}"#)]),
+            ("/exec/e2/start", vec![upgraded(&stream)]),
+        ]);
+        let err = exec_capture(port, "web", &["cat".to_owned()], REQUEST_TIMEOUT).unwrap_err();
+        assert!(err.contains("more than"), "{err}");
+    }
+
+    #[test]
+    fn a_stream_that_never_closes_times_out_at_the_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.write_all(&upgraded(b"partial"));
+            std::thread::sleep(Duration::from_secs(3));
+        });
+        let mut reader = BufReader::new(TcpStream::connect(("127.0.0.1", port)).unwrap());
+        let err = read_until_closed(&mut reader, Instant::now() + Duration::from_millis(200)).unwrap_err();
+        assert_eq!(err, EXEC_TIMED_OUT);
+    }
+
+    #[test]
+    fn demux_streams_keeps_stdout_and_stderr_apart_and_keeps_cut_payloads() {
+        let data = framed(&[(1, b"out1"), (2, b"err1"), (1, b"out2")]);
+        assert_eq!(demux_streams(&data), (b"out1out2".to_vec(), b"err1".to_vec()));
+        let mut cut = framed(&[(2, b"hello")]);
+        cut.truncate(8 + 2);
+        assert_eq!(demux_streams(&cut), (vec![], b"he".to_vec()));
+        assert_eq!(demux_streams(b"raw"), (b"raw".to_vec(), vec![]), "no frame header: stdout");
+        assert_eq!(demux_frames(&framed(&[(1, b"a"), (2, b"b")])), b"ab".to_vec());
     }
 
     #[test]

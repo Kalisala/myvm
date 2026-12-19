@@ -9,6 +9,7 @@
 
 pub mod container_editor;
 pub mod docker_apps_ui;
+pub mod file_editor;
 pub mod host;
 pub mod i18n;
 pub mod icons;

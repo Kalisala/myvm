@@ -10,6 +10,8 @@ pub const DEFAULT_DISK_BYTES: u64 = 32 << 30;
 pub const DEFAULT_RAM_MIB: u64 = 4096;
 pub const DEFAULT_VCPUS: u32 = 2;
 pub const DEFAULT_API_PORT: u16 = 2375;
+/// The in-desktop Docker manager's container (doc section 3.9). It is shared by the dock and the file tools.
+pub const DOCK_CONTAINER: &str = "myvm-dock";
 
 /// One step of setup, in order. The manager's stepper shows these four.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

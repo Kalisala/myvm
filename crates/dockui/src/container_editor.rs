@@ -6,11 +6,11 @@
 use eframe::egui::{self, RichText, TextEdit};
 
 use dockerkit::api::Proto;
-use dockerkit::edit::{FormField, PortRow, RestartChoice, VolumeKind, VolumeRow};
+use dockerkit::edit::{DiffItem, FormField, PortRow, RestartChoice, VolumeKind, VolumeRow, is_config_bind};
 use dockerkit::editor_state::{self, ApplyJob, EditorState, Failure, LoadedData, Phase};
 use dockerkit::recreate::{RecreateError, RecreateOutcome, RecreateStep};
 
-use crate::docker_apps_ui::{Task, accent_button};
+use crate::docker_apps_ui::{AppsRequest, Task, accent_button};
 use crate::i18n::{self, Locale};
 use crate::icons::{self, Icon};
 use crate::theme;
@@ -57,7 +57,7 @@ fn spawn_apply(
 // ----- the window --------------------------------------------------------------------------------
 
 /// The tabs of the form.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum EditorTab {
     #[default]
     General,
@@ -81,6 +81,11 @@ pub struct ContainerEditor {
     paste: Option<String>,
     /// Whether the window stays open. Cancel, Close and the window's own close button clear it.
     open: bool,
+    /// Config-file binds (source, target, read-only) waiting to be added to the form. They wait while the form is
+    /// loading and while it is applying or done (see [`ContainerEditor::apply_pending_binds`]).
+    pending_binds: Vec<(String, String, bool)>,
+    /// Requests for the other windows, taken by the Docker panel through [`ContainerEditor::take_requests`].
+    outbox: Vec<AppsRequest>,
 }
 
 impl ContainerEditor {
@@ -97,6 +102,8 @@ impl ContainerEditor {
             show_values: false,
             paste: None,
             open: true,
+            pending_binds: Vec::new(),
+            outbox: Vec::new(),
         }
     }
 
@@ -113,8 +120,35 @@ impl ContainerEditor {
         self.open = true;
     }
 
+    /// Add a config-file bind to the form, as the file editor's "Keep as config file" asks for. The bind is added now
+    /// when the form is open for editing (leaving the review step first), and as soon as it is open otherwise.
+    pub fn config_bind(&mut self, source: String, target: String, read_only: bool) {
+        if matches!(self.state.phase(), Phase::Confirming) {
+            self.state.back();
+        }
+        self.pending_binds.push((source, target, read_only));
+        self.apply_pending_binds();
+    }
+
+    /// The requests this window made (to open the file editor on a volume, for instance).
+    pub fn take_requests(&mut self) -> Vec<AppsRequest> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    /// Add the waiting config binds when the form is open for editing, and show the Volumes tab where they are.
+    fn apply_pending_binds(&mut self) {
+        if self.pending_binds.is_empty() || !matches!(self.state.phase(), Phase::Editing) {
+            return;
+        }
+        for (source, target, read_only) in std::mem::take(&mut self.pending_binds) {
+            self.state.apply_config_bind(&source, &target, read_only);
+        }
+        self.tab = EditorTab::Volumes;
+    }
+
     /// Collect the finished load and the finished apply, once per frame.
     pub fn poll(&mut self, ctx: &egui::Context) {
+        self.apply_pending_binds();
         if let Some(mut task) = self.load.take() {
             let (_, done) = task.drain();
             match done {
@@ -523,13 +557,14 @@ impl ContainerEditor {
         ui.add_space(4.0);
         let known = self.state.volume_names();
         let rows = self.state.form().volumes.clone();
-        egui::Grid::new(("myvm-editor-volumes", self.id.as_str())).num_columns(6).spacing([8.0, 6.0]).striped(true).show(
+        egui::Grid::new(("myvm-editor-volumes", self.id.as_str())).num_columns(7).spacing([8.0, 6.0]).striped(true).show(
             ui,
             |ui| {
                 if !rows.is_empty() {
                     ui.strong(l.pick("Kind", "種類"));
                     ui.strong(l.pick("Source", "來源"));
                     ui.strong(l.pick("Container path", "容器內路徑"));
+                    ui.label("");
                     ui.label("");
                     ui.label("");
                     ui.label("");
@@ -619,6 +654,15 @@ impl ContainerEditor {
             self.state.remove_volume(index);
         }
         problem_cell(ui, l, &self.state, &FormField::Volume(index));
+        // Open browses the mount in the file editor. A target that is not an absolute path has nothing to browse.
+        let can_open = row.target.starts_with('/');
+        if ui.add_enabled(can_open, egui::Button::new(l.pick("Open", "開啟"))).clicked() {
+            self.outbox.push(AppsRequest::OpenFiles {
+                container: self.id.clone(),
+                name: self.state.name().to_owned(),
+                path: Some(row.target.clone()),
+            });
+        }
     }
 
     // ----- confirm, apply, done --------------------------------------------------------------------
@@ -638,10 +682,14 @@ impl ContainerEditor {
             ui.add_space(4.0);
             ui.colored_label(pal.red, i18n::loss_warning_text(l, &warning));
         }
+        let items = self.state.diff_items();
+        if items.iter().any(|item| matches!(item, DiffItem::VolumeAdded(volume) if is_config_bind(volume))) {
+            ui.add_space(4.0);
+            ui.label(RichText::new(i18n::config_bind_hint(l)).color(pal.secondary));
+        }
         ui.separator();
         let height = (ui.available_height() - 44.0).max(80.0);
         egui::ScrollArea::vertical().max_height(height).auto_shrink([false, false]).show(ui, |ui| {
-            let items = self.state.diff_items();
             if items.is_empty() {
                 ui.label(l.pick("No changes.", "沒有變更。"));
             }
@@ -658,6 +706,13 @@ impl ContainerEditor {
             }
             if ui.button(l.pick("Back", "返回")).clicked() {
                 self.state.back();
+            }
+            if self.state.changes().is_some_and(|count| count > 0) && ui.button(l.pick("Browse files", "瀏覽檔案")).clicked() {
+                self.outbox.push(AppsRequest::OpenFiles {
+                    container: self.id.clone(),
+                    name: self.state.name().to_owned(),
+                    path: None,
+                });
             }
         });
     }
@@ -878,7 +933,19 @@ mod tests {
         if let Some(data) = data {
             state.loaded(Ok(data));
         }
-        ContainerEditor { id: OWN.to_owned(), port: 1, state, load: None, apply: None, tab: EditorTab::General, show_values: false, paste: None, open: true }
+        ContainerEditor {
+            id: OWN.to_owned(),
+            port: 1,
+            state,
+            load: None,
+            apply: None,
+            tab: EditorTab::General,
+            show_values: false,
+            paste: None,
+            open: true,
+            pending_binds: Vec::new(),
+            outbox: Vec::new(),
+        }
     }
 
     /// Draw the window once in `ctx`. Used to check that every screen renders in every locale and theme.
@@ -966,5 +1033,46 @@ mod tests {
         editor.open = false;
         let _ = ctx.run(egui::RawInput::default(), |ctx| editor.show(ctx));
         assert!(editor.is_open(), "an apply in progress keeps the window open");
+    }
+
+    #[test]
+    fn a_config_bind_waits_for_the_form_and_then_shows_on_the_review() {
+        let ctx = egui::Context::default();
+        let mut editor = window(false, None);
+        editor.config_bind("/srv/myvm/web/nginx.conf".to_owned(), "/etc/nginx/nginx.conf".to_owned(), false);
+        assert_eq!(editor.pending_binds.len(), 1, "the form is still loading, so the bind waits");
+
+        editor.state.loaded(Ok(loaded()));
+        editor.apply_pending_binds();
+        assert!(editor.pending_binds.is_empty());
+        assert_eq!(editor.tab, EditorTab::Volumes);
+        assert!(editor.state.diff_items().iter().any(|item| {
+            matches!(item, DiffItem::VolumeAdded(volume) if volume.source == "/srv/myvm/web/nginx.conf")
+        }));
+
+        // The review shows the config-file hint and the Browse files button.
+        editor.state.request_apply();
+        assert_eq!(editor.state.phase(), &Phase::Confirming);
+        draw(&ctx, &mut editor);
+        assert!(editor.take_requests().is_empty(), "drawing the review asks for nothing by itself");
+
+        // A bind that arrives while the review is open goes back to the form, and then onto the review again.
+        editor.config_bind("/srv/myvm/web/data.conf".to_owned(), "/data".to_owned(), true);
+        assert_eq!(editor.state.phase(), &Phase::Editing);
+        assert!(editor.pending_binds.is_empty());
+    }
+
+    #[test]
+    fn the_open_and_browse_buttons_name_the_container_and_the_path() {
+        let mut editor = window(false, Some(loaded()));
+        editor.outbox.push(AppsRequest::OpenFiles {
+            container: OWN.to_owned(),
+            name: "web".to_owned(),
+            path: Some("/data".to_owned()),
+        });
+        let requests = editor.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(matches!(&requests[0], AppsRequest::OpenFiles { path: Some(path), .. } if path == "/data"));
+        assert!(editor.take_requests().is_empty(), "requests are taken once");
     }
 }

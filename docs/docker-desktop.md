@@ -749,3 +749,118 @@ Known limits: the form shows only the variables a container sets itself (the ima
 anonymous volumes are not re-attached (they stay behind as dangling volumes); taken host ports come from
 running containers only (a clash on a stopped one is caught by the rollback); the window cannot reorder
 rows; engine error text is English. Commit-before-recreate arrives with slice C.
+
+## 16. Phase 2b slice B1 results (2026-12-19): files engine for container file editing
+
+Delivered (engine only, no UI): `dockerkit::tar` reads USTAR, pax and GNU archives (long names, base-256
+sizes, checksum checks, and path cleaning that rejects absolute paths, `..`, backslashes, drive prefixes
+and NUL) and writes names longer than 100 bytes through the prefix field, plus directories and symlinks.
+`dockerkit::api` gains `stat_path` (a HEAD request whose base64 `X-Docker-Container-Path-Stat` header
+is decoded), `get_archive`, `put_archive`, `exec_capture` (stdout and stderr demultiplexed, output capped
+at 1 MiB) and a case-insensitive response header accessor. The new `dockerkit::files` module has a
+`FileEngine` trait with a `Live` implementation and an in-memory `Fake` for tests; it validates paths
+inside a container, reads and writes text while keeping line endings and the final newline, lists
+directories, follows symlinks, detects where a file persists (volume, bind or layer) and exports a file
+from a container into the dock's `/srv/myvm`. `FileSession` is the editor state machine, with typed
+problem kinds. `edit::add_config_bind` adds a config-file bind to a container form. `dock.rs` binds
+`/srv/myvm` read-write into the dock (`SRV_MYVM`), and `dock_needs_recreate` recreates a running dock
+that lacks that mount. `DOCK_CONTAINER` moved into dockerkit's `common` module.
+
+Checked: unit tests only. `cargo clippy --workspace --all-targets -- -D warnings` is clean, and
+`cargo test --workspace` gives 929 passed, 0 failed, 6 ignored (837 passed before this slice). No live
+test was added, and no engine was started or stopped and no container was touched.
+
+Not verified live: the exec stream closing behaviour, `CreateMountpoint` creating a missing host folder
+for a bind, the export into the dock's `/srv/myvm`, and the archive endpoints on the real engine.
+
+Decisions and limits: `create_body` sets `BindOptions.CreateMountpoint` on every read-write bind, so
+docker.sock-style binds are affected too. `unpack` returns only the entries it keeps; hard links, devices
+and FIFOs are dropped without a count. Exceeding the exec output cap is an error, not truncation. Saved
+files are owned by root (archive uid 0), and saves have no conflict detection (the last write wins). The
+engine returns 404 for both a missing container and a missing path, so `stat_path` reports both as
+`None`. `list_dir` refuses symlinks instead of following them. A backup name for a config file keeps its
+extension (`nginx-2.conf`). A running dock without the `/srv/myvm` mount still shows as Running in the
+status until `ensure_dock` recreates it.
+
+## 17. Phase 2b slice B2 results (2026-12-19): file editor window and keep as config file
+
+Delivered: `dockerkit::file_editor_state`, a pure state module around the B1 `FileSession` (places, the
+container's context, folder listing, new-file step, symbolic-link follow, and the config-file copy). The
+engine additions are `FileError::AlreadyExists`, `files::covering_mount`, `files::encoded_len` and
+`files::export_new_config`, which refuses to overwrite a file already at the destination on the dock.
+`edit::is_config_bind` and `EditorState::apply_config_bind` add a config-file bind to a container form,
+and `ContainerAction::Restart` restarts a container after a save. The window itself is
+`dockui::file_editor` (`file_editor.rs`), shared by the Windows manager and the dock.
+
+Entry points: a Files button on every container row (also for a stopped container, where listing waits
+for a running one but a typed path still opens), an Open button on each volume row of the container
+editor's Volumes tab, and Browse files on its review screen when there are changes.
+
+The window has a path bar (Enter or Open: a folder browses, a file opens), a Places list (each mount, the
+working directory, `/etc`, `/`), a folder listing with `..`, and a monospace text editor that scrolls both
+ways. Save, Save and restart (running containers only), Revert and Close are at the bottom; Ctrl+S saves
+while the text has focus. Unsaved edits ask before the window leaves the file, reloads or closes. A missing
+file opens locked behind "Create this file"; a symbolic link offers "Follow the link". A file on a read-only
+volume or read-only bind is shown read-only and cannot be typed in.
+
+Keep as config file copies the file to `/srv/myvm/<container>/<file name>` on the dock, with a number before
+the extension when another container already binds that name. The copy is refused when the file is in a
+named volume, is already under `/srv/myvm`, has unsaved edits, when the dock is stopped or lacks the
+`/srv/myvm` mount, or when the container name cannot name a folder. After a successful copy the file editor
+asks the container editor to add a bind from that copy to the same path. The bind is applied on the review
+step, which shows a hint that the file now lives in `/srv/myvm`. The file editor never changes the
+container itself.
+
+Strings: every visible string is in en-US and zh-TW. Typed errors and labels come from `dockui::i18n`
+(`file_error_text`, `path_problem_text`, `file_problem_text`, `open_error_text`, `config_block_text`,
+`config_path_problem_text`, `persistence_label`, `save_status_text`, `file_stats_text`, `place_label`,
+`config_copy_intro`, `config_bind_hint`, `file_read_only_text`). Engine messages pass through unchanged. The
+window's buttons and short labels use inline `pick`, as the container editor does. A config bind in a diff
+reads "Config file /srv/myvm/… -> /etc/… added" (zh-TW: 已新增設定檔).
+
+Checked: unit tests only. `cargo clippy --workspace --all-targets -- -D warnings` is clean. `cargo test
+--workspace` gives 979 passed, 0 failed, 7 ignored (929 passed, 0 failed, 7 ignored before this slice). The
+window draws in both locales and both themes in every state the tests reach: no file, read-only, editing,
+new file, listing, symbolic link, config dialog, and the unsaved-changes question. No live test was added,
+no engine was started or stopped, and no container was touched.
+
+Not verified live: reading and writing through the archive endpoints from the window, the restart after a
+save, the folder listing, following a link, the copy into the dock's `/srv/myvm`, and the bind that the
+container editor applies. These need the live check.
+
+Decisions and deviations from the brief:
+- `ContainerAction::Restart` (`POST /containers/{id}/restart`) was added; the brief assumed it existed. Both
+  hosts have its done message.
+- `AppsRequest::OpenFiles` and `AppsRequest::ConfigBind` carry the container name, since the windows are titled
+  by it and the container editor is opened by it. `ConfigBind` also carries `read_only`, which the file editor
+  always sets to false.
+- A read-only volume blocks editing as well as a read-only bind (both are found through `covering_mount`).
+- A config bind waits while the container editor is loading or editing. If that window is applying or done,
+  the bind waits for the next time the form is editing; if the window is closed first, the bind is dropped.
+  This is a limit of this slice.
+- `export_new_config` refuses to overwrite a leftover file on the dock, so a copy never replaces an unbound
+  file silently.
+- No line-wrap toggle: long lines scroll sideways.
+### 17.1 Slice B live results (2026-12-19)
+
+Run on the real engine (Docker 29.10.2) after a release build and a rebuilt dock image (`myvm/dock:863961b728c5`).
+
+- `crates/dockerkit/tests/live_files.rs` (ignored test, `rtest-files*` containers) passed: read, edit with the mode kept,
+  create with parents, error variants, `list_dir`, `persistence_of` on real inspect output, and `export_to_srv`.
+- `ensure_dock` recreated a running dock that lacked the `/srv/myvm` bind; `CreateMountpoint` made the missing folder.
+- By mouse in the dock window on a throwaway nginx container: Files opened the window with the Places list and the folder
+  listing; typing `/etc/nginx/conf.d/default.conf` loaded it (45 lines, UTF-8, LF); the badge said "Container layer: lost
+  when the container is recreated…"; typing marked the title dirty and enabled Revert and Save and restart, and disabled
+  "Keep as config file…"; Save wrote the file (`grep` in the container saw the edit, the result line said "Saved.").
+- "Keep as config file…" proposed `/srv/myvm/rtest-files/default.conf`; Copy put the file in the dock's `/srv/myvm` (on the
+  engine's filesystem) and opened the container editor on the Volumes tab with the new bind row. The review screen said
+  "Config file /srv/myvm/rtest-files/default.conf -> /etc/nginx/conf.d/default.conf added", the "14 files will be lost"
+  warning, and the hint. Recreate gave a container whose only mount is that bind and whose file still held the edit.
+- Fixed after the check: saved files had mtime 1970 (the tar writer's default); `write_file` and `export_to_srv` now stamp
+  the current time.
+- Seen, not fixed: the dock cannot delete the root-owned files it exports (it runs unprivileged), so cleanup needs a
+  throwaway container (`docker run --rm -v /srv/myvm:/s alpine rm -rf /s/<name>`); a future "forget config file" action must
+  use the archive API or a helper container. The dock window opened partly off-screen after an engine restart at a 125 %
+  host scale (guest 1600x1000 shown in a 1280x800 logical window); phase 3 (window placement and DPI) covers it.
+- Test harness note: at 125 % host scaling, injected client coordinates map to guest pixels at 1.25x, and `PrintWindow`
+  only captures the top-left logical area; use `grim` inside the desktop container and `docker cp` for a full screenshot.
