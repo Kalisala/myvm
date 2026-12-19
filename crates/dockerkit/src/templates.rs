@@ -14,7 +14,7 @@ use std::net::TcpListener;
 
 use crate::api::{self, ContainerSpec, ImageInfo, PortMap, Proto};
 use crate::appimage::{gui_dockerfile, gui_image_tag};
-use crate::desktop_access::apply_desktop_access;
+use crate::desktop_access::{LABEL_DESKTOP_IME, apply_desktop_access_with};
 use crate::terminal::DESKTOP_CONTAINER;
 
 /// How the UI opens a running app. Static form, for the catalogue.
@@ -528,6 +528,9 @@ pub struct Taken {
     /// The image of the desktop container, which GUI apps are built on. `None` when there is no desktop
     /// container.
     pub desktop_image: Option<String>,
+    /// The desktop container was made with the Chinese input add-on (its [`LABEL_DESKTOP_IME`] label). GUI apps
+    /// then get the input method's variables too.
+    pub desktop_ime: bool,
 }
 
 /// Collect [`Taken`] from the engine's containers.
@@ -536,6 +539,7 @@ pub fn taken_resources(api_port: u16) -> Result<Taken, String> {
     for summary in api::all_containers(api_port)? {
         if summary.names.iter().any(|name| name.trim_start_matches('/') == DESKTOP_CONTAINER) {
             taken.desktop_image = Some(summary.image.clone());
+            taken.desktop_ime = summary.labels.get(LABEL_DESKTOP_IME).is_some_and(|v| v == "1");
         }
         let info = api::inspect_container(api_port, &summary.id)?;
         taken.names.insert(info.name);
@@ -683,10 +687,11 @@ pub fn spec_from_template(t: &AppTemplate, inputs: &BTreeMap<String, String>, ta
         network_mode: None,
         shm_size: None,
         restart_unless_stopped,
+        restart_on_failure: None,
         labels,
     };
     if let Some(x11) = gui_x11 {
-        apply_desktop_access(&mut container, x11);
+        apply_desktop_access_with(&mut container, x11, taken.desktop_ime);
     }
     AppLaunch { container, open, hint, build }
 }
@@ -831,6 +836,7 @@ pub fn custom_spec(image: &str, info: &ImageInfo, taken: &Taken) -> AppLaunch {
         network_mode: None,
         shm_size: None,
         restart_unless_stopped: true,
+        restart_on_failure: None,
         labels,
     };
     AppLaunch { container, open, hint: None, build: None }
@@ -1148,8 +1154,21 @@ mod tests {
     }
 
     #[test]
+    fn a_gui_app_gets_the_input_method_variables_only_when_the_desktop_has_the_add_on() {
+        let desktop = "myvm/desktop:abc123def456";
+        let off = Taken { desktop_image: Some(desktop.to_owned()), ..Default::default() };
+        let on = Taken { desktop_ime: true, ..off.clone() };
+        let env_of = |taken: &Taken| spec_from_template(&FIXTURE, &BTreeMap::new(), taken).container.env;
+        assert!(!env_of(&off).iter().any(|e| e.starts_with("GTK_IM_MODULE")), "no add-on, no variables");
+        let env = env_of(&on);
+        assert!(env.contains(&"GTK_IM_MODULE=fcitx".to_owned()), "{env:?}");
+        assert!(env.contains(&"XMODIFIERS=@im=fcitx".to_owned()), "{env:?}");
+    }
+
+    #[test]
     fn taken_resources_finds_the_desktop_image_from_its_container() {
-        let list = r#"[{"Id":"d1","Names":["/myvm-desktop"],"Image":"myvm/desktop:abc123def456","State":"running"},
+        let list = r#"[{"Id":"d1","Names":["/myvm-desktop"],"Image":"myvm/desktop:abc123def456","State":"running",
+            "Labels":{"io.myvm.desktop.ime":"1"}},
             {"Id":"w1","Names":["/web"],"Image":"nginx:alpine","State":"running"}]"#;
         let inspect = |name: &str, image: &str| {
             format!(r#"{{"Id":"x","Name":"/{name}","State":{{"Status":"running"}},"Config":{{"Image":"{image}","Tty":false}}}}"#)
@@ -1161,10 +1180,13 @@ mod tests {
         ]);
         let taken = taken_resources(port).unwrap();
         assert_eq!(taken.desktop_image.as_deref(), Some("myvm/desktop:abc123def456"));
+        assert!(taken.desktop_ime, "the desktop's label says the add-on is installed");
         assert!(taken.names.contains("myvm-desktop") && taken.names.contains("web"));
 
         let (port, _) = scripted_engine(vec![("/containers/json", vec![http("200 OK", "[]")])]);
-        assert_eq!(taken_resources(port).unwrap().desktop_image, None);
+        let none = taken_resources(port).unwrap();
+        assert_eq!(none.desktop_image, None);
+        assert!(!none.desktop_ime);
     }
 
     #[test]

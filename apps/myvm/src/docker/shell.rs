@@ -11,6 +11,9 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::{env, io};
 
+use dockerkit::terminal::open_terminal_with;
+use machine::vm_config::{TERMINAL_FOOT, VmEntry};
+
 use super::api;
 use super::{DEFAULT_VM_NAME, docker_settings, load_entry};
 use crate::ipc;
@@ -145,6 +148,34 @@ fn myvm_exe() -> io::Result<PathBuf> {
 fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
     env::split_paths(&path).map(|dir| dir.join(name)).find(|candidate| candidate.is_file())
+}
+
+/// The terminal a manager button opens: the Windows console, or `foot` on the desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalChoice {
+    Console,
+    Foot,
+}
+
+/// The terminal for the setting `terminal` (`console` or `foot`), given whether the desktop is on. `foot` runs on
+/// the desktop, so it needs the desktop to be on, and without it the console is used. Any other setting is the
+/// console too.
+pub fn pick_terminal(setting: &str, desktop_on: bool) -> TerminalChoice {
+    if setting == TERMINAL_FOOT && desktop_on { TerminalChoice::Foot } else { TerminalChoice::Console }
+}
+
+/// Open a terminal in `container` for a manager button, honouring the engine's `terminal` setting (see
+/// [`pick_terminal`]). An engine whose settings cannot be read gets the console. The desktop terminal runs the
+/// same `docker exec` as `myvm docker desktop term`, through the engine's API port.
+pub fn open_shell_for_manager(engine: &str, container: &str, cmd: Option<&[String]>, title: &str) -> io::Result<()> {
+    let settings = load_entry(engine).and_then(|entry: VmEntry| docker_settings(&entry)).ok();
+    let choice = settings.as_ref().map_or(TerminalChoice::Console, |s| pick_terminal(&s.terminal, s.desktop));
+    match (choice, settings) {
+        (TerminalChoice::Foot, Some(settings)) => {
+            open_terminal_with(settings.api_port, container, cmd).map_err(io::Error::other)
+        }
+        _ => launch_shell_window(engine, container, cmd, title),
+    }
 }
 
 #[cfg(windows)]
@@ -431,6 +462,17 @@ mod tests {
         assert!(parse_shell_args(&args(&["web", "--cmd", "   "])).is_err());
         assert!(parse_shell_args(&args(&["web", "--bogus"])).is_err());
         assert!(parse_shell_args(&args(&["we/b"])).unwrap_err().contains("not a container"));
+    }
+
+    #[test]
+    fn the_terminal_is_foot_only_when_chosen_and_the_desktop_is_on() {
+        assert_eq!(pick_terminal("foot", true), TerminalChoice::Foot);
+        assert_eq!(pick_terminal("foot", false), TerminalChoice::Console, "no desktop, so the console");
+        assert_eq!(pick_terminal("console", true), TerminalChoice::Console);
+        assert_eq!(pick_terminal("console", false), TerminalChoice::Console);
+        assert_eq!(pick_terminal("", true), TerminalChoice::Console, "an empty setting is the console");
+        assert_eq!(pick_terminal("xterm", true), TerminalChoice::Console, "an unknown setting is the console");
+        assert_eq!(pick_terminal("FOOT", true), TerminalChoice::Console, "the names are exact");
     }
 
     #[test]

@@ -2,20 +2,22 @@
 //! `myvm-desktop`, that every GUI container draws into (doc sections 3.1 and 3.2).
 //!
 //! Everything goes through the Docker Engine API on the engine's TCP port. The desktop image is built
-//! from the three assets in `apps/myvm/assets/desktop`, embedded with `include_str!`, and its tag
-//! carries a hash of them, so changed assets get a new image on the next start. The builders
-//! ([`desktop_context_tar`], [`desktop_spec`], the environment and argv lists) are pure and tested
-//! without a VM. The functions that talk to the engine are thin wrappers around them.
+//! from the assets in `apps/myvm/assets/desktop`, embedded with `include_str!`, and its tag carries a hash
+//! of them and of the Chinese input choice, so changed assets (or the choice) get a new image on the next
+//! start. The builders ([`desktop_context_tar`], [`desktop_spec`], the environment and argv lists) are pure
+//! and tested without a VM. The functions that talk to the engine are thin wrappers around them.
 
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use machine::vm_config::DockerSettings;
 use sha2::{Digest, Sha256};
 
 use super::api::{self, ContainerAction, ContainerSpec, ContainerSummary};
 use super::dock;
+use super::keyboard;
 use super::tar::TarBuilder;
 use super::{DockerProgress, GUEST_API_PORT};
 // The terminal helpers live in dockerkit so the Linux dock can open terminals too; these re-exports
@@ -25,12 +27,14 @@ use dockerkit::terminal::{DESKTOP_CONTAINER, DESKTOP_RUN_DIR};
 // The access recipe of a GUI container lives in dockerkit, where the GUI app runner needs it. These
 // re-exports keep the old paths.
 pub use dockerkit::desktop_access::{RUN_VOLUME, X11_VOLUME, desktop_access};
-use dockerkit::desktop_access::{LABEL_DESKTOP, X11_DIR};
+use dockerkit::desktop_access::{LABEL_DESKTOP, LABEL_DESKTOP_IME, X11_DIR};
 
-/// Repository of the desktop image. The tag is a short hash of the assets.
+/// Repository of the desktop image. The tag is a short hash of the assets and the input choice.
 const DESKTOP_REPO: &str = "myvm/desktop";
 /// Label on the desktop container recording whether its X11 socket directory is shared (`1` or `0`).
 const LABEL_X11: &str = "io.myvm.desktop.x11";
+/// Label on the desktop container recording its keyboard: the layout, and `/` and the variant when there is one.
+const LABEL_KEYBOARD: &str = "io.myvm.desktop.keyboard";
 
 const WAYLAND_READY: &str = "/run/myvm/wl/ready";
 const ENTRY_LOG: &str = "/run/myvm/entry.log";
@@ -43,14 +47,74 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many lines of the entrypoint log a failed start reports.
 const LOG_TAIL_LINES: usize = 20;
 
-/// The three files of the desktop image, embedded at build time.
+/// The engine RAM for a desktop: the desktop and a browser do not fit comfortably in less (phase 3).
+pub const RECOMMENDED_RAM_MIB: u64 = 6144;
+/// The engine RAM without a desktop: the default of `myvm docker create`.
+const PLAIN_RAM_MIB: u64 = 4096;
+/// Size of the Chinese input add-on in the desktop image, in MB, as the card's checkbox says. It is an estimate
+/// (fcitx5, chewing and the CJK fonts); the image's real size was not measured.
+pub const IME_ADDON_MB: u64 = 150;
+
+/// The desktop image's files, embedded at build time. The first three go into the image's root; the labwc
+/// configuration goes to `/etc/xdg/labwc`.
 const DOCKERFILE: &str = include_str!("../../assets/desktop/Dockerfile");
 const ENTRY_SH: &str = include_str!("../../assets/desktop/entry.sh");
 const POLLER_SH: &str = include_str!("../../assets/desktop/poller.sh");
+const DOCK_RULE_SH: &str = include_str!("../../assets/desktop/dock-rule.sh");
+const RC_XML: &str = include_str!("../../assets/desktop/labwc/rc.xml");
+const MENU_XML: &str = include_str!("../../assets/desktop/labwc/menu.xml");
 
-/// The desktop image tag: `myvm/desktop:` and the hash of its assets.
-pub fn desktop_image_tag() -> String {
-    format!("{DESKTOP_REPO}:{}", asset_hash(&[DOCKERFILE, ENTRY_SH, POLLER_SH]))
+/// The desktop's settings that decide its image and its container: what [`ensure_desktop`] compares with the
+/// running container, and what [`desktop_spec`] puts in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopSetup {
+    /// Whether the X11 socket directory is shared with the other containers.
+    pub x11: bool,
+    /// The xkb keyboard layout, already resolved (never `auto`).
+    pub layout: String,
+    /// The xkb variant, or empty for the layout's default.
+    pub variant: String,
+    /// Whether the Chinese input add-on (fcitx5) is in the image.
+    pub ime: bool,
+}
+
+impl DesktopSetup {
+    /// The setup for `settings`, with the keyboard resolved against the Windows keyboard.
+    pub fn from_settings(settings: &DockerSettings) -> Self {
+        Self::with_host_langid(settings, keyboard::host_langid)
+    }
+
+    /// [`DesktopSetup::from_settings`] with the Windows keyboard's LANGID passed in, so the resolution is tested
+    /// without Windows. `host_langid` is called only when the layout setting is `auto`.
+    pub fn with_host_langid(settings: &DockerSettings, host_langid: impl FnOnce() -> u16) -> Self {
+        Self {
+            x11: settings.desktop_x11,
+            layout: keyboard::resolve_layout(&settings.xkb_layout, host_langid),
+            variant: settings.xkb_variant.trim().to_owned(),
+            ime: settings.ime,
+        }
+    }
+}
+
+/// The keyboard label of a container: `layout`, or `layout/variant`.
+fn keyboard_label(layout: &str, variant: &str) -> String {
+    if variant.is_empty() { layout.to_owned() } else { format!("{layout}/{variant}") }
+}
+
+/// The desktop image tag: `myvm/desktop:` and a hash of its files and of the Chinese input choice. The
+/// choice is part of the hash because it changes the image's packages, even though the files do not change.
+pub fn desktop_image_tag(ime: bool) -> String {
+    let choice: &[u8] = if ime { b"ime:1" } else { b"ime:0" };
+    let parts: [&[u8]; 7] = [
+        DOCKERFILE.as_bytes(),
+        ENTRY_SH.as_bytes(),
+        POLLER_SH.as_bytes(),
+        DOCK_RULE_SH.as_bytes(),
+        RC_XML.as_bytes(),
+        MENU_XML.as_bytes(),
+        choice,
+    ];
+    format!("{DESKTOP_REPO}:{}", asset_hash(&parts))
 }
 
 /// The first 12 hex digits of a SHA-256 over `parts`. Each part is preceded by its length, so moving
@@ -65,35 +129,54 @@ pub(super) fn asset_hash<T: AsRef<[u8]>>(parts: &[T]) -> String {
     hasher.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
 
-/// The build context of the desktop image as a tar archive: the Dockerfile and the two scripts it
-/// copies into the image.
+/// The build arguments of the desktop image. `IME` decides whether the Chinese input packages are installed.
+pub fn desktop_build_args(ime: bool) -> [(&'static str, &'static str); 1] {
+    [("IME", if ime { "1" } else { "0" })]
+}
+
+/// The build context of the desktop image as a tar archive: the Dockerfile, the scripts it copies into the
+/// image, and the labwc configuration.
 pub fn desktop_context_tar() -> Result<Vec<u8>, String> {
     let mut tar = TarBuilder::new();
     tar.add_file("Dockerfile", 0o644, DOCKERFILE.as_bytes())?;
     tar.add_file("entry.sh", 0o755, ENTRY_SH.as_bytes())?;
     tar.add_file("poller.sh", 0o755, POLLER_SH.as_bytes())?;
+    tar.add_file("dock-rule.sh", 0o755, DOCK_RULE_SH.as_bytes())?;
+    tar.add_file("rc.xml", 0o644, RC_XML.as_bytes())?;
+    tar.add_file("menu.xml", 0o644, MENU_XML.as_bytes())?;
     Ok(tar.finish())
 }
 
-/// The desktop container's environment. The desktop shares the VM's network, so the engine is on
-/// the loopback at its guest port. `docker` in the image reaches it through `DOCKER_HOST`, because the
-/// image has the CLI but no socket. The host-side port (`--api-port`) does not matter here.
-pub fn desktop_env() -> Vec<String> {
-    vec![format!("DOCKER_HOST=tcp://127.0.0.1:{GUEST_API_PORT}"), "XKB_DEFAULT_LAYOUT=us".to_owned()]
+/// The desktop container's environment. The desktop shares the VM's network, so the engine is on the loopback
+/// at its guest port. `docker` in the image reaches it through `DOCKER_HOST`, because the image has the CLI but
+/// no socket. The keyboard variables are read by the entrypoint and passed to labwc. `MYVM_IME` tells the
+/// entrypoint to start the input method.
+pub fn desktop_env(setup: &DesktopSetup) -> Vec<String> {
+    let mut env = vec![
+        format!("DOCKER_HOST=tcp://127.0.0.1:{GUEST_API_PORT}"),
+        format!("XKB_DEFAULT_LAYOUT={}", setup.layout),
+    ];
+    if !setup.variant.is_empty() {
+        env.push(format!("XKB_DEFAULT_VARIANT={}", setup.variant));
+    }
+    if setup.ime {
+        env.push("MYVM_IME=1".to_owned());
+    }
+    env
 }
 
 /// The spec of the desktop container: privileged, on the host network, with the VM's kernel modules
-/// read-only and the runtime volume. `x11` decides whether the X11 socket directory is a shared
-/// volume, so other containers can reach Xwayland. The desktop's own Xwayland runs either way.
-pub fn desktop_spec(x11: bool) -> ContainerSpec {
+/// read-only and the runtime volume. `setup.x11` decides whether the X11 socket directory is a shared volume,
+/// so other containers can reach Xwayland. The desktop's own Xwayland runs either way.
+pub fn desktop_spec(setup: &DesktopSetup) -> ContainerSpec {
     let mut volumes = vec![(RUN_VOLUME.to_owned(), DESKTOP_RUN_DIR.to_owned())];
-    if x11 {
+    if setup.x11 {
         volumes.push((X11_VOLUME.to_owned(), X11_DIR.to_owned()));
     }
     ContainerSpec {
         name: DESKTOP_CONTAINER.to_owned(),
-        image: desktop_image_tag(),
-        env: desktop_env(),
+        image: desktop_image_tag(setup.ime),
+        env: desktop_env(setup),
         volumes,
         binds_ro: vec![("/lib/modules".to_owned(), "/lib/modules".to_owned())],
         privileged: true,
@@ -101,10 +184,35 @@ pub fn desktop_spec(x11: bool) -> ContainerSpec {
         restart_unless_stopped: true,
         labels: BTreeMap::from([
             (LABEL_DESKTOP.to_owned(), "1".to_owned()),
-            (LABEL_X11.to_owned(), u8::from(x11).to_string()),
+            (LABEL_X11.to_owned(), u8::from(setup.x11).to_string()),
+            (LABEL_KEYBOARD.to_owned(), keyboard_label(&setup.layout, &setup.variant)),
+            (LABEL_DESKTOP_IME.to_owned(), u8::from(setup.ime).to_string()),
         ]),
         ..Default::default()
     }
+}
+
+/// The engine RAM the desktop recommends: 6 GiB with the desktop on, 4 GiB without.
+pub fn recommended_ram_mib(desktop: bool) -> u64 {
+    if desktop { RECOMMENDED_RAM_MIB } else { PLAIN_RAM_MIB }
+}
+
+/// Whether an engine with `ram_mib` is below what its desktop setting recommends, so the card and the CLI
+/// suggest raising it. An engine at or above the recommendation gets no hint.
+pub fn ram_below_recommendation(ram_mib: u64, desktop: bool) -> bool {
+    ram_mib < recommended_ram_mib(desktop)
+}
+
+/// The CLI's hint for an engine whose RAM is below what the desktop recommends, or `None` when it is enough.
+/// `config` is the engine's `vm.toml`, which the hint names as the place to change `ram_mib`.
+pub fn ram_hint(ram_mib: u64, desktop: bool, config: &str) -> Option<String> {
+    ram_below_recommendation(ram_mib, desktop).then(|| {
+        let wanted = recommended_ram_mib(desktop);
+        format!(
+            "The engine has {ram_mib} MiB of RAM; with the desktop on it works best with {wanted} MiB (6 GiB). \
+             Set ram_mib = {wanted} in {config}, then restart the engine (myvm docker stop, then myvm docker start)."
+        )
+    })
 }
 
 pub use dockerkit::desktop_status::DesktopStatus;
@@ -128,39 +236,37 @@ fn classify(image_built: bool, state: Option<&str>, socket: impl FnOnce() -> Res
     }
 }
 
-/// The status of the desktop on the engine at `port`.
-pub fn desktop_status(port: u16) -> DesktopStatus {
+/// The status of the desktop on the engine at `port`, for the input choice `ime`.
+pub fn desktop_status(port: u16, ime: bool) -> DesktopStatus {
     if !api::ping(port) {
         return DesktopStatus::Failed("the engine is not answering".to_owned());
     }
-    let image_built = api::image_exists(port, &desktop_image_tag());
+    let image_built = api::image_exists(port, &desktop_image_tag(ime));
     match find_desktop(port) {
         Ok(found) => classify(image_built, found.as_ref().map(|c| c.state.as_str()), || socket_ready(port)),
         Err(e) => DesktopStatus::Failed(e),
     }
 }
 
-/// Make sure the desktop runs on the engine at `port`, and wait until its compositor answers. Builds
-/// the image if it is missing. Creates the container if it is missing, and recreates it if it uses an
-/// older image or the other X11 setting. Starts it if it is stopped. Then waits up to 40 s for the
-/// Wayland socket. Build output goes to `progress` as log lines. This blocks for the whole wait, so
-/// callers run it off the UI thread.
-pub fn ensure_desktop(port: u16, x11: bool, progress: &mut dyn FnMut(DockerProgress)) -> Result<(), String> {
-    let tag = desktop_image_tag();
+/// Make sure the desktop runs on the engine at `port` with `setup`, and wait until its compositor answers.
+/// Builds the image if it is missing. Creates the container if it is missing, and recreates it if it uses an
+/// older image, or another X11 setting or keyboard. Starts it if it is stopped. Then waits up to 40 s for the
+/// Wayland socket. Build output goes to `progress` as log lines. This blocks for the whole wait, so callers run
+/// it off the UI thread.
+pub fn ensure_desktop(port: u16, setup: &DesktopSetup, progress: &mut dyn FnMut(DockerProgress)) -> Result<(), String> {
+    let tag = desktop_image_tag(setup.ime);
     if !api::image_exists(port, &tag) {
         progress(DockerProgress::Info(
             "building the desktop image (the first time takes a few minutes)…".to_owned(),
         ));
         let context = desktop_context_tar()?;
-        api::build_image(port, &tag, &context, &mut |line| progress(DockerProgress::Log(line)))
+        let args = desktop_build_args(setup.ime);
+        api::build_image_with_args(port, &tag, &args, &context, &mut |line| progress(DockerProgress::Log(line)))
             .map_err(|e| format!("build the desktop image: {e}"))?;
     }
 
     let existing = find_desktop(port)?;
-    let x11_label = u8::from(x11).to_string();
-    let stale = existing
-        .as_ref()
-        .is_some_and(|c| c.image != tag || c.labels.get(LABEL_X11) != Some(&x11_label));
+    let stale = existing.as_ref().is_some_and(|c| is_stale(c, &tag, setup));
     match existing {
         Some(container) if !stale => {
             if !matches!(container.state.as_str(), "running" | "restarting") {
@@ -171,12 +277,12 @@ pub fn ensure_desktop(port: u16, x11: bool, progress: &mut dyn FnMut(DockerProgr
         _ => {
             if stale {
                 progress(DockerProgress::Log(
-                    "the desktop container has an older image or X11 setting; recreating it".to_owned(),
+                    "the desktop container has an older image or other settings; recreating it".to_owned(),
                 ));
                 api::container_action(port, DESKTOP_CONTAINER, ContainerAction::Remove)?;
             }
             progress(DockerProgress::Info("creating and starting the desktop container…".to_owned()));
-            api::create_container(port, &desktop_spec(x11))?;
+            api::create_container(port, &desktop_spec(setup))?;
             api::container_action(port, DESKTOP_CONTAINER, ContainerAction::Start)?;
         }
     }
@@ -207,6 +313,17 @@ pub fn ensure_desktop(port: u16, x11: bool, progress: &mut dyn FnMut(DockerProgr
     }
     progress(DockerProgress::Info("the desktop is ready".to_owned()));
     Ok(())
+}
+
+/// Whether the desktop container `c` must be recreated for `tag` and `setup`: another image, another X11
+/// setting or another keyboard. A container without the keyboard label was made before the label existed,
+/// so it counts as stale too.
+fn is_stale(c: &ContainerSummary, tag: &str, setup: &DesktopSetup) -> bool {
+    let x11 = u8::from(setup.x11).to_string();
+    let keyboard = keyboard_label(&setup.layout, &setup.variant);
+    c.image != tag
+        || c.labels.get(LABEL_X11) != Some(&x11)
+        || c.labels.get(LABEL_KEYBOARD) != Some(&keyboard)
 }
 
 /// Stop the desktop container if it runs. Its image and volumes stay.
@@ -290,14 +407,28 @@ mod tests {
         Box::leak(text.into_boxed_str())
     }
 
+    /// The desktop as the defaults make it: US keyboard, X11 on or off as the test says, no input method.
+    fn setup(x11: bool) -> DesktopSetup {
+        DesktopSetup { x11, layout: "us".to_owned(), variant: String::new(), ime: false }
+    }
+
+    /// The JSON labels a running desktop of [`setup`] carries, as the engine reports them.
+    fn desktop_labels(x11: bool) -> String {
+        format!(
+            r#"{{"io.myvm.desktop.x11":"{}","io.myvm.desktop.keyboard":"us"}}"#,
+            u8::from(x11)
+        )
+    }
+
     #[test]
-    fn image_tag_is_the_repo_and_a_short_hash_of_the_assets() {
-        let tag = desktop_image_tag();
+    fn image_tag_is_the_repo_and_a_short_hash_of_the_assets_and_the_input_choice() {
+        let tag = desktop_image_tag(false);
         let (repo, hash) = tag.split_once(':').unwrap();
         assert_eq!(repo, "myvm/desktop");
         assert_eq!(hash.len(), 12);
         assert!(hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
-        assert_eq!(tag, desktop_image_tag(), "the tag is stable across calls");
+        assert_eq!(tag, desktop_image_tag(false), "the tag is stable across calls");
+        assert_ne!(tag, desktop_image_tag(true), "the input add-on gives a different image");
     }
 
     #[test]
@@ -310,40 +441,58 @@ mod tests {
     }
 
     #[test]
+    fn the_build_argument_follows_the_input_choice() {
+        assert_eq!(desktop_build_args(false), [("IME", "0")]);
+        assert_eq!(desktop_build_args(true), [("IME", "1")]);
+    }
+
+    #[test]
     fn the_embedded_assets_are_the_spike_files_with_lf_endings() {
-        for asset in [DOCKERFILE, ENTRY_SH, POLLER_SH] {
+        for asset in [DOCKERFILE, ENTRY_SH, POLLER_SH, DOCK_RULE_SH, RC_XML, MENU_XML] {
             assert!(!asset.contains('\r'), "assets keep LF endings");
             assert!(asset.ends_with('\n'));
         }
         assert!(DOCKERFILE.starts_with("FROM alpine:"));
-        assert!(DOCKERFILE.contains("COPY entry.sh poller.sh /"));
+        assert!(DOCKERFILE.contains("COPY entry.sh poller.sh dock-rule.sh /"));
+        assert!(DOCKERFILE.contains("COPY rc.xml menu.xml /etc/xdg/labwc/"));
         assert!(ENTRY_SH.contains("/run/myvm/wl") && ENTRY_SH.contains("wayland-0"));
     }
 
     #[test]
-    fn context_tar_holds_the_three_assets_with_their_modes() {
+    fn context_tar_holds_the_assets_with_their_modes() {
         let entries = read_back(&desktop_context_tar().unwrap());
         let names: Vec<&str> = entries.iter().map(|(name, _, _)| name.as_str()).collect();
-        assert_eq!(names, ["Dockerfile", "entry.sh", "poller.sh"]);
+        assert_eq!(names, ["Dockerfile", "entry.sh", "poller.sh", "dock-rule.sh", "rc.xml", "menu.xml"]);
         assert_eq!(entries[0].1, 0o644);
         assert_eq!(entries[1].1, 0o755);
+        assert_eq!(entries[3].1, 0o755, "the rule script runs as a file");
+        assert_eq!(entries[4].1, 0o644, "the configuration is data");
         assert_eq!(entries[0].2, DOCKERFILE.as_bytes());
         assert_eq!(entries[1].2, ENTRY_SH.as_bytes());
         assert_eq!(entries[2].2, POLLER_SH.as_bytes());
+        assert_eq!(entries[4].2, RC_XML.as_bytes());
+        assert_eq!(entries[5].2, MENU_XML.as_bytes());
     }
 
     #[test]
-    fn desktop_env_points_docker_at_the_guest_engine_not_the_host_port() {
-        let env = desktop_env();
+    fn desktop_env_points_docker_at_the_guest_engine_and_sets_the_keyboard() {
+        let env = desktop_env(&setup(false));
         assert!(env.contains(&"DOCKER_HOST=tcp://127.0.0.1:2375".to_owned()), "{env:?}");
         assert!(env.contains(&"XKB_DEFAULT_LAYOUT=us".to_owned()));
+        assert!(!env.iter().any(|e| e.starts_with("XKB_DEFAULT_VARIANT") || e.starts_with("MYVM_IME")), "{env:?}");
+
+        let de = DesktopSetup { layout: "de".into(), variant: "nodeadkeys".into(), ime: true, ..setup(false) };
+        let env = desktop_env(&de);
+        assert!(env.contains(&"XKB_DEFAULT_LAYOUT=de".to_owned()));
+        assert!(env.contains(&"XKB_DEFAULT_VARIANT=nodeadkeys".to_owned()));
+        assert!(env.contains(&"MYVM_IME=1".to_owned()));
     }
 
     #[test]
     fn desktop_spec_is_privileged_on_the_host_network_with_the_socket_volume() {
-        let spec = desktop_spec(true);
+        let spec = desktop_spec(&setup(true));
         assert_eq!(spec.name, "myvm-desktop");
-        assert_eq!(spec.image, desktop_image_tag());
+        assert_eq!(spec.image, desktop_image_tag(false));
         assert!(spec.privileged);
         assert_eq!(spec.network_mode.as_deref(), Some("host"));
         assert_eq!(spec.binds_ro, vec![("/lib/modules".to_owned(), "/lib/modules".to_owned())]);
@@ -357,20 +506,31 @@ mod tests {
         assert!(spec.restart_unless_stopped);
         assert_eq!(spec.labels.get("io.myvm.desktop").map(String::as_str), Some("1"));
         assert_eq!(spec.labels.get(LABEL_X11).map(String::as_str), Some("1"));
+        assert_eq!(spec.labels.get(LABEL_KEYBOARD).map(String::as_str), Some("us"));
+        assert_eq!(spec.labels.get(LABEL_DESKTOP_IME).map(String::as_str), Some("0"));
         assert_eq!(spec.shm_size, None, "the desktop keeps the default shared memory");
     }
 
     #[test]
     fn desktop_spec_without_x11_shares_no_x11_directory() {
-        let spec = desktop_spec(false);
+        let spec = desktop_spec(&setup(false));
         assert_eq!(spec.volumes, vec![("myvm-desktop-run".to_owned(), "/run/myvm".to_owned())]);
         assert_eq!(spec.labels.get(LABEL_X11).map(String::as_str), Some("0"));
     }
 
     #[test]
+    fn a_variant_and_the_input_choice_show_in_the_labels_and_the_image() {
+        let setup = DesktopSetup { layout: "de".into(), variant: "nodeadkeys".into(), ime: true, ..setup(false) };
+        let spec = desktop_spec(&setup);
+        assert_eq!(spec.image, desktop_image_tag(true), "the input add-on is a different image");
+        assert_eq!(spec.labels.get(LABEL_KEYBOARD).map(String::as_str), Some("de/nodeadkeys"));
+        assert_eq!(spec.labels.get(LABEL_DESKTOP_IME).map(String::as_str), Some("1"));
+    }
+
+    #[test]
     fn desktop_create_body_matches_the_golden_json() {
-        let body = api::create_body(&desktop_spec(true));
-        assert_eq!(body["Image"], serde_json::json!(desktop_image_tag()));
+        let body = api::create_body(&desktop_spec(&setup(true)));
+        assert_eq!(body["Image"], serde_json::json!(desktop_image_tag(false)));
         assert_eq!(body["Env"], serde_json::json!(["DOCKER_HOST=tcp://127.0.0.1:2375", "XKB_DEFAULT_LAYOUT=us"]));
         assert_eq!(body["Labels"]["io.myvm.desktop"], "1");
         assert_eq!(
@@ -387,6 +547,22 @@ mod tests {
                 "RestartPolicy": {"Name": "unless-stopped"},
             })
         );
+    }
+
+    #[test]
+    fn the_desktop_setup_resolves_auto_against_the_host_keyboard() {
+        let settings = DockerSettings { xkb_layout: "auto".into(), desktop_x11: false, ..DockerSettings::default() };
+        let setup = DesktopSetup::with_host_langid(&settings, || 0x0404);
+        assert_eq!(setup.layout, "tw", "a Taiwanese keyboard gives tw");
+        assert!(!setup.x11);
+        assert!(!setup.ime);
+        assert_eq!(setup.variant, "");
+
+        let fixed = DockerSettings { xkb_layout: "fr".into(), xkb_variant: " oss ".into(), ime: true, ..Default::default() };
+        let setup = DesktopSetup::with_host_langid(&fixed, || panic!("an explicit layout does not read the keyboard"));
+        assert_eq!(setup.layout, "fr");
+        assert_eq!(setup.variant, "oss", "the variant is trimmed");
+        assert!(setup.ime);
     }
 
     #[test]
@@ -408,8 +584,56 @@ mod tests {
     }
 
     #[test]
+    fn a_desktop_with_another_image_x11_or_keyboard_is_stale() {
+        let tag = desktop_image_tag(false);
+        let container = |image: &str, labels: &[(&str, &str)]| -> ContainerSummary {
+            let labels: BTreeMap<&str, &str> = labels.iter().copied().collect();
+            serde_json::from_value(serde_json::json!({
+                "Id": "c1",
+                "Names": ["/myvm-desktop"],
+                "Image": image,
+                "State": "running",
+                "Labels": labels,
+            }))
+            .unwrap()
+        };
+        let good = [(LABEL_X11, "1"), (LABEL_KEYBOARD, "us")];
+        let want = setup(true);
+        assert!(!is_stale(&container(&tag, &good), &tag, &want));
+        assert!(is_stale(&container("myvm/desktop:000000000000", &good), &tag, &want), "older image");
+        assert!(is_stale(&container(&tag, &[(LABEL_X11, "0"), (LABEL_KEYBOARD, "us")]), &tag, &want), "x11");
+        assert!(is_stale(&container(&tag, &[(LABEL_X11, "1"), (LABEL_KEYBOARD, "de")]), &tag, &want), "keyboard");
+        assert!(is_stale(&container(&tag, &[(LABEL_X11, "1")]), &tag, &want), "a container from before the keyboard label");
+
+        let german = DesktopSetup { layout: "de".into(), variant: "nodeadkeys".into(), ..setup(true) };
+        assert!(is_stale(&container(&tag, &[(LABEL_X11, "1"), (LABEL_KEYBOARD, "de")]), &tag, &german), "a variant is part of the keyboard");
+    }
+
+    #[test]
+    fn the_recommended_ram_is_six_gib_with_the_desktop_and_four_without() {
+        assert_eq!(recommended_ram_mib(true), 6144);
+        assert_eq!(recommended_ram_mib(false), 4096);
+        assert!(ram_below_recommendation(4096, true), "4 GiB is too little for the desktop");
+        assert!(!ram_below_recommendation(6144, true), "6 GiB is the recommendation");
+        assert!(!ram_below_recommendation(8192, true), "more than the recommendation is fine");
+        assert!(!ram_below_recommendation(4096, false), "4 GiB is the plain recommendation");
+        assert!(ram_below_recommendation(2048, false));
+    }
+
+    #[test]
+    fn the_ram_hint_names_the_setting_and_only_appears_below_the_recommendation() {
+        let hint = ram_hint(4096, true, "C:/vms/docker/vm.toml").unwrap();
+        assert!(hint.contains("4096 MiB") && hint.contains("ram_mib = 6144"), "{hint}");
+        assert!(hint.contains("C:/vms/docker/vm.toml") && hint.contains("restart the engine"), "{hint}");
+        assert_eq!(ram_hint(6144, true, "vm.toml"), None, "6 GiB is enough");
+        assert_eq!(ram_hint(4096, false, "vm.toml"), None, "4 GiB is enough without the desktop");
+        let plain = ram_hint(2048, false, "vm.toml").unwrap();
+        assert!(plain.contains("ram_mib = 4096"), "without the desktop the target is 4 GiB: {plain}");
+    }
+
+    #[test]
     fn ensure_on_a_ready_desktop_only_probes_the_socket() {
-        let tag = desktop_image_tag();
+        let tag = desktop_image_tag(false);
         let (port, seen) = scripted_engine(vec![
             (leak(format!("/images/{tag}/json")), vec![http("200 OK", r#"{"Id":"sha256:a"}"#)]),
             (
@@ -417,7 +641,8 @@ mod tests {
                 vec![http(
                     "200 OK",
                     &format!(
-                        r#"[{{"Id":"c1","Names":["/myvm-desktop"],"Image":"{tag}","State":"running","Labels":{{"io.myvm.desktop.x11":"1"}}}}]"#
+                        r#"[{{"Id":"c1","Names":["/myvm-desktop"],"Image":"{tag}","State":"running","Labels":{}}}]"#,
+                        desktop_labels(true)
                     ),
                 )],
             ),
@@ -426,7 +651,7 @@ mod tests {
             ("/exec/ex1/json", vec![http("200 OK", r#"{"Running":false,"ExitCode":0}"#)]),
         ]);
         let mut logs = Vec::new();
-        ensure_desktop(port, true, &mut |p| logs.push(p)).unwrap();
+        ensure_desktop(port, &setup(true), &mut |p| logs.push(p)).unwrap();
         assert_eq!(logs, vec![DockerProgress::Info("the desktop is ready".to_owned())]);
 
         let recorded = seen.lock().unwrap().clone();
@@ -438,14 +663,17 @@ mod tests {
 
     #[test]
     fn ensure_starts_a_stopped_desktop_and_builds_nothing() {
-        let tag = desktop_image_tag();
+        let tag = desktop_image_tag(false);
         let (port, seen) = scripted_engine(vec![
             (leak(format!("/images/{tag}/json")), vec![http("200 OK", r#"{"Id":"sha256:a"}"#)]),
             (
                 "/containers/json?all=1",
                 vec![http(
                     "200 OK",
-                    &format!(r#"[{{"Id":"c1","Names":["/myvm-desktop"],"Image":"{tag}","State":"exited","Labels":{{"io.myvm.desktop.x11":"0"}}}}]"#),
+                    &format!(
+                        r#"[{{"Id":"c1","Names":["/myvm-desktop"],"Image":"{tag}","State":"exited","Labels":{}}}]"#,
+                        desktop_labels(false)
+                    ),
                 )],
             ),
             ("/containers/myvm-desktop/start", vec![http("204 No Content", "")]),
@@ -453,7 +681,7 @@ mod tests {
             ("/exec/ex1/start", vec![http("200 OK", "")]),
             ("/exec/ex1/json", vec![http("200 OK", r#"{"Running":false,"ExitCode":0}"#)]),
         ]);
-        ensure_desktop(port, false, &mut |_| {}).unwrap();
+        ensure_desktop(port, &setup(false), &mut |_| {}).unwrap();
         let heads: Vec<String> = seen.lock().unwrap().iter().map(|(h, _)| h.lines().next().unwrap().to_owned()).collect();
         assert!(heads.contains(&"POST /containers/myvm-desktop/start HTTP/1.1".to_owned()), "{heads:?}");
         assert!(!heads.iter().any(|h| h.contains("/build") || h.contains("/containers/create")), "{heads:?}");
@@ -461,9 +689,9 @@ mod tests {
 
     #[test]
     fn ensure_replaces_a_desktop_on_an_older_image_and_builds_a_missing_one() {
-        let tag = desktop_image_tag();
+        let tag = desktop_image_tag(false);
         let hash = tag.split_once(':').unwrap().1.to_owned();
-        let build_path = leak(format!("/build?t=myvm%2Fdesktop%3A{hash}&rm=1&forcerm=1"));
+        let build_path = leak(format!("/build?t=myvm%2Fdesktop%3A{hash}&rm=1&forcerm=1&buildargs=%7B%22IME%22%3A%220%22%7D"));
         let build_reply = "{\"stream\":\"Step 1/3 : FROM alpine:3.25\\n\"}\n{\"stream\":\"Successfully tagged myvm/desktop\\n\"}\n";
         let (port, seen) = scripted_engine(vec![
             (leak(format!("/images/{tag}/json")), vec![http("404 Not Found", r#"{"message":"no such image"}"#)]),
@@ -483,7 +711,7 @@ mod tests {
             ("/exec/ex1/json", vec![http("200 OK", r#"{"Running":false,"ExitCode":0}"#)]),
         ]);
         let mut logs = Vec::new();
-        ensure_desktop(port, true, &mut |p| logs.push(p)).unwrap();
+        ensure_desktop(port, &setup(true), &mut |p| logs.push(p)).unwrap();
         assert!(logs.contains(&DockerProgress::Log("Step 1/3 : FROM alpine:3.25".to_owned())), "{logs:?}");
         assert!(logs.iter().any(|p| matches!(p, DockerProgress::Log(l) if l.contains("recreating"))), "{logs:?}");
 

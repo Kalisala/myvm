@@ -1,0 +1,28 @@
+<?xml version="1.0"?>
+<!-- MyVM desktop: labwc configuration (phase 3b). The image holds this template; dock-rule.sh writes the
+     live file to /root/.config/labwc/rc.xml and puts the Docker manager's window rule where DOCK_RULE is. -->
+<labwc_config>
+  <core>
+    <decoration>server</decoration>
+  </core>
+  <windowRules>
+    <!-- DOCK_RULE -->
+  </windowRules>
+  <mouse>
+    <default />
+    <context name="Root">
+      <mousebind button="Right" action="Press">
+        <action name="ShowMenu" menu="root-menu" />
+      </mousebind>
+    </context>
+  </mouse>
+  <keyboard>
+    <default />
+    <keybind key="W-Return">
+      <action name="Execute" command="foot" />
+    </keybind>
+    <keybind key="W-d">
+      <action name="Execute" command="env DOCKER_HOST=tcp://127.0.0.1:2375 docker start myvm-dock" />
+    </keybind>
+  </keyboard>
+</labwc_config>

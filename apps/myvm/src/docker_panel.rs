@@ -17,12 +17,13 @@ use std::time::{Duration, Instant};
 
 use dockui::widgets::{notice_line, strip_terminal_codes};
 use eframe::egui::{self, Align2, Color32, RichText};
-use machine::vm_config::VmEntry;
+use machine::vm_config::{DockerSettings, TERMINAL_CONSOLE, TERMINAL_FOOT, VmEntry};
 
 use crate::docker::api::{self, ContainerAction, ContainerSummary};
-use crate::docker::desktop::{self as desktop, DesktopStatus};
+use crate::docker::desktop::{self as desktop, DesktopSetup, DesktopStatus};
 use crate::docker::desktop_ui_state::{self, CardStatus, ToggleStep};
 use crate::docker::hub;
+use crate::docker::keyboard;
 use crate::docker::state::{self, EngineView, SetupForm, SetupTracker, StepState, ViewInputs, Work};
 use crate::docker::{self, DEFAULT_VM_NAME, DockerProgress};
 use crate::docker_apps_ui::{self, AppsRequest, AppsUi};
@@ -113,7 +114,7 @@ struct ContainerWatch {
 impl ContainerWatch {
     /// Poll the engine every [`WATCH_INTERVAL`]. `desktop_wanted` is set while the desktop setting is on;
     /// the desktop's status is read in the same poll, so it adds no extra cadence.
-    fn spawn(ctx: egui::Context, port: u16, desktop_wanted: Arc<AtomicBool>) -> Option<Self> {
+    fn spawn(ctx: egui::Context, port: u16, desktop_wanted: Arc<AtomicBool>, desktop_ime: Arc<AtomicBool>) -> Option<Self> {
         let snapshot = Arc::new(Mutex::new(WatchSnapshot::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let (snapshot_bg, stop_bg) = (Arc::clone(&snapshot), Arc::clone(&stop));
@@ -123,7 +124,9 @@ impl ContainerWatch {
                 while !stop_bg.load(Ordering::Acquire) {
                     let version = api::version(port).ok();
                     let containers = api::all_containers(port);
-                    let status = desktop_wanted.load(Ordering::Acquire).then(|| desktop::desktop_status(port));
+                    let status = desktop_wanted
+                        .load(Ordering::Acquire)
+                        .then(|| desktop::desktop_status(port, desktop_ime.load(Ordering::Acquire)));
                     {
                         let mut snap = snapshot_bg.lock().unwrap_or_else(PoisonError::into_inner);
                         snap.version = version;
@@ -193,6 +196,8 @@ pub struct DockerPanel {
     display: Option<ipc::DisplayStatus>,
     /// Set while the desktop setting is on; read by the container watcher.
     desktop_wanted: Arc<AtomicBool>,
+    /// Set while the Chinese input add-on is on; the watcher checks the desktop image for it.
+    desktop_ime: Arc<AtomicBool>,
     /// The last progress line of a Desktop task, shown on the card while it runs.
     desktop_activity: Option<String>,
     /// The outcome of the last Desktop task or desktop setting change.
@@ -234,6 +239,7 @@ impl DockerPanel {
             apps,
             display: None,
             desktop_wanted: Arc::new(AtomicBool::new(false)),
+            desktop_ime: Arc::new(AtomicBool::new(false)),
             desktop_activity: None,
             desktop_notice: None,
         }
@@ -357,13 +363,19 @@ impl DockerPanel {
         self.vm_running = live_running || self.start_grace_until.is_some();
         self.display = display;
         self.desktop_wanted.store(self.desktop_on(), Ordering::Release);
+        self.desktop_ime.store(self.desktop_ime_on(), Ordering::Release);
 
         if !self.vm_running {
             self.watch = None;
         } else if self.watch.is_none()
             && let Some(port) = self.api_port()
         {
-            self.watch = ContainerWatch::spawn(ctx.clone(), port, Arc::clone(&self.desktop_wanted));
+            self.watch = ContainerWatch::spawn(
+                ctx.clone(),
+                port,
+                Arc::clone(&self.desktop_wanted),
+                Arc::clone(&self.desktop_ime),
+            );
         }
 
         self.run_deferred_apps(ctx);
@@ -461,6 +473,29 @@ impl DockerPanel {
 
     fn desktop_x11(&self) -> bool {
         self.engine.as_ref().and_then(|e| e.def.docker.as_ref()).is_some_and(|d| d.desktop_x11)
+    }
+
+    /// The engine's `[docker]` settings, as last loaded.
+    fn docker_settings(&self) -> Option<DockerSettings> {
+        self.engine.as_ref().and_then(|e| e.def.docker.clone())
+    }
+
+    /// The keyboard setting: `auto` or an xkb name.
+    fn desktop_layout(&self) -> String {
+        self.docker_settings().map_or_else(|| "auto".to_owned(), |d| d.xkb_layout)
+    }
+
+    fn desktop_ime_on(&self) -> bool {
+        self.docker_settings().is_some_and(|d| d.ime)
+    }
+
+    fn desktop_terminal(&self) -> String {
+        self.docker_settings().map_or_else(|| TERMINAL_CONSOLE.to_owned(), |d| d.terminal)
+    }
+
+    /// The engine VM's RAM in MiB, as last loaded.
+    fn engine_ram_mib(&self) -> Option<u64> {
+        self.engine.as_ref().map(|e| e.def.ram_mib)
     }
 
     fn desktop_busy(&self) -> bool {
@@ -810,11 +845,11 @@ impl DockerPanel {
             }
             ToggleStep::SaveAndEnsure => {
                 let Some(port) = self.api_port() else { return };
-                let x11 = self.desktop_x11();
+                let Some(settings) = self.docker_settings() else { return };
                 self.spawn(ctx, JobKind::Desktop(DesktopTask::Enable), move |progress| {
-                    desktop::ensure_desktop(port, x11, progress)?;
+                    desktop::ensure_desktop(port, &DesktopSetup::from_settings(&settings), progress)?;
                     // The dock is a bonus: without its binary or image the desktop is still ready.
-                    if let Err(e) = crate::docker::dock::ensure_dock(port, progress) {
+                    if let Err(e) = crate::docker::dock::ensure_dock(port, settings.ime, progress) {
                         progress(DockerProgress::Log(format!("warning: the dock did not start: {e}")));
                     }
                     Ok(i18n::desktop_on_and_ready(l).to_owned())
@@ -826,6 +861,83 @@ impl DockerPanel {
                     desktop::remove_desktop(port).map(|()| i18n::desktop_turned_off(l).to_owned())
                 });
             }
+        }
+    }
+
+    /// Save the keyboard dropdown. The desktop takes it the next time it starts.
+    fn set_desktop_layout(&mut self, l: Locale, layout: String) {
+        self.desktop_notice = None;
+        let Some(engine) = self.engine.as_mut() else { return };
+        match docker::set_desktop_layout(engine, &layout) {
+            Ok(()) => {
+                if let Some(settings) = engine.def.docker.as_mut() {
+                    settings.xkb_layout = layout;
+                    settings.xkb_variant.clear();
+                }
+                self.desktop_notice = Some((true, i18n::desktop_layout_saved(l).to_owned()));
+            }
+            Err(e) => self.desktop_notice = Some((false, e)),
+        }
+    }
+
+    /// Save the Chinese input checkbox. The desktop image changes with it, so a running desktop restarts now, in
+    /// a job, and a stopped one takes it at its next start.
+    fn set_desktop_ime(&mut self, ctx: &egui::Context, on: bool) {
+        let l = i18n::locale_ctx(ctx);
+        self.desktop_notice = None;
+        let saved = match self.engine.as_mut() {
+            Some(engine) => docker::set_desktop_ime(engine, on).map(|()| {
+                if let Some(settings) = engine.def.docker.as_mut() {
+                    settings.ime = on;
+                }
+            }),
+            None => return,
+        };
+        if let Err(e) = saved {
+            self.desktop_notice = Some((false, e));
+            return;
+        }
+        if let (true, true, Some(port), Some(settings)) =
+            (self.desktop_on(), self.engine_ready(), self.api_port(), self.docker_settings())
+        {
+            self.spawn(ctx, JobKind::Desktop(DesktopTask::Enable), move |progress| {
+                desktop::ensure_desktop(port, &DesktopSetup::from_settings(&settings), progress)?;
+                if let Err(e) = crate::docker::dock::ensure_dock(port, settings.ime, progress) {
+                    progress(DockerProgress::Log(format!("warning: the dock did not start: {e}")));
+                }
+                Ok(i18n::desktop_on_and_ready(l).to_owned())
+            });
+            return;
+        }
+        self.desktop_notice = Some((true, i18n::desktop_ime_saved(l).to_owned()));
+    }
+
+    /// Save which terminal the Terminal buttons open.
+    fn set_desktop_terminal(&mut self, l: Locale, terminal: String) {
+        self.desktop_notice = None;
+        let Some(engine) = self.engine.as_mut() else { return };
+        match docker::set_terminal(engine, &terminal) {
+            Ok(()) => {
+                if let Some(settings) = engine.def.docker.as_mut() {
+                    settings.terminal = terminal;
+                }
+                self.desktop_notice = Some((true, i18n::desktop_terminal_saved(l).to_owned()));
+            }
+            Err(e) => self.desktop_notice = Some((false, e)),
+        }
+    }
+
+    /// The "Set to 6 GiB" button: write the engine's RAM to `vm.toml`. The engine uses it after its next restart,
+    /// which this does not do.
+    fn set_engine_ram(&mut self, l: Locale, ram_mib: u64) {
+        self.desktop_notice = None;
+        let Some(engine) = self.engine.as_mut() else { return };
+        match docker::set_engine_ram(engine, ram_mib) {
+            Ok(()) => {
+                engine.def.ram_mib = ram_mib;
+                self.desktop_notice = Some((true, i18n::desktop_ram_saved(l).to_owned()));
+            }
+            Err(e) => self.desktop_notice = Some((false, e)),
         }
     }
 
@@ -1203,8 +1315,8 @@ impl DockerPanel {
         self.show_footer(ui);
     }
 
-    /// The Desktop card: status, the "Open desktop" button, and the two desktop settings. Drawn only
-    /// for an engine that is set up (see `show_engine`).
+    /// The Desktop card: status, the "Open desktop" button, the desktop settings (keyboard, Chinese input,
+    /// terminal, X11), and the engine RAM hint. Drawn only for an engine that is set up (see `show_engine`).
     fn show_desktop_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = theme::palette(ui);
         let l = i18n::locale(ui);
@@ -1212,11 +1324,19 @@ impl DockerPanel {
         let busy = self.card_busy();
         let activity = self.desktop_activity.clone();
         let notice = self.desktop_notice.clone();
-        let mut turn_on = self.desktop_on();
+        let desktop_on = self.desktop_on();
+        let ram_mib = self.engine_ram_mib();
+        let mut turn_on = desktop_on;
         let mut x11 = self.desktop_x11();
+        let before_layout = self.desktop_layout();
+        let mut layout = before_layout.clone();
+        let mut ime = self.desktop_ime_on();
+        let before_terminal = self.desktop_terminal();
+        let mut terminal = before_terminal.clone();
         let mut open_clicked = false;
+        let mut ram_clicked = false;
 
-        let (turn_changed, x11_changed) = egui::Frame::group(ui.style())
+        let (turn_changed, x11_changed, ime_changed) = egui::Frame::group(ui.style())
             .show(ui, |ui| {
                 icons::section_header(ui, Icon::Monitor, i18n::desktop_card_title(l));
                 let status_color = match model.status {
@@ -1235,6 +1355,16 @@ impl DockerPanel {
                 if let Some((ok, text)) = &notice {
                     notice_line(ui, *ok, text);
                 }
+                if desktop_on && ram_mib.is_some_and(|ram| desktop::ram_below_recommendation(ram, true)) {
+                    let ram = ram_mib.unwrap_or_default();
+                    ui.label(RichText::new(i18n::desktop_ram_hint(l, ram)).small().color(pal.amber));
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(i18n::desktop_ram_button(l)))
+                        .clicked()
+                    {
+                        ram_clicked = true;
+                    }
+                }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let label = i18n::desktop_open_label(l, model.open_label);
@@ -1250,7 +1380,35 @@ impl DockerPanel {
                         .checkbox(&mut x11, i18n::desktop_x11_label(l))
                         .on_hover_text(i18n::desktop_x11_tooltip(l))
                         .changed();
-                    (turn, x11_changed)
+                    ui.horizontal(|ui| {
+                        ui.label(i18n::desktop_keyboard_label(l));
+                        egui::ComboBox::from_id_salt("myvm-desktop-keyboard")
+                            .selected_text(i18n::keyboard_layout_label(l, &layout))
+                            .show_ui(ui, |ui| {
+                                for code in keyboard::LAYOUTS {
+                                    ui.selectable_value(&mut layout, code.to_owned(), i18n::keyboard_layout_label(l, code));
+                                }
+                            });
+                    });
+                    let ime_changed = ui
+                        .checkbox(&mut ime, i18n::desktop_ime_label(l, desktop::IME_ADDON_MB))
+                        .on_hover_text(i18n::desktop_ime_tooltip(l))
+                        .changed();
+                    ui.horizontal(|ui| {
+                        ui.label(i18n::desktop_terminal_label(l));
+                        egui::ComboBox::from_id_salt("myvm-desktop-terminal")
+                            .selected_text(i18n::terminal_choice_label(l, &terminal))
+                            .show_ui(ui, |ui| {
+                                for choice in [TERMINAL_CONSOLE, TERMINAL_FOOT] {
+                                    ui.selectable_value(
+                                        &mut terminal,
+                                        choice.to_owned(),
+                                        i18n::terminal_choice_label(l, choice),
+                                    );
+                                }
+                            });
+                    });
+                    (turn, x11_changed, ime_changed)
                 })
                 .inner
             })
@@ -1264,6 +1422,18 @@ impl DockerPanel {
         }
         if x11_changed {
             self.set_desktop_x11(l, x11);
+        }
+        if layout != before_layout {
+            self.set_desktop_layout(l, layout);
+        }
+        if ime_changed {
+            self.set_desktop_ime(ctx, ime);
+        }
+        if terminal != before_terminal {
+            self.set_desktop_terminal(l, terminal);
+        }
+        if ram_clicked {
+            self.set_engine_ram(l, desktop::recommended_ram_mib(true));
         }
     }
 
