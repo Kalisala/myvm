@@ -9,9 +9,49 @@ seatd -g root &
 sleep 1
 export LIBSEAT_BACKEND=seatd XDG_RUNTIME_DIR=/run/myvm/wl
 export WLR_BACKENDS=drm,libinput WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1
+# The keyboard comes from the container's environment (XKB_DEFAULT_LAYOUT, XKB_DEFAULT_VARIANT), set from the
+# host's keyboard when the desktop starts (phase 3b). labwc reads these two names itself.
 export XKB_DEFAULT_LAYOUT=${XKB_DEFAULT_LAYOUT:-us}
 rm -rf $XDG_RUNTIME_DIR; mkdir -p $XDG_RUNTIME_DIR; chmod 0777 $XDG_RUNTIME_DIR
-mkdir -p /root/.config/labwc; echo foot > /root/.config/labwc/autostart
+mkdir -p /root/.config/labwc
+autostart=/root/.config/labwc/autostart
+: > $autostart
+# Chinese input (phase 3b), only when the image has the add-on (MYVM_IME=1). fcitx5 starts with the session,
+# the GTK and Qt toolkits use it, and the profile lists US and chewing, with Ctrl+Space to switch. The profile is
+# written only when it is missing, so the user's own changes stay.
+if [ "${MYVM_IME:-0}" = 1 ] && command -v fcitx5 >/dev/null 2>&1; then
+  export GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx XMODIFIERS=@im=fcitx
+  mkdir -p /root/.config/fcitx5
+  if [ ! -f /root/.config/fcitx5/profile ]; then
+    cat > /root/.config/fcitx5/profile <<'FCITX_PROFILE'
+[Groups/0]
+Name=Default
+Default Layout=us
+DefaultIM=keyboard-us
+
+[Groups/0/Items/0]
+Name=keyboard-us
+Layout=
+
+[Groups/0/Items/1]
+Name=chewing
+Layout=
+
+[GroupOrder]
+0=Default
+FCITX_PROFILE
+  fi
+  if [ ! -f /root/.config/fcitx5/config ]; then
+    cat > /root/.config/fcitx5/config <<'FCITX_CONFIG'
+[Hotkey/TriggerKeys]
+0=Control+space
+FCITX_CONFIG
+  fi
+  echo 'fcitx5 -d' >> $autostart
+fi
+echo foot >> $autostart
+# The window rule of the Docker manager follows the output size: written now, and rewritten by the poller.
+sh /dock-rule.sh
 # Xwayland restarts reset X access control, so run it with -ac (single-user VM; X11 is opt-in).
 printf '#!/bin/sh\nexec /usr/bin/Xwayland "$@" -ac\n' > /usr/local/bin/xwayland-ac
 chmod +x /usr/local/bin/xwayland-ac

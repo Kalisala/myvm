@@ -104,6 +104,20 @@ pub struct DockerSettings {
     /// Let containers on the desktop use X11 (through Xwayland) as well as Wayland.
     #[serde(default = "default_true")]
     pub desktop_x11: bool,
+    /// The desktop's keyboard layout, an xkb name such as `us` or `de`, or `auto` to follow the Windows
+    /// keyboard when the desktop starts (doc section 3.9, phase 3).
+    #[serde(default = "default_xkb_layout")]
+    pub xkb_layout: String,
+    /// The xkb variant of the layout, such as `intl`. Empty for the layout's default.
+    #[serde(default)]
+    pub xkb_variant: String,
+    /// Install the Chinese input add-on (fcitx5 with chewing) in the desktop image. It adds about 150 MB.
+    #[serde(default)]
+    pub ime: bool,
+    /// The terminal the manager's Terminal buttons open: `console` (the Windows console) or `foot` (a
+    /// terminal on the desktop, when the desktop is on).
+    #[serde(default = "default_terminal")]
+    pub terminal: String,
 }
 
 fn default_docker_api_port() -> u16 {
@@ -111,6 +125,18 @@ fn default_docker_api_port() -> u16 {
 }
 fn default_docker_publish_addr() -> Ipv4Addr {
     Ipv4Addr::LOCALHOST
+}
+/// The keyboard layout the desktop follows: the Windows keyboard, resolved when the desktop starts.
+pub const XKB_LAYOUT_AUTO: &str = "auto";
+fn default_xkb_layout() -> String {
+    XKB_LAYOUT_AUTO.to_owned()
+}
+/// The Windows console. The other choice is `foot`, a terminal on the desktop.
+pub const TERMINAL_CONSOLE: &str = "console";
+/// A terminal on the desktop (`foot`). It needs the desktop to be on; without it the console is used.
+pub const TERMINAL_FOOT: &str = "foot";
+fn default_terminal() -> String {
+    TERMINAL_CONSOLE.to_owned()
 }
 
 impl Default for DockerSettings {
@@ -121,6 +147,10 @@ impl Default for DockerSettings {
             publish_addr: default_docker_publish_addr(),
             desktop: false,
             desktop_x11: true,
+            xkb_layout: default_xkb_layout(),
+            xkb_variant: String::new(),
+            ime: false,
+            terminal: default_terminal(),
         }
     }
 }
@@ -536,6 +566,23 @@ mod tests {
         assert!(!settings.desktop_x11);
         assert_eq!(settings.api_port, 2375);
 
+        // The keyboard, IME and terminal keys were added in phase 3b. A [docker] table written before
+        // them loads with the defaults: the host's keyboard, no IME, the Windows console.
+        assert_eq!(settings.xkb_layout, "auto");
+        assert_eq!(settings.xkb_variant, "");
+        assert!(!settings.ime);
+        assert_eq!(settings.terminal, "console");
+        let new_keys: VmDefinition = toml::from_str(
+            "name = \"d\"\nfirmware = \"fw\"\n[docker]\nxkb_layout = \"de\"\nxkb_variant = \"nodeadkeys\"\nime = true\nterminal = \"foot\"\n",
+        )
+        .unwrap();
+        let settings = new_keys.docker.unwrap();
+        assert_eq!(settings.xkb_layout, "de");
+        assert_eq!(settings.xkb_variant, "nodeadkeys");
+        assert!(settings.ime);
+        assert_eq!(settings.terminal, "foot");
+        assert_eq!(DockerSettings::default().xkb_layout, "auto");
+
         // Saving and loading keeps the table, and a VM without it still writes no [docker].
         let tmp = std::env::temp_dir().join(format!("myvm-docker-cfg-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -546,6 +593,10 @@ mod tests {
             publish_addr: Ipv4Addr::new(0, 0, 0, 0),
             desktop: true,
             desktop_x11: false,
+            xkb_layout: "gb".to_owned(),
+            xkb_variant: String::new(),
+            ime: true,
+            terminal: "foot".to_owned(),
         });
         def.disk = Some(PathBuf::from("disk.qcow2"));
         def.usb_disks = vec![PathBuf::from("seed.img")];

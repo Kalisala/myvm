@@ -1709,7 +1709,7 @@ pub fn run_manager(vms_dir: Option<PathBuf>) -> Result<(), String> {
     // before the first frame.
     dockui::host::install(dockui::host::HostActions {
         open_url,
-        open_shell: crate::docker::shell::launch_shell_window,
+        open_shell: crate::docker::shell::open_shell_for_manager,
         prepare_desktop: crate::docker::host_prepare_desktop,
         show_desktop: crate::docker::host_show_desktop,
         desktop_available: crate::docker::host_desktop_available,

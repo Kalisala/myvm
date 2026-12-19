@@ -18,6 +18,7 @@ pub use dockerkit::common::{
 pub use dockerkit::{api, desktop_ui_state, hub, tar, templates};
 pub mod desktop;
 pub mod dock;
+pub mod keyboard;
 pub mod publish;
 pub mod run;
 pub mod shell;
@@ -40,6 +41,7 @@ use storage::{DiskFormat, SeedFile, convert_disk, disk_info, open_disk, resize_d
 
 use crate::boot::parse_size;
 use crate::ipc::{self, IpcRequest, IpcResponse};
+use desktop::DesktopSetup;
 
 pub const USAGE: &str = "usage:
   myvm docker create [--name docker] [--disk-size 32G] [--ram 4G] [--vcpus 2]
@@ -49,7 +51,7 @@ pub const USAGE: &str = "usage:
   myvm docker run <app-or-image> [--port HOST:CONTAINER] [--env NAME=VALUE]
                      [--name <container>] [--engine docker]
   myvm docker shell <container> [--cmd <program>] [--name docker]
-  myvm docker desktop enable|disable|status|open|term <container> [--name docker]";
+  myvm docker desktop enable|disable|status|open|term <container>|layout <xkb|auto> [--name docker]";
 
 /// Alpine cloud image the engine VM is built from (x86_64, tiny, qcow2).
 const ALPINE_VERSION: &str = "3.25.1";
@@ -444,9 +446,9 @@ pub fn start_engine(entry: &VmEntry, progress: &mut dyn FnMut(DockerProgress)) -
     progress(DockerProgress::Info(format!("Docker engine ready: server {version} on tcp://127.0.0.1:{port}")));
     if settings.desktop {
         // The engine is up either way; a desktop or a dock that does not start is reported, not fatal.
-        match desktop::ensure_desktop(port, settings.desktop_x11, progress) {
+        match desktop::ensure_desktop(port, &DesktopSetup::from_settings(&settings), progress) {
             Ok(()) => {
-                if let Err(e) = dock::ensure_dock(port, progress) {
+                if let Err(e) = dock::ensure_dock(port, settings.ime, progress) {
                     progress(DockerProgress::Log(format!("warning: the dock did not start: {e}")));
                 }
             }
@@ -559,6 +561,8 @@ pub enum DesktopCommand {
     Open,
     /// Open a terminal on the desktop, attached to this container.
     Term(String),
+    /// Set the desktop's keyboard layout: an xkb name, or `auto` to follow the Windows keyboard.
+    Layout(String),
 }
 
 /// Parsed `myvm docker desktop` arguments.
@@ -594,6 +598,11 @@ pub fn parse_desktop_args(args: &[String]) -> Result<DesktopOpts, String> {
         ("term", [container]) if api::valid_container_ref(container) => DesktopCommand::Term(container.clone()),
         ("term", [container]) => return Err(format!("'{container}' is not a container name or id")),
         ("term", _) => return Err("term needs one container, for example: myvm docker desktop term myvm-python".into()),
+        ("layout", [layout]) if layout == machine::vm_config::XKB_LAYOUT_AUTO || keyboard::valid_layout_name(layout) => {
+            DesktopCommand::Layout(layout.clone())
+        }
+        ("layout", [layout]) => return Err(format!("'{layout}' is not an xkb layout name (for example us, de or auto)")),
+        ("layout", _) => return Err("layout needs one name, for example: myvm docker desktop layout de".into()),
         (name @ ("enable" | "disable" | "status" | "open"), _) => {
             return Err(format!("{name} takes no container name"));
         }
@@ -624,14 +633,17 @@ fn run_desktop(opts: &DesktopOpts) -> Result<(), String> {
             set_desktop(&entry, true)?;
             println!("desktop: on for '{}'", entry.def.name);
             if answering {
-                desktop::ensure_desktop(port, settings.desktop_x11, &mut print_cli)?;
+                desktop::ensure_desktop(port, &DesktopSetup::from_settings(&settings), &mut print_cli)?;
                 println!("desktop: ready");
-                match dock::ensure_dock(port, &mut print_cli) {
+                match dock::ensure_dock(port, settings.ime, &mut print_cli) {
                     Ok(status) => println!("dock: {status}"),
                     Err(e) => eprintln!("docker desktop: warning: the dock did not start: {e}"),
                 }
             } else {
                 println!("desktop: it starts with the engine (myvm docker start)");
+            }
+            if let Some(hint) = desktop::ram_hint(entry.def.ram_mib, true, &entry.config_path.display().to_string()) {
+                println!("{hint}");
             }
             println!(
                 "The display window needs the engine restarted once to pick up --gui-on-demand: \
@@ -651,12 +663,14 @@ fn run_desktop(opts: &DesktopOpts) -> Result<(), String> {
         }
         DesktopCommand::Status => {
             println!("desktop setting: {}, X11 for containers: {}", on_off(settings.desktop), on_off(settings.desktop_x11));
+            let layout = keyboard::resolve_layout(&settings.xkb_layout, keyboard::host_langid);
+            println!("keyboard: {} (in use: {layout}), Chinese input: {}", settings.xkb_layout, on_off(settings.ime));
             if !running {
                 println!("desktop: engine stopped");
                 println!("dock: engine stopped");
             } else {
-                println!("desktop: {}", desktop::desktop_status(port));
-                println!("dock: {}", dock::dock_status(port));
+                println!("desktop: {}", desktop::desktop_status(port, settings.ime));
+                println!("dock: {}", dock::dock_status(port, settings.ime));
             }
             Ok(())
         }
@@ -674,6 +688,12 @@ fn run_desktop(opts: &DesktopOpts) -> Result<(), String> {
             }
             desktop::open_terminal(port, container)?;
             println!("desktop: opened a terminal attached to {container}");
+            Ok(())
+        }
+        DesktopCommand::Layout(layout) => {
+            set_desktop_layout(&entry, layout)?;
+            println!("desktop keyboard: {layout} for '{}'", entry.def.name);
+            println!("It applies the next time the desktop starts (myvm docker desktop open, or the next engine start).");
             Ok(())
         }
     }
@@ -701,9 +721,9 @@ pub(crate) fn prepare_desktop(
     if !settings.desktop {
         return Err("The desktop is off. Turn it on in the Docker panel.".to_owned());
     }
-    desktop::ensure_desktop(api_port, settings.desktop_x11, progress)?;
+    desktop::ensure_desktop(api_port, &DesktopSetup::from_settings(settings), progress)?;
     // An app runs without the dock, so a dock that does not start is reported, not fatal.
-    if let Err(e) = dock::ensure_dock(api_port, progress) {
+    if let Err(e) = dock::ensure_dock(api_port, settings.ime, progress) {
         progress(DockerProgress::Log(format!("warning: the dock did not start: {e}")));
     }
     Ok(())
@@ -757,6 +777,34 @@ pub(crate) fn set_desktop(entry: &VmEntry, on: bool) -> Result<(), String> {
 /// next time the desktop container is created (`ensure_desktop` recreates it when the setting changed).
 pub(crate) fn set_desktop_x11(entry: &VmEntry, on: bool) -> Result<(), String> {
     save_docker_settings(entry, |settings| settings.desktop_x11 = on)
+}
+
+/// Save the desktop's keyboard layout (`auto` or an xkb name). It takes effect the next time the desktop starts,
+/// because `ensure_desktop` recreates the container when the layout changed. The variant is cleared, because a
+/// variant belongs to one layout.
+pub(crate) fn set_desktop_layout(entry: &VmEntry, layout: &str) -> Result<(), String> {
+    save_docker_settings(entry, |settings| {
+        settings.xkb_layout = layout.to_owned();
+        settings.xkb_variant.clear();
+    })
+}
+
+/// Save the Chinese input add-on choice. The desktop image changes with it, so the desktop restarts the next
+/// time it starts (`ensure_desktop` builds the other image).
+pub(crate) fn set_desktop_ime(entry: &VmEntry, on: bool) -> Result<(), String> {
+    save_docker_settings(entry, |settings| settings.ime = on)
+}
+
+/// Save which terminal the manager's Terminal buttons open (`console` or `foot`).
+pub(crate) fn set_terminal(entry: &VmEntry, terminal: &str) -> Result<(), String> {
+    save_docker_settings(entry, |settings| settings.terminal = terminal.to_owned())
+}
+
+/// Save the engine VM's RAM in its `vm.toml`, in MiB. The engine must be restarted for it to take effect.
+pub(crate) fn set_engine_ram(entry: &VmEntry, ram_mib: u64) -> Result<(), String> {
+    let mut def = entry.def.clone();
+    def.ram_mib = ram_mib;
+    def.save(&entry.config_path).map_err(|e| format!("write {}: {e}", entry.config_path.display()))
 }
 
 fn save_docker_settings(entry: &VmEntry, change: impl FnOnce(&mut DockerSettings)) -> Result<(), String> {

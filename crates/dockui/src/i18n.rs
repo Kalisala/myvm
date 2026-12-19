@@ -291,6 +291,108 @@ pub fn desktop_x11_saved(l: Locale) -> &'static str {
     )
 }
 
+/// The Desktop card's keyboard dropdown label, and the name of each layout it offers.
+pub fn desktop_keyboard_label(l: Locale) -> &'static str {
+    l.pick("Keyboard", "鍵盤")
+}
+
+/// The name of a keyboard layout in the dropdown, by its xkb name. `auto` follows the Windows keyboard.
+/// Any other name is shown as it is.
+pub fn keyboard_layout_label(l: Locale, layout: &str) -> String {
+    let (en, zh) = match layout {
+        "auto" => ("Auto (follow Windows)", "自動（跟隨 Windows）"),
+        "us" => ("US", "美式"),
+        "gb" => ("UK", "英式"),
+        "de" => ("German", "德文"),
+        "fr" => ("French", "法文"),
+        "es" => ("Spanish", "西班牙文"),
+        "it" => ("Italian", "義大利文"),
+        "br" => ("Portuguese (Brazil)", "巴西葡萄牙文"),
+        "jp" => ("Japanese", "日文"),
+        "kr" => ("Korean", "韓文"),
+        "tw" => ("Chinese (Taiwan)", "繁體中文（台灣）"),
+        "cn" => ("Chinese (China)", "簡體中文（中國）"),
+        "ru" => ("Russian", "俄文"),
+        "se" => ("Swedish", "瑞典文"),
+        "no" => ("Norwegian", "挪威文"),
+        "dk" => ("Danish", "丹麥文"),
+        "fi" => ("Finnish", "芬蘭文"),
+        "pl" => ("Polish", "波蘭文"),
+        "tr" => ("Turkish", "土耳其文"),
+        "cz" => ("Czech", "捷克文"),
+        "hu" => ("Hungarian", "匈牙利文"),
+        other => return other.to_owned(),
+    };
+    l.pick(en, zh).to_owned()
+}
+
+/// The Chinese input checkbox, with the size the add-on adds, and its tooltip.
+pub fn desktop_ime_label(l: Locale, add_on_mb: u64) -> String {
+    match l {
+        Locale::EnUs => format!("Chinese input (adds about {add_on_mb} MB)"),
+        Locale::ZhTw => format!("中文輸入（約增加 {add_on_mb} MB）"),
+    }
+}
+
+pub fn desktop_ime_tooltip(l: Locale) -> &'static str {
+    l.pick(
+        "Adds the fcitx5 input method with the chewing engine. Ctrl+Space switches it on and off. The desktop restarts to apply it.",
+        "加入 fcitx5 輸入法與注音（chewing）引擎。Ctrl+Space 切換開關。桌面會重新啟動以套用。",
+    )
+}
+
+/// The Terminal dropdown: its label, and each choice's name.
+pub fn desktop_terminal_label(l: Locale) -> &'static str {
+    l.pick("Terminal", "終端機")
+}
+
+pub fn terminal_choice_label(l: Locale, choice: &str) -> &'static str {
+    match choice {
+        "foot" => l.pick("Terminal on the desktop", "桌面上的終端機"),
+        _ => l.pick("Windows console", "Windows 主控台"),
+    }
+}
+
+/// The engine RAM hint on the Desktop card, when the engine has less RAM than the desktop recommends.
+pub fn desktop_ram_hint(l: Locale, ram_mib: u64) -> String {
+    match l {
+        Locale::EnUs => format!(
+            "The engine has {ram_mib} MiB of RAM. The desktop works best with 6 GiB (6144 MiB)."
+        ),
+        Locale::ZhTw => format!("引擎的記憶體為 {ram_mib} MiB。桌面最好使用 6 GiB（6144 MiB）。"),
+    }
+}
+
+pub fn desktop_ram_button(l: Locale) -> &'static str {
+    l.pick("Set to 6 GiB", "設為 6 GiB")
+}
+
+/// The notices of the desktop's keyboard, Chinese input, terminal and RAM settings.
+pub fn desktop_layout_saved(l: Locale) -> &'static str {
+    l.pick(
+        "Saved. The desktop uses it the next time it starts.",
+        "已儲存。下次桌面啟動時使用。",
+    )
+}
+
+pub fn desktop_ime_saved(l: Locale) -> &'static str {
+    l.pick(
+        "Saved. The desktop uses it the next time it starts.",
+        "已儲存。下次桌面啟動時使用。",
+    )
+}
+
+pub fn desktop_terminal_saved(l: Locale) -> &'static str {
+    l.pick("Saved. The Terminal buttons use it from now on.", "已儲存。終端機按鈕從現在起使用此設定。")
+}
+
+pub fn desktop_ram_saved(l: Locale) -> &'static str {
+    l.pick(
+        "Saved. Restart the engine (Stop, then Start) to use 6 GiB.",
+        "已儲存。請重新啟動引擎（停止後再啟動）以使用 6 GiB。",
+    )
+}
+
 /// Localized setup stepper captions.
 pub fn setup_step_label(l: Locale, index: usize) -> &'static str {
     if l == Locale::EnUs {

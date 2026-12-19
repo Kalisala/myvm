@@ -47,6 +47,9 @@ fn main() -> ExitCode {
     let cache_file = dockerkit::hub::cache_file_in(&cache_dir);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            // The Wayland app id: the desktop's labwc window rule (apps/myvm/assets/desktop/dock-rule.sh) matches it
+            // to place the window at the center of the screen.
+            .with_app_id("myvm-dock")
             .with_title("MyVM Docker")
             .with_inner_size([1000.0, 700.0])
             .with_min_inner_size([640.0, 420.0])

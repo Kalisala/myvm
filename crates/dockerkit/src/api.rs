@@ -1225,6 +1225,9 @@ pub struct ContainerSpec {
     /// Size of `/dev/shm` in bytes. `None` keeps the engine's default (64 MiB).
     pub shm_size: Option<u64>,
     pub restart_unless_stopped: bool,
+    /// Restart only after a failure, at most this many times (`on-failure:N`). A clean exit stays stopped.
+    /// Takes precedence over `restart_unless_stopped`, which it replaces when set.
+    pub restart_on_failure: Option<u32>,
     pub labels: BTreeMap<String, String>,
 }
 
@@ -1287,7 +1290,9 @@ pub fn create_body(spec: &ContainerSpec) -> serde_json::Value {
     if let Some(bytes) = spec.shm_size {
         host_config["ShmSize"] = json!(bytes);
     }
-    if spec.restart_unless_stopped {
+    if let Some(retries) = spec.restart_on_failure {
+        host_config["RestartPolicy"] = json!({"Name": "on-failure", "MaximumRetryCount": retries});
+    } else if spec.restart_unless_stopped {
         host_config["RestartPolicy"] = json!({"Name": "unless-stopped"});
     }
     body["HostConfig"] = host_config;
@@ -3008,6 +3013,25 @@ pub mod tests {
         assert_eq!(json["HostConfig"]["RestartPolicy"]["Name"], "unless-stopped");
         assert_eq!(json["Labels"]["io.myvm.app"], "nginx");
         assert!(json.get("Cmd").is_none(), "no Cmd unless the spec sets one");
+    }
+
+    #[test]
+    fn restart_on_failure_replaces_unless_stopped_and_a_plain_spec_has_no_policy() {
+        let on_failure = ContainerSpec {
+            name: "myvm-dock".into(),
+            image: "myvm/dock:abc".into(),
+            restart_on_failure: Some(5),
+            ..Default::default()
+        };
+        let body = create_body(&on_failure);
+        assert_eq!(body["HostConfig"]["RestartPolicy"], serde_json::json!({"Name": "on-failure", "MaximumRetryCount": 5}));
+
+        // Both set: the retry policy wins, so a closed window is not restarted by "unless-stopped".
+        let both = ContainerSpec { restart_unless_stopped: true, ..on_failure.clone() };
+        assert_eq!(create_body(&both)["HostConfig"]["RestartPolicy"]["Name"], "on-failure");
+
+        let plain = ContainerSpec { name: "p".into(), image: "alpine".into(), ..Default::default() };
+        assert!(create_body(&plain)["HostConfig"].get("RestartPolicy").is_none());
     }
 
     #[test]

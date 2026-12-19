@@ -18,6 +18,9 @@ pub const APP_RUN_DIR: &str = "/tmp/myvm-desktop";
 pub const APP_XDG_RUNTIME_DIR: &str = "/tmp/myvm-desktop/wl";
 /// Shared memory for an app container. Firefox and Chromium crash with the 64 MiB default.
 pub const APP_SHM_BYTES: u64 = 1 << 30;
+/// Label on the desktop container: `1` when its Chinese input add-on (fcitx5) is installed. App containers
+/// read it from the desktop container to decide whether to get the input method's variables.
+pub const LABEL_DESKTOP_IME: &str = "io.myvm.desktop.ime";
 
 /// What a GUI container needs to draw on the desktop (doc section 3.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,8 +34,15 @@ pub struct DesktopAccess {
 }
 
 /// The access recipe for a GUI container. The Wayland directory is always shared. X11 is shared only
-/// when `x11` is on, and then `DISPLAY` is set too.
+/// when `x11` is on, and then `DISPLAY` is set too. Without the input method add-on, see [`desktop_access_with`].
 pub fn desktop_access(x11: bool) -> DesktopAccess {
+    desktop_access_with(x11, false)
+}
+
+/// [`desktop_access`] with the Chinese input add-on. When `ime` is on, the toolkits are told to use the
+/// fcitx input method (`GTK_IM_MODULE`, `QT_IM_MODULE`, `XMODIFIERS`), so text typed into a GTK or Qt app goes
+/// through fcitx5. The add-on is installed in the desktop image by its `IME` build argument.
+pub fn desktop_access_with(x11: bool, ime: bool) -> DesktopAccess {
     let mut volumes = vec![(RUN_VOLUME.to_owned(), APP_RUN_DIR.to_owned())];
     let mut env = vec![
         format!("XDG_RUNTIME_DIR={APP_XDG_RUNTIME_DIR}"),
@@ -43,14 +53,25 @@ pub fn desktop_access(x11: bool) -> DesktopAccess {
         volumes.push((X11_VOLUME.to_owned(), X11_DIR.to_owned()));
         env.push("DISPLAY=:0".to_owned());
     }
+    if ime {
+        env.extend(IME_ENV.iter().map(|entry| (*entry).to_owned()));
+    }
     DesktopAccess { volumes, env, shm_size: APP_SHM_BYTES }
 }
+
+/// The input method variables of an app container when the Chinese input add-on is on.
+pub const IME_ENV: [&str; 3] = ["GTK_IM_MODULE=fcitx", "QT_IM_MODULE=fcitx", "XMODIFIERS=@im=fcitx"];
 
 /// Give `spec` the access of [`desktop_access`]: its mounts, environment, shared memory and the
 /// `io.myvm.desktop=1` label. Anything the spec already sets keeps its value. A mount or variable
 /// already there is not added twice, and shared memory keeps the larger size.
 pub fn apply_desktop_access(spec: &mut ContainerSpec, x11: bool) {
-    let access = desktop_access(x11);
+    apply_desktop_access_with(spec, x11, false);
+}
+
+/// [`apply_desktop_access`] with the Chinese input add-on, see [`desktop_access_with`].
+pub fn apply_desktop_access_with(spec: &mut ContainerSpec, x11: bool, ime: bool) {
+    let access = desktop_access_with(x11, ime);
     for (volume, target) in access.volumes {
         if !spec.volumes.iter().any(|(_, existing)| *existing == target) {
             spec.volumes.push((volume, target));
@@ -116,5 +137,42 @@ mod tests {
         apply_desktop_access(&mut plain, false);
         assert_eq!(plain.shm_size, Some(1 << 30));
         assert_eq!(plain.volumes.len(), 1);
+    }
+
+    #[test]
+    fn the_input_method_variables_are_added_only_when_ime_is_on() {
+        let off = desktop_access_with(false, false);
+        assert_eq!(off, desktop_access(false), "the old recipe is the ime-off recipe");
+        assert!(!off.env.iter().any(|e| e.starts_with("GTK_IM_MODULE") || e.starts_with("XMODIFIERS")));
+
+        let on = desktop_access_with(false, true);
+        for wanted in ["GTK_IM_MODULE=fcitx", "QT_IM_MODULE=fcitx", "XMODIFIERS=@im=fcitx"] {
+            assert!(on.env.contains(&wanted.to_owned()), "{wanted} missing from {:?}", on.env);
+        }
+        assert_eq!(on.env.len(), off.env.len() + 3);
+        assert_eq!(on.volumes, off.volumes, "input does not change the mounts");
+        assert_eq!(on.shm_size, off.shm_size);
+    }
+
+    #[test]
+    fn applying_the_input_method_keeps_what_the_spec_sets_and_is_idempotent() {
+        let mut spec = ContainerSpec {
+            name: "app".into(),
+            image: "alpine".into(),
+            env: vec!["QT_IM_MODULE=ibus".into()],
+            ..Default::default()
+        };
+        apply_desktop_access_with(&mut spec, false, true);
+        assert!(spec.env.contains(&"QT_IM_MODULE=ibus".to_owned()), "the spec's own value wins");
+        assert!(!spec.env.contains(&"QT_IM_MODULE=fcitx".to_owned()));
+        assert!(spec.env.contains(&"GTK_IM_MODULE=fcitx".to_owned()));
+        let once = spec.clone();
+        apply_desktop_access_with(&mut spec, false, true);
+        assert_eq!(spec, once);
+
+        // The old entry point adds no input method variables.
+        let mut plain = ContainerSpec { name: "app".into(), image: "alpine".into(), ..Default::default() };
+        apply_desktop_access(&mut plain, false);
+        assert!(!plain.env.iter().any(|e| e.starts_with("GTK_IM_MODULE")));
     }
 }

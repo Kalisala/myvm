@@ -39,6 +39,12 @@ const BINARY_NAME: &str = "myvm-dock";
 const DEV_DIR: [&str; 4] = ["apps", "myvm", "assets", "dock"];
 /// Shared memory for the dock. Mesa and egui's texture uploads need more than the 64 MiB default.
 const SHM_BYTES: u64 = 256 << 20;
+/// The dock's restart policy: `on-failure` with this many retries. A window closed by the user exits with
+/// status 0, so the dock stays closed, and the desktop's Docker manager entry (or Super+D) starts it again. A
+/// crash is retried a few times.
+pub const RESTART_RETRIES: u32 = 5;
+/// The restart policy name the dock must have (`HostConfig.RestartPolicy.Name` in the inspect result).
+const RESTART_POLICY_NAME: &str = "on-failure";
 
 /// The dock image's Dockerfile, embedded at build time.
 const DOCKERFILE: &str = include_str!("../../assets/dock/Dockerfile");
@@ -85,10 +91,10 @@ pub fn dock_image_tag(dockerfile: &str, base_tag: &str, binary: &[u8]) -> String
     format!("{DOCK_REPO}:{}", asset_hash(&[dockerfile.as_bytes(), base_tag.as_bytes(), binary]))
 }
 
-/// The tag this build wants for `binary`: [`dock_image_tag`] with the embedded Dockerfile and the current
-/// desktop image tag.
-pub fn wanted_image_tag(binary: &[u8]) -> String {
-    dock_image_tag(DOCKERFILE, &desktop_image_tag(), binary)
+/// The tag this build wants for `binary`: [`dock_image_tag`] with the embedded Dockerfile and the desktop image
+/// it builds on, which depends on the Chinese input choice `ime`.
+pub fn wanted_image_tag(binary: &[u8], ime: bool) -> String {
+    dock_image_tag(DOCKERFILE, &desktop_image_tag(ime), binary)
 }
 
 /// The build context of the dock image as a tar archive: the Dockerfile, and the binary it copies in.
@@ -101,10 +107,10 @@ pub fn dock_context_tar(binary: &[u8]) -> Result<Vec<u8>, String> {
 
 /// The dock container's spec for `image`. It has the desktop's runtime volume and Wayland environment, as an
 /// app gets them from [`desktop_access`] (without X11, which the dock does not use). It also has the engine's
-/// port for its client, host networking, no privileges, and a restart unless stopped. It does not take
-/// `apply_desktop_access`: that would raise the shared memory to 1 GiB and label the dock as a desktop app.
-/// The engine's `/srv/myvm` folder is bind-mounted read-write at the same path, so config files exported
-/// there are on the engine's filesystem and survive a dock restart.
+/// port for its client, host networking, no privileges, and a restart on failure only (see [`RESTART_RETRIES`]).
+/// It does not take `apply_desktop_access`: that would raise the shared memory to 1 GiB and label the dock as a
+/// desktop app. The engine's `/srv/myvm` folder is bind-mounted read-write at the same path, so config files
+/// exported there are on the engine's filesystem and survive a dock restart.
 pub fn dock_spec(image: &str) -> ContainerSpec {
     let access = desktop_access(false);
     let mut env = access.env;
@@ -117,7 +123,8 @@ pub fn dock_spec(image: &str) -> ContainerSpec {
         binds: vec![(SRV_MYVM.to_owned(), SRV_MYVM.to_owned())],
         network_mode: Some("host".to_owned()),
         shm_size: Some(SHM_BYTES),
-        restart_unless_stopped: true,
+        restart_unless_stopped: false,
+        restart_on_failure: Some(RESTART_RETRIES),
         labels: BTreeMap::from([
             (LABEL_DOCK.to_owned(), "1".to_owned()),
             (LABEL_DOCK_IMAGE.to_owned(), image.to_owned()),
@@ -146,10 +153,10 @@ pub fn find_dock_binary(exe_dir: &Path, exists: impl Fn(&Path) -> bool) -> Optio
         .find(|candidate| exists(candidate))
 }
 
-/// Whether a dock container with this inspect JSON lacks the `/srv/myvm` bind mount that [`dock_spec`] gives it.
-/// Such a dock was made by an older build, and a change to the spec alone does not recreate a running container,
-/// so [`ensure_dock`] recreates it.
-pub fn dock_needs_recreate(inspect: &Value) -> bool {
+/// Why a dock container with this inspect JSON does not match [`dock_spec`], or `None` when it does. A dock
+/// without the `/srv/myvm` bind mount, or with another restart policy, was made by an older build. A change to
+/// the spec alone does not recreate a running container, so [`ensure_dock`] recreates it.
+pub fn dock_spec_mismatch(inspect: &Value) -> Option<&'static str> {
     let has_srv = inspect.get("Mounts").and_then(Value::as_array).is_some_and(|mounts| {
         mounts.iter().any(|mount| {
             mount.get("Type").and_then(Value::as_str) == Some("bind")
@@ -157,32 +164,50 @@ pub fn dock_needs_recreate(inspect: &Value) -> bool {
                 && mount.get("Destination").and_then(Value::as_str) == Some(SRV_MYVM)
         })
     });
-    !has_srv
+    if !has_srv {
+        return Some("does not mount /srv/myvm");
+    }
+    let policy = inspect.pointer("/HostConfig/RestartPolicy/Name").and_then(Value::as_str);
+    if policy != Some(RESTART_POLICY_NAME) {
+        return Some("has another restart policy");
+    }
+    None
 }
 
-/// Make sure the dock runs on the engine at `port`. Builds the image if it is missing (on top of the desktop
-/// image, which must be built). Creates the container if it is missing. Recreates it if it was made from
-/// another image, is not running, or lacks the `/srv/myvm` mount. Then starts it. It returns without waiting for the window: the dock is a
-/// client, and the desktop must already be up (`desktop::ensure_desktop`). With no binary it logs a line and
-/// returns [`DockStatus::BinaryMissing`]. Build output goes to `progress`.
-pub fn ensure_dock(port: u16, progress: &mut dyn FnMut(DockerProgress)) -> Result<DockStatus, String> {
+/// Whether the dock container must be recreated to match [`dock_spec`]. See [`dock_spec_mismatch`].
+pub fn dock_needs_recreate(inspect: &Value) -> bool {
+    dock_spec_mismatch(inspect).is_some()
+}
+
+/// Make sure the dock runs on the engine at `port`. Builds the image if it is missing, on top of the desktop
+/// image for the Chinese input choice `ime` (which must be built). Creates the container if it is missing.
+/// Recreates it if it was made from another image, is not running, or does not match [`dock_spec`]. Then starts
+/// it. It returns without waiting for the window: the dock is a client, and the desktop must already be up
+/// (`desktop::ensure_desktop`). With no binary it logs a line and returns [`DockStatus::BinaryMissing`]. Build
+/// output goes to `progress`.
+pub fn ensure_dock(port: u16, ime: bool, progress: &mut dyn FnMut(DockerProgress)) -> Result<DockStatus, String> {
     let binary = match locate_dock_binary() {
         Some(path) => Some(fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?),
         None => None,
     };
-    ensure_dock_with(port, binary.as_deref(), progress)
+    ensure_dock_with(port, binary.as_deref(), ime, progress)
 }
 
 /// [`ensure_dock`] with the binary's bytes already read. `None` means there is no binary.
-fn ensure_dock_with(port: u16, binary: Option<&[u8]>, progress: &mut dyn FnMut(DockerProgress)) -> Result<DockStatus, String> {
+fn ensure_dock_with(
+    port: u16,
+    binary: Option<&[u8]>,
+    ime: bool,
+    progress: &mut dyn FnMut(DockerProgress),
+) -> Result<DockStatus, String> {
     let Some(binary) = binary else {
         progress(DockerProgress::Log("the myvm-dock binary is not installed, so the dock is not started".to_owned()));
         return Ok(DockStatus::BinaryMissing);
     };
 
-    let tag = wanted_image_tag(binary);
+    let tag = wanted_image_tag(binary, ime);
     if !api::image_exists(port, &tag) {
-        let base = desktop_image_tag();
+        let base = desktop_image_tag(ime);
         if !api::image_exists(port, &base) {
             return Err(format!("the desktop image {base} is not built; the dock is built on top of it"));
         }
@@ -197,9 +222,9 @@ fn ensure_dock_with(port: u16, binary: Option<&[u8]>, progress: &mut dyn FnMut(D
     let existing = find_dock(port)?;
     let current = existing.as_ref().is_some_and(|c| c.labels.get(LABEL_DOCK_IMAGE) == Some(&tag));
     let running = existing.as_ref().is_some_and(|c| matches!(c.state.as_str(), "running" | "restarting"));
-    // Only a running, current dock can be left alone, and only if it has the /srv/myvm mount.
-    let missing_mount = current && running && dock_needs_recreate(&api::inspect_container_raw(port, DOCK_CONTAINER)?);
-    if current && running && !missing_mount {
+    // Only a running, current dock can be left alone, and only if it matches the spec.
+    let inspect = if current && running { Some(api::inspect_container_raw(port, DOCK_CONTAINER)?) } else { None };
+    if inspect.as_ref().is_some_and(|inspect| !dock_needs_recreate(inspect)) {
         return Ok(DockStatus::Running);
     }
     if existing.is_some() {
@@ -208,7 +233,7 @@ fn ensure_dock_with(port: u16, binary: Option<&[u8]>, progress: &mut dyn FnMut(D
         } else if !running {
             "is not running"
         } else {
-            "does not mount /srv/myvm"
+            inspect.as_ref().and_then(dock_spec_mismatch).unwrap_or("does not match its settings")
         };
         progress(DockerProgress::Log(format!("the dock container {reason}; recreating it")));
         api::container_action(port, DOCK_CONTAINER, ContainerAction::Remove)?;
@@ -227,23 +252,24 @@ pub fn remove_dock(port: u16) -> Result<(), String> {
     }
 }
 
-/// What the dock is doing on the engine at `port`. It reads the binary, because the image tag depends on it.
-pub fn dock_status(port: u16) -> DockStatus {
+/// What the dock is doing on the engine at `port`, for the Chinese input choice `ime`. It reads the binary,
+/// because the image tag depends on it.
+pub fn dock_status(port: u16, ime: bool) -> DockStatus {
     if !api::ping(port) {
         return DockStatus::Failed("the engine is not answering".to_owned());
     }
     match locate_dock_binary() {
         None => DockStatus::BinaryMissing,
         Some(path) => match fs::read(&path) {
-            Ok(binary) => dock_status_with(port, &binary),
+            Ok(binary) => dock_status_with(port, &binary, ime),
             Err(e) => DockStatus::Failed(format!("read {}: {e}", path.display())),
         },
     }
 }
 
 /// [`dock_status`] with the binary's bytes already read.
-fn dock_status_with(port: u16, binary: &[u8]) -> DockStatus {
-    let tag = wanted_image_tag(binary);
+fn dock_status_with(port: u16, binary: &[u8], ime: bool) -> DockStatus {
+    let tag = wanted_image_tag(binary, ime);
     let image_built = api::image_exists(port, &tag);
     match find_dock(port) {
         Ok(found) => {
@@ -318,7 +344,7 @@ mod tests {
             dock_image_tag("a", "bc", b""),
             "bytes moved from one part into the next change the tag"
         );
-        assert!(wanted_image_tag(BINARY).starts_with("myvm/dock:"));
+        assert!(wanted_image_tag(BINARY, false).starts_with("myvm/dock:"));
     }
 
     #[test]
@@ -353,7 +379,8 @@ mod tests {
         assert_eq!(spec.binds, vec![("/srv/myvm".to_owned(), "/srv/myvm".to_owned())], "the engine's config folder, read-write");
         assert!(spec.binds_ro.is_empty());
         assert_eq!(spec.shm_size, Some(256 << 20));
-        assert!(spec.restart_unless_stopped);
+        assert!(!spec.restart_unless_stopped, "a closed window is not started again by the engine");
+        assert_eq!(spec.restart_on_failure, Some(5), "a crash is retried five times");
         assert_eq!(spec.labels.get("io.myvm.dock").map(String::as_str), Some("1"));
         assert_eq!(spec.labels.get("io.myvm.dock.image").map(String::as_str), Some("myvm/dock:abc123"));
         assert!(!spec.labels.contains_key("io.myvm.desktop"), "the dock is not an app on the desktop");
@@ -378,7 +405,10 @@ mod tests {
         let body = api::create_body(&dock_spec("myvm/dock:abc123"));
         assert_eq!(body["HostConfig"]["NetworkMode"], "host");
         assert_eq!(body["HostConfig"]["ShmSize"], 256u64 << 20);
-        assert_eq!(body["HostConfig"]["RestartPolicy"], serde_json::json!({"Name": "unless-stopped"}));
+        assert_eq!(
+            body["HostConfig"]["RestartPolicy"],
+            serde_json::json!({"Name": "on-failure", "MaximumRetryCount": 5})
+        );
         assert!(body["HostConfig"].get("Privileged").is_none(), "not privileged");
         assert_eq!(
             body["HostConfig"]["Mounts"],
@@ -428,7 +458,7 @@ mod tests {
     fn without_a_binary_nothing_is_started_and_the_engine_is_not_called() {
         let (port, seen) = scripted_engine(vec![]);
         let mut logs = Vec::new();
-        let status = ensure_dock_with(port, None, &mut |p| logs.push(p)).unwrap();
+        let status = ensure_dock_with(port, None, false, &mut |p| logs.push(p)).unwrap();
         assert_eq!(status, DockStatus::BinaryMissing);
         assert!(seen.lock().unwrap().is_empty(), "no engine calls");
         assert!(matches!(&logs[..], [DockerProgress::Log(line)] if line.contains("not installed")), "{logs:?}");
@@ -436,9 +466,9 @@ mod tests {
 
     #[test]
     fn a_missing_dock_image_is_built_on_the_desktop_image_then_created_and_started() {
-        let tag = wanted_image_tag(BINARY);
+        let tag = wanted_image_tag(BINARY, false);
         let hash = tag.split_once(':').unwrap().1.to_owned();
-        let base = desktop_image_tag();
+        let base = desktop_image_tag(false);
         let base_hash = base.split_once(':').unwrap().1.to_owned();
         let build_path = leak(format!(
             "/build?t=myvm%2Fdock%3A{hash}&rm=1&forcerm=1&buildargs=%7B%22BASE%22%3A%22myvm%2Fdesktop%3A{base_hash}%22%7D"
@@ -453,7 +483,7 @@ mod tests {
             ("/containers/myvm-dock/start", vec![http("204 No Content", "")]),
         ]);
         let mut logs = Vec::new();
-        let status = ensure_dock_with(port, Some(BINARY), &mut |p| logs.push(p)).unwrap();
+        let status = ensure_dock_with(port, Some(BINARY), false, &mut |p| logs.push(p)).unwrap();
         assert_eq!(status, DockStatus::Running);
         assert!(logs.contains(&DockerProgress::Log("Step 1/5 : ARG BASE".to_owned())), "{logs:?}");
 
@@ -469,10 +499,15 @@ mod tests {
         assert_eq!(body["Labels"]["io.myvm.dock.image"], serde_json::json!(tag));
     }
 
-    /// An inspect answer for the dock, with or without its `/srv/myvm` bind.
-    fn dock_inspect(with_srv: bool) -> String {
+    /// An inspect answer for the dock, with or without its `/srv/myvm` bind, and with the given restart policy.
+    fn dock_inspect_with(with_srv: bool, policy: &str) -> String {
         let srv = if with_srv { r#"{"Type":"bind","Source":"/srv/myvm","Destination":"/srv/myvm","RW":true}"# } else { "" };
-        format!(r#"{{"Id":"d1","Mounts":[{srv}]}}"#)
+        format!(r#"{{"Id":"d1","Mounts":[{srv}],"HostConfig":{{"RestartPolicy":{{"Name":"{policy}","MaximumRetryCount":5}}}}}}"#)
+    }
+
+    /// An inspect answer for a dock with the `/srv/myvm` bind and the current restart policy.
+    fn dock_inspect(with_srv: bool) -> String {
+        dock_inspect_with(with_srv, "on-failure")
     }
 
     #[test]
@@ -491,7 +526,7 @@ mod tests {
 
     #[test]
     fn a_running_current_dock_without_the_srv_mount_is_recreated() {
-        let tag = wanted_image_tag(BINARY);
+        let tag = wanted_image_tag(BINARY, false);
         let (port, seen) = scripted_engine(vec![
             (leak(format!("/images/{tag}/json")), vec![http("200 OK", r#"{"Id":"sha256:a"}"#)]),
             ("/containers/json?all=1", vec![dock_list("running", &tag)]),
@@ -501,7 +536,7 @@ mod tests {
             ("/containers/myvm-dock/start", vec![http("204 No Content", "")]),
         ]);
         let mut logs = Vec::new();
-        assert_eq!(ensure_dock_with(port, Some(BINARY), &mut |p| logs.push(p)).unwrap(), DockStatus::Running);
+        assert_eq!(ensure_dock_with(port, Some(BINARY), false, &mut |p| logs.push(p)).unwrap(), DockStatus::Running);
         assert!(logs.iter().any(|p| matches!(p, DockerProgress::Log(l) if l.contains("/srv/myvm"))), "{logs:?}");
         let heads: Vec<String> = seen.lock().unwrap().iter().map(|(h, _)| h.lines().next().unwrap().to_owned()).collect();
         assert!(heads.contains(&"DELETE /containers/myvm-dock?force=1 HTTP/1.1".to_owned()), "{heads:?}");
@@ -509,15 +544,51 @@ mod tests {
     }
 
     #[test]
+    fn a_dock_with_another_restart_policy_needs_recreating() {
+        let current = serde_json::from_str::<Value>(&dock_inspect(true)).unwrap();
+        assert!(!dock_needs_recreate(&current));
+        assert_eq!(dock_spec_mismatch(&current), None);
+
+        let unless_stopped = serde_json::from_str::<Value>(&dock_inspect_with(true, "unless-stopped")).unwrap();
+        assert!(dock_needs_recreate(&unless_stopped), "a dock that restarts after a clean exit");
+        assert_eq!(dock_spec_mismatch(&unless_stopped), Some("has another restart policy"));
+
+        let no_policy = serde_json::json!({"Mounts": [{"Type": "bind", "Source": "/srv/myvm", "Destination": "/srv/myvm"}]});
+        assert!(dock_needs_recreate(&no_policy), "no policy at all is not on-failure");
+
+        // A missing mount is reported first, whatever the policy.
+        let no_mount = serde_json::from_str::<Value>(&dock_inspect_with(false, "unless-stopped")).unwrap();
+        assert_eq!(dock_spec_mismatch(&no_mount), Some("does not mount /srv/myvm"));
+    }
+
+    #[test]
+    fn a_running_dock_with_the_old_restart_policy_is_recreated() {
+        let tag = wanted_image_tag(BINARY, false);
+        let (port, seen) = scripted_engine(vec![
+            (leak(format!("/images/{tag}/json")), vec![http("200 OK", r#"{"Id":"sha256:a"}"#)]),
+            ("/containers/json?all=1", vec![dock_list("running", &tag)]),
+            ("/containers/myvm-dock/json", vec![http("200 OK", &dock_inspect_with(true, "unless-stopped"))]),
+            ("/containers/myvm-dock?force=1", vec![http("204 No Content", "")]),
+            ("/containers/create?name=myvm-dock", vec![http("201 Created", r#"{"Id":"new"}"#)]),
+            ("/containers/myvm-dock/start", vec![http("204 No Content", "")]),
+        ]);
+        let mut logs = Vec::new();
+        assert_eq!(ensure_dock_with(port, Some(BINARY), false, &mut |p| logs.push(p)).unwrap(), DockStatus::Running);
+        assert!(logs.iter().any(|p| matches!(p, DockerProgress::Log(l) if l.contains("restart policy"))), "{logs:?}");
+        let heads: Vec<String> = seen.lock().unwrap().iter().map(|(h, _)| h.lines().next().unwrap().to_owned()).collect();
+        assert!(heads.contains(&"DELETE /containers/myvm-dock?force=1 HTTP/1.1".to_owned()), "{heads:?}");
+    }
+
+    #[test]
     fn a_running_dock_on_the_current_image_is_left_alone() {
-        let tag = wanted_image_tag(BINARY);
+        let tag = wanted_image_tag(BINARY, false);
         let (port, seen) = scripted_engine(vec![
             (leak(format!("/images/{tag}/json")), vec![http("200 OK", r#"{"Id":"sha256:a"}"#)]),
             ("/containers/json?all=1", vec![dock_list("running", &tag)]),
             ("/containers/myvm-dock/json", vec![http("200 OK", &dock_inspect(true))]),
         ]);
         let mut logs = Vec::new();
-        let status = ensure_dock_with(port, Some(BINARY), &mut |p| logs.push(p)).unwrap();
+        let status = ensure_dock_with(port, Some(BINARY), false, &mut |p| logs.push(p)).unwrap();
         assert_eq!(status, DockStatus::Running);
         assert!(logs.is_empty(), "{logs:?}");
         let heads: Vec<String> = seen.lock().unwrap().iter().map(|(h, _)| h.lines().next().unwrap().to_owned()).collect();
@@ -526,7 +597,7 @@ mod tests {
 
     #[test]
     fn a_dock_on_an_older_image_label_is_removed_and_recreated() {
-        let tag = wanted_image_tag(BINARY);
+        let tag = wanted_image_tag(BINARY, false);
         let (port, seen) = scripted_engine(vec![
             (leak(format!("/images/{tag}/json")), vec![http("200 OK", r#"{"Id":"sha256:a"}"#)]),
             ("/containers/json?all=1", vec![dock_list("running", "myvm/dock:000000000000")]),
@@ -535,7 +606,7 @@ mod tests {
             ("/containers/myvm-dock/start", vec![http("204 No Content", "")]),
         ]);
         let mut logs = Vec::new();
-        assert_eq!(ensure_dock_with(port, Some(BINARY), &mut |p| logs.push(p)).unwrap(), DockStatus::Running);
+        assert_eq!(ensure_dock_with(port, Some(BINARY), false, &mut |p| logs.push(p)).unwrap(), DockStatus::Running);
         assert!(logs.iter().any(|p| matches!(p, DockerProgress::Log(l) if l.contains("older image"))), "{logs:?}");
         let heads: Vec<String> = seen.lock().unwrap().iter().map(|(h, _)| h.lines().next().unwrap().to_owned()).collect();
         assert!(heads.contains(&"DELETE /containers/myvm-dock?force=1 HTTP/1.1".to_owned()), "{heads:?}");
@@ -544,7 +615,7 @@ mod tests {
 
     #[test]
     fn a_stopped_dock_on_the_current_image_is_recreated_too() {
-        let tag = wanted_image_tag(BINARY);
+        let tag = wanted_image_tag(BINARY, false);
         let (port, seen) = scripted_engine(vec![
             (leak(format!("/images/{tag}/json")), vec![http("200 OK", r#"{"Id":"sha256:a"}"#)]),
             ("/containers/json?all=1", vec![dock_list("exited", &tag)]),
@@ -553,21 +624,37 @@ mod tests {
             ("/containers/myvm-dock/start", vec![http("204 No Content", "")]),
         ]);
         let mut logs = Vec::new();
-        assert_eq!(ensure_dock_with(port, Some(BINARY), &mut |p| logs.push(p)).unwrap(), DockStatus::Running);
+        assert_eq!(ensure_dock_with(port, Some(BINARY), false, &mut |p| logs.push(p)).unwrap(), DockStatus::Running);
         assert!(logs.iter().any(|p| matches!(p, DockerProgress::Log(l) if l.contains("not running"))), "{logs:?}");
         let heads: Vec<String> = seen.lock().unwrap().iter().map(|(h, _)| h.lines().next().unwrap().to_owned()).collect();
         assert!(heads.contains(&"DELETE /containers/myvm-dock?force=1 HTTP/1.1".to_owned()), "{heads:?}");
     }
 
     #[test]
-    fn the_dock_is_not_built_without_the_desktop_image_it_builds_on() {
-        let tag = wanted_image_tag(BINARY);
-        let base = desktop_image_tag();
+    fn the_dock_is_built_on_the_desktop_image_of_the_input_choice() {
+        let tag = wanted_image_tag(BINARY, true);
+        let base = desktop_image_tag(true);
+        assert_ne!(tag, wanted_image_tag(BINARY, false), "a different base gives a different dock image");
+        assert!(base.starts_with("myvm/desktop:"));
         let (port, seen) = scripted_engine(vec![
             (leak(format!("/images/{tag}/json")), vec![http("404 Not Found", r#"{"message":"no such image"}"#)]),
             (leak(format!("/images/{base}/json")), vec![http("404 Not Found", r#"{"message":"no such image"}"#)]),
         ]);
-        let err = ensure_dock_with(port, Some(BINARY), &mut |_| {}).unwrap_err();
+        let err = ensure_dock_with(port, Some(BINARY), true, &mut |_| {}).unwrap_err();
+        assert!(err.contains(&base), "the error names the input-choice desktop image: {err}");
+        let heads: Vec<String> = seen.lock().unwrap().iter().map(|(h, _)| h.lines().next().unwrap().to_owned()).collect();
+        assert!(heads.iter().all(|h| !h.starts_with("POST")), "{heads:?}");
+    }
+
+    #[test]
+    fn the_dock_is_not_built_without_the_desktop_image_it_builds_on() {
+        let tag = wanted_image_tag(BINARY, false);
+        let base = desktop_image_tag(false);
+        let (port, seen) = scripted_engine(vec![
+            (leak(format!("/images/{tag}/json")), vec![http("404 Not Found", r#"{"message":"no such image"}"#)]),
+            (leak(format!("/images/{base}/json")), vec![http("404 Not Found", r#"{"message":"no such image"}"#)]),
+        ]);
+        let err = ensure_dock_with(port, Some(BINARY), false, &mut |_| {}).unwrap_err();
         assert!(err.contains("is not built"), "{err}");
         let heads: Vec<String> = seen.lock().unwrap().iter().map(|(h, _)| h.lines().next().unwrap().to_owned()).collect();
         assert!(!heads.iter().any(|h| h.starts_with("POST")), "{heads:?}");
@@ -575,17 +662,17 @@ mod tests {
 
     #[test]
     fn status_reads_the_engine_for_a_running_current_dock() {
-        let tag = wanted_image_tag(BINARY);
+        let tag = wanted_image_tag(BINARY, false);
         let (port, _) = scripted_engine(vec![
             (leak(format!("/images/{tag}/json")), vec![http("200 OK", r#"{"Id":"sha256:a"}"#)]),
             ("/containers/json?all=1", vec![dock_list("running", &tag)]),
         ]);
-        assert_eq!(dock_status_with(port, BINARY), DockStatus::Running);
+        assert_eq!(dock_status_with(port, BINARY, false), DockStatus::Running);
     }
 
     #[test]
     fn remove_dock_removes_a_container_and_does_nothing_when_there_is_none() {
-        let tag = wanted_image_tag(BINARY);
+        let tag = wanted_image_tag(BINARY, false);
         let (port, seen) = scripted_engine(vec![
             ("/containers/json?all=1", vec![dock_list("running", &tag)]),
             ("/containers/myvm-dock?force=1", vec![http("204 No Content", "")]),
