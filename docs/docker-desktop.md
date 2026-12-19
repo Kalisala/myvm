@@ -864,3 +864,146 @@ Run on the real engine (Docker 29.10.2) after a release build and a rebuilt dock
   host scale (guest 1600x1000 shown in a 1280x800 logical window); phase 3 (window placement and DPI) covers it.
 - Test harness note: at 125 % host scaling, injected client coordinates map to guest pixels at 1.25x, and `PrintWindow`
   only captures the top-left logical area; use `grim` inside the desktop container and `docker cp` for a full screenshot.
+
+## 18. Phase 2b slice C1 results (2026-12-19): images engine (install, commit, build, replace)
+
+Delivered (engine and state only, no UI; the C2 brief covers the windows). `dockerkit::api` gains `CommitSpec`,
+`commit_path` and `commit_container` (`POST /commit`, `pause` on by default in the form), the validators
+`valid_image_repo` and `valid_image_tag`, `exec_create_as` and `exec_capture_as` (environment and user), and
+`exec_stream`, which passes stdout and stderr chunks on as they arrive (`FrameDecoder` for the framed stream, `LineSplitter`
+for lines, with `\r` progress lines reduced to their last segment). `container_changes_summary` counts added, modified
+and deleted paths. Builds take `BuildOptions` (no cache, pull) and return the image id, from the aux event when the engine
+sends one and otherwise from the `Successfully built` line. A build or exec can be cancelled with `CANCELLED`.
+
+New modules: `pkgmgr` detects the package manager (apk, apt-get, dnf, yum, zypper) from `/etc/os-release`, falling back to
+a probe, validates package names, builds install and remove steps (apt refreshes its index first and runs
+non-interactive; names come after `--`), and runs them through `PkgEngine` with an `InstallSession` state machine.
+`log_buffer` keeps the newest 5000 lines and counts the dropped ones. `commit_flow` holds the commit form (default repository
+`myvm/<container>`, tag `latest`, pause on), its validation, the changes view (`/proc`, `/sys`, `/dev`, `/run` and `/tmp` are
+hidden until asked for), Dockerfile instruction helpers, `replace_container_image` and `commit_then_recreate`. `dockerfile`
+stores projects in `/srv/myvm/dockerfiles/<name>/Dockerfile` through the files engine, deletes them as root, offers four
+templates (alpine, debian-slim, node, python), lints a Dockerfile, reads its `FROM` lines, and runs builds (`BuildForm`,
+`run_build`, `BuildSession`). `editor_state` gains `keep_layer_changes` (refused unless the container has changed files),
+the commit form, `commit_problems`, and `committed_image`. With the flag on, `run_apply` creates the new volumes, commits,
+and recreates from the new image.
+
+Checked: unit tests only. `cargo clippy --workspace --all-targets -- -D warnings` is clean, and `cargo test --workspace`
+gives 1071 passed, 0 failed, 8 ignored (979 passed, 7 ignored before this slice). The one new ignored test is
+`crates/dockerkit/tests/live_images.rs`; it installs `jq` in an `rtest-img` container from `nginx:alpine`, commits it as
+`myvm/rtest-img:t1`, builds `FROM myvm/rtest-img:t1` running `jq --version`, and replaces the container's image. It was
+not run, and no engine was started or stopped and no container was touched.
+
+Not verified live: the install and its streamed output, the commit endpoint's `pause` and `changes` handling, the build
+stream's aux id and cancellation, `exec_stream` closing on cancel, and the image replacement on the real engine.
+
+Deviations and limits:
+- Resolved in C2: `RecreateStep::Committing` is the first step of a keep-my-changes apply, and a failed commit is reported
+  as `RecreateError` with step `Committing`, `rolled_back` true and no kept name. The stepper shows the commit step.
+- Resolved in C2: `run_apply` returns an `ApplyRun` with the committed image, so `committed_image` is known after a failed
+  recreate and after a failed inspect too. The Failed screen says "The changes were saved as image <tag>".
+- `replace_container_image` takes an extra image-inspect closure, so the environment an image brings can be told apart
+  from the container's own (the same rule as the editor form).
+- `InstallSession` stores success as `Phase::Done(InstallOutcome)`, not `Done { ok }`; a failure is `Phase::Failed`.
+- The package probe runs a `sh -c` loop over the managers in a fixed order, not `command -v a b c`. Its behaviour on
+  non-Alpine images is covered only by unit tests of the probe's command and its result parsing.
+- Cancelling `exec_stream` closes the connection. The command keeps running in the container, since the engine does not
+  stop it.
+- `commit_problems` does not check whether the tag exists, because it does not know the image list. The UI has to warn
+  about that (`CommitProblem::TagExists` is a warning).
+- The volumes for a keep-my-changes apply are created before the commit and report no progress, so a failed volume
+  creation is still reported before anything is stopped.
+
+## 19. Phase 2b slice C2 results (2026-12-19): image windows (install, commit, build, keep my changes)
+
+Delivered: the windows over the C1 engine and state, all in `dockui` and shared by the Windows manager and the dock.
+Nothing in `apps/` changed: the hosts route every new request through `AppsUi::dispatch`.
+
+- Container row: a "…" menu (tooltip "More actions") with "Install packages…" (running containers only) and
+  "Commit as image…". The menu is text, not a new icon.
+- Install packages (`install_window`): one window per container. It reads the package manager, takes a package box
+  that checks names as the user types, streams the install's output into a log, offers Cancel while it runs, and says
+  when the change persists (or not) after a restart. When the install succeeds, "Commit these changes…" opens the
+  commit window for the same container. The window stays open while the install runs.
+- Commit as image (`commit_window`): one window per container. It lists the changes (noisy system paths hidden until
+  asked), shows the commit form (repository, tag, comment, author, pause), and warns when the tag already exists. The
+  "Advanced" box holds the image's instructions; quick-insert adds a CMD, ENV, EXPOSE, WORKDIR or LABEL line from a kind
+  selector and two fields, and the engine checks each line. After a commit the window offers "Run a new container from
+  it" (opens the Docker Hub run form prefilled with the image), "Replace this container" (asks first, then shows the
+  recreate steps), and "Close". A failed replacement says whether the old container is back and offers a retry when it
+  rolled back. The window stays open while a commit or a replacement runs.
+- Build image (`dockerfile_window`): opened from "Build image…" in the Images header, enabled when the engine runs. It
+  lists the projects in `/srv/myvm/dockerfiles` when the dock runs; otherwise it works unsaved, with the reason shown.
+  New (asks for a name), Delete (asks first), the four starter templates inserted at the cursor, the lint list, the base
+  images, a tag, No cache, Pull, Save, Build with a log, Cancel, and after a build "Run it" and "Build again". Switching
+  projects with unsaved text asks first.
+- Container editor: "Keep these changes" on the General tab (only when the container has changed files), with a
+  compact commit form (repository, tag, comment). The confirm step says which image the container is committed as. The
+  steps list starts with "Committing the container to an image". The Done and Failed screens say where the changes were
+  saved when a commit ran.
+- `AppsRequest` gains `InstallPackages { id, name }`, `CommitContainer { id, name }`, `BuildImage` and
+  `RunPrefilled { image }`. `AppsUi` keeps the install and commit windows (one per container, focused when reopened,
+  polled each frame, pruned when closed) and the Dockerfile window (at most one).
+
+Engine and state changes: `RecreateStep::Committing` is first in the enum. `commit_flow` reports it before the commit, and
+`commit_failure` builds the error with that step. `editor_state::run_apply` returns `ApplyRun { committed, result }`, so
+the committed image is kept when the recreate fails. `pkgmgr` gains `draft_problem`, `can_start`, `can_cancel` and
+`ready_again`. The two new state modules are `commit_window_state` (phases, buttons, the commit form, the changes
+view, the replacement steps) and `dockerfile_window_state` (storage, projects, the text and build box, buttons). The
+i18n texts for all of these are in `i18n.rs`, in English and Traditional Chinese.
+
+Checked: unit tests only, with no engine started or stopped and no container touched. `cargo clippy --workspace
+--all-targets -- -D warnings` is clean. `cargo test --workspace` gives 1127 passed, 0 failed, 8 ignored (section 18
+recorded 1071 at the end of C1; the brief's baseline was 1072). The tests cover: the button enable matrix of each window
+per phase; install sessions with a fake streamed install; the commit form (TagExists warning, the form locks during a
+commit, a failed commit that keeps the form for a fix, the replacement steps and the retry); the Dockerfile window's
+storage modes, save, delete, build and the stopped-dock case; `editor_state` for the Committing step and the committed
+image after a failed recreate; i18n completeness for the new keys in both languages; and an egui render smoke test per
+new window in both locales and themes (the same pattern as the file and container editors).
+
+Not verified live: all of it on a real engine. Specifically: the package install and its streamed output, the commit
+endpoint's `pause` and `changes` handling, a commit followed by "Run a new container from it", the build stream and its
+cancel, the image replacement from a commit, and the keep-my-changes apply end to end. The live test
+`crates/dockerkit/tests/live_images.rs` exists from C1 and was not run. The render tests check only that the screens draw
+without panicking; the layout has not been looked at on screen.
+
+Deviations and limits:
+- The new requests carry the container's id as well as its name, so two containers with the same name stay apart.
+- "…" is text, not an icon; no icon was added for the menu.
+- The lint list is a list only: clicking a lint line does not move the cursor to it.
+- `commit_problems` in the container editor does not check whether the tag exists (the editor has no image list). The
+  commit window does check it, against the images the engine lists.
+- "Run a new container from it" reads the image's ports and environment (the same as choosing it in Docker Hub) before
+  the run form is shown, so it needs a running engine; the request is only raised from a window that already needs one.
+- If the worker thread dies during a keep-my-changes apply, the failure reports no committed image, since the worker did
+  not say whether the commit ran.
+- Cancel sets a flag that `run_build` checks while the build stream arrives; the build's connection then closes, and the
+  C1 notes say the engine stops the build when that happens. Not checked live.
+- Closing the Dockerfile window or an install window while it runs keeps it open. Closing a commit window while it
+  replaces the container keeps it open too, so the recreate is not left without a window showing its steps.
+
+### 19.1 Slice C live results (2026-12-19)
+
+Run on the real engine after a release build and a rebuilt dock image, by mouse in the dock window.
+
+- `crates/dockerkit/tests/live_images.rs` (ignored) passed: apk detection, streamed install of `jq`, changes list,
+  commit, Dockerfile build from the commit, replace-image.
+- The live test found a real bug in `recreate`: called with a container **name**, it removed the new container (the name
+  moved to it after the rename) instead of the old one. `recreate_with_timing` now resolves the id from the first inspect
+  and uses it for every later call; regression test added. The editor always passed ids, so it was never hit there.
+- Install window: detected `apk`, installed `jq nano` with the output streaming into the log, "Installed. 1 step ran.",
+  then "Commit these changes…". Note: the package box shows a hint (`jq curl nano`) that is not a value, so Install stays
+  disabled until something is typed.
+- Commit window: 14 added, 21 modified, 0 deleted listed; form proposed `myvm/<name>` and a timestamp tag; Commit made the
+  image; "Replace this container" showed the explanation and "Replace now"; the new container ran from the commit and
+  still had `jq`.
+- Build image window: Insert template, New project; **found and fixed**: creating a project folder ran `mkdir -p` as the
+  dock's unprivileged user and failed on `/srv/myvm` (root-owned). `write_file` with `create_parents` now makes the
+  missing folders in the same archive (the engine unpacks as root), also for stopped containers. After the fix the project
+  was saved to `/srv/myvm/dockerfiles/app/Dockerfile`, Build streamed the log and tagged `myvm/app:latest`, Run it opened the
+  Run dialog with the image filled in, and Delete project removed the folder (as root through exec).
+- Container editor "Keep these changes": with TTY toggled on a container holding a new file, the review screen said 16 files
+  would be lost and that the container is committed first; Recreate gave a container with TTY on, the old environment,
+  and the file intact; the done screen said "The changes were saved as image …".
+- Seen, not fixed: the review screen shows the red "files will be lost" line even when Keep is ticked (it should be
+  softened then); the dock image from every rebuild stays on the engine (718 MB each, five so far), so the unused-image
+  cleanup in phase 3 matters; cancelling a build was not exercised.

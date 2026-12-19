@@ -3,16 +3,22 @@
 
 pub mod api;
 pub mod appimage;
+pub mod commit_flow;
+pub mod commit_window_state;
 pub mod common;
 pub mod desktop_access;
 pub mod desktop_status;
 pub mod desktop_ui_state;
 pub mod display;
+pub mod dockerfile;
+pub mod dockerfile_window_state;
 pub mod edit;
 pub mod editor_state;
 pub mod file_editor_state;
 pub mod files;
 pub mod hub;
+pub mod log_buffer;
+pub mod pkgmgr;
 pub mod publish;
 pub mod recreate;
 pub mod run;

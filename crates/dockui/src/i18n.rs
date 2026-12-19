@@ -12,8 +12,14 @@ use std::sync::Arc;
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, Id};
 use serde::{Deserialize, Serialize};
 
-use dockerkit::api::Proto;
+use dockerkit::api::{ChangeSummary, Proto};
+use dockerkit::commit_flow::{CommitField, CommitProblem, InstructionError};
+use dockerkit::commit_window_state::{ChangeLineProblem, InstructionProblem};
 use dockerkit::desktop_ui_state::{CardStatus, Hint, OpenLabel};
+use dockerkit::dockerfile::{BuildFailure, LintKind, ProjectError};
+use dockerkit::dockerfile_window_state::{NameProblem, UnsavedReason};
+use dockerkit::editor_state::SplitError;
+use dockerkit::pkgmgr::{Manager, PkgError};
 use dockerkit::edit::{
     CommandChange, CommandField, DiffItem, FormField, PortRow, ProblemKind, RestartChoice, VolumeKind, VolumeRow,
     is_config_bind,
@@ -616,6 +622,7 @@ fn anonymous_volumes_text(l: Locale, paths: &[String]) -> String {
 /// The name of a recreate step, as the window lists it.
 pub fn recreate_step_label(l: Locale, step: RecreateStep) -> &'static str {
     match step {
+        RecreateStep::Committing => l.pick("Committing the container to an image", "正在將容器提交為映像檔"),
         RecreateStep::Stopping => l.pick("Stopping the container", "正在停止容器"),
         RecreateStep::Renaming => l.pick("Setting the old container aside", "正在將舊容器改名備用"),
         RecreateStep::Creating => l.pick("Creating the new container", "正在建立新容器"),
@@ -834,6 +841,317 @@ pub fn file_read_only_text(l: Locale) -> &'static str {
         "This mount is read-only. The file can be read but not changed.",
         "此掛載為唯讀，檔案可以讀取但無法變更。",
     )
+}
+
+// ----- images: packages, commit, Dockerfile builds (slice C2) ------------------------------------
+
+/// The text of a package problem. The engine's text passes through unchanged.
+pub fn pkg_error_text(l: Locale, error: &PkgError) -> String {
+    match error {
+        PkgError::NotRunning => l
+            .pick("The container is not running. Start it to install packages.", "容器未在執行，請先啟動後再安裝套件。")
+            .to_owned(),
+        PkgError::NoManager => l
+            .pick(
+                "No package manager (apk, apt-get, dnf, yum or zypper) was found in this container.",
+                "此容器中找不到套件管理程式（apk、apt-get、dnf、yum 或 zypper）。",
+            )
+            .to_owned(),
+        PkgError::BadName(name) => match l {
+            Locale::EnUs => format!("\"{name}\" is not a valid package name."),
+            Locale::ZhTw => format!("「{name}」不是有效的套件名稱。"),
+        },
+        PkgError::NoPackages => l.pick("Type the names of the packages to install.", "請輸入要安裝的套件名稱。").to_owned(),
+        PkgError::NotReady => l.pick("The package manager is not known yet.", "尚未確認套件管理程式。").to_owned(),
+        PkgError::StepFailed { step_index, exit_code } => match l {
+            Locale::EnUs => format!("Step {} failed with exit code {exit_code}.", step_index + 1),
+            Locale::ZhTw => format!("第 {} 步失敗，結束代碼 {exit_code}。", step_index + 1),
+        },
+        PkgError::Cancelled => l
+            .pick(
+                "Cancelled. The output stopped, but the command may still finish in the container.",
+                "已取消。輸出已停止，但指令可能仍在容器中完成。",
+            )
+            .to_owned(),
+        PkgError::Engine(text) => text.clone(),
+    }
+}
+
+/// What step `index` of an install with `manager` does (apt refreshes its index first).
+pub fn install_step_name(l: Locale, manager: Option<Manager>, index: usize) -> &'static str {
+    match (manager, index) {
+        (Some(Manager::AptGet), 0) => l.pick("Refreshing the package index", "正在更新套件索引"),
+        _ => l.pick("Installing the packages", "正在安裝套件"),
+    }
+}
+
+/// A failed install step with its name: "Installing the packages failed with exit code 100."
+pub fn install_step_failed_text(l: Locale, manager: Option<Manager>, step_index: usize, exit_code: i64) -> String {
+    let name = install_step_name(l, manager, step_index);
+    match l {
+        Locale::EnUs => format!("{name} failed with exit code {exit_code}."),
+        Locale::ZhTw => format!("{name}失敗，結束代碼 {exit_code}。"),
+    }
+}
+
+/// The note under the package box: what an install changes, and that it is lost on recreate.
+pub fn install_persist_note(l: Locale) -> &'static str {
+    l.pick(
+        "Installed packages live in the container's own layer: recreating the container loses them unless you commit them first.",
+        "安裝的套件存放在容器自己的層中：重建容器會遺失它們，除非先提交為映像檔。",
+    )
+}
+
+/// The note by the Cancel button: cancelling closes the output only.
+pub fn install_cancel_note(l: Locale) -> &'static str {
+    l.pick(
+        "Cancelling stops the output. The command may still finish in the container.",
+        "取消只會停止輸出，指令仍可能在容器中完成。",
+    )
+}
+
+/// The status line after a successful install.
+pub fn install_done_text(l: Locale, steps: usize) -> String {
+    match l {
+        Locale::EnUs => format!("Installed. {steps} step ran."),
+        Locale::ZhTw => format!("安裝完成（已執行 {steps} 個步驟）。"),
+    }
+}
+
+/// The name of a commit field, for its label and its problem.
+pub fn commit_field_label(l: Locale, field: CommitField) -> &'static str {
+    match field {
+        CommitField::Repo => l.pick("Repository", "儲存庫"),
+        CommitField::Tag => l.pick("Tag", "標籤"),
+        CommitField::Comment => l.pick("Comment", "註解"),
+        CommitField::Author => l.pick("Author", "作者"),
+    }
+}
+
+/// What is wrong with a commit field. [`CommitProblem::TagExists`] is a warning: the commit still goes ahead.
+pub fn commit_problem_text(l: Locale, problem: CommitProblem) -> &'static str {
+    match problem {
+        CommitProblem::RepoRequired => l.pick("Enter a repository, such as myvm/app.", "請輸入儲存庫，例如 myvm/app。"),
+        CommitProblem::RepoInvalid => l.pick(
+            "Use lowercase letters and digits, joined by single . _ or -, with / between the parts.",
+            "請使用小寫字母與數字，各段之間以單一的 . _ 或 - 連接，段與段之間以 / 分隔。",
+        ),
+        CommitProblem::TagRequired => l.pick("Enter a tag, such as latest.", "請輸入標籤，例如 latest。"),
+        CommitProblem::TagInvalid => l.pick(
+            "A tag starts with a letter, digit or _, then letters, digits, _ . or -.",
+            "標籤開頭須為字母、數字或 _，其後可用字母、數字、_ . 或 -。",
+        ),
+        CommitProblem::TagExists => l.pick(
+            "This tag already exists. The commit moves it to the new image, and the old image loses the tag.",
+            "此標籤已存在。提交後標籤會移到新映像檔，舊映像檔將失去此標籤。",
+        ),
+    }
+}
+
+/// The text of a quick-insert instruction problem.
+pub fn instruction_problem_text(l: Locale, problem: &InstructionProblem) -> String {
+    let text: &'static str = match problem {
+        InstructionProblem::Missing => l.pick("Fill in the fields this instruction needs.", "請填寫此指令需要的欄位。"),
+        InstructionProblem::BadPort => l.pick("The port must be a number from 1 to 65535.", "連接埠必須是 1 到 65535 之間的數字。"),
+        InstructionProblem::BadProto => l.pick("The protocol is tcp or udp.", "通訊協定只能是 tcp 或 udp。"),
+        InstructionProblem::Quotes(SplitError::UnclosedQuote) => l.pick("A double quote is not closed.", "雙引號沒有成對。"),
+        InstructionProblem::Quotes(SplitError::TrailingBackslash) => {
+            l.pick("The text ends with a backslash.", "文字結尾是反斜線。")
+        }
+        InstructionProblem::Text(InstructionError::BadName) => {
+            l.pick("That name has characters that are not allowed.", "名稱含有不允許的字元。")
+        }
+        InstructionProblem::Text(InstructionError::NotAbsolute) => l.pick("The path must start with /.", "路徑必須以 / 開頭。"),
+        InstructionProblem::Text(InstructionError::ControlCharacter) => {
+            l.pick("The value cannot hold line breaks or control characters.", "數值不能包含換行或控制字元。")
+        }
+    };
+    text.to_owned()
+}
+
+/// A line of the advanced box that is not an instruction a commit accepts.
+pub fn change_line_problem_text(l: Locale, problem: &ChangeLineProblem) -> String {
+    match problem {
+        ChangeLineProblem::UnknownWord { line, word } => match l {
+            Locale::EnUs => format!("Line {line}: \"{word}\" is not an instruction a commit accepts."),
+            Locale::ZhTw => format!("第 {line} 行：「{word}」不是提交可接受的指令。"),
+        },
+    }
+}
+
+/// The counts above the changes list.
+pub fn changes_counts_text(l: Locale, summary: ChangeSummary) -> String {
+    match l {
+        Locale::EnUs => format!(
+            "{} added · {} modified · {} deleted",
+            summary.added, summary.modified, summary.deleted
+        ),
+        Locale::ZhTw => format!("新增 {} · 修改 {} · 刪除 {}", summary.added, summary.modified, summary.deleted),
+    }
+}
+
+/// "N more hidden", under a list that shows only its first entries.
+pub fn changes_hidden_text(l: Locale, hidden: usize) -> String {
+    match l {
+        Locale::EnUs => format!("{hidden} more hidden"),
+        Locale::ZhTw => format!("另有 {hidden} 項未顯示"),
+    }
+}
+
+/// The note above a log that has dropped its oldest lines.
+pub fn log_dropped_text(l: Locale, dropped: usize) -> String {
+    match l {
+        Locale::EnUs => format!("{dropped} earlier lines were dropped from this log."),
+        Locale::ZhTw => format!("已省略較早的 {dropped} 行輸出。"),
+    }
+}
+
+/// The text of a commit's success line.
+pub fn commit_done_text(l: Locale, image: &str) -> String {
+    match l {
+        Locale::EnUs => format!("Image {image} created."),
+        Locale::ZhTw => format!("已建立映像檔 {image}。"),
+    }
+}
+
+/// The line that says a commit's image was kept, after a recreate failed or never started.
+pub fn commit_kept_text(l: Locale, image: &str) -> String {
+    match l {
+        Locale::EnUs => format!("The changes were saved as image {image}."),
+        Locale::ZhTw => format!("變更已保存為映像檔 {image}。"),
+    }
+}
+
+/// The confirm line of "Replace this container".
+/// The plan of "keep my changes" on the container editor's confirm step: the image the container is committed as first.
+pub fn keep_changes_plan_text(l: Locale, image: &str) -> String {
+    match l {
+        Locale::EnUs => format!(
+            "Keeping these changes: the container is committed as {image} first, and the new container starts from that image."
+        ),
+        Locale::ZhTw => format!("保留這些變更：會先將容器提交為 {image}，新容器再由該映像檔啟動。"),
+    }
+}
+
+pub fn replace_confirm_text(l: Locale, image: &str) -> String {
+    match l {
+        Locale::EnUs => format!(
+            "The container is recreated from {image} with the same settings: environment, ports, volumes, command and restart policy. Its files come from the image, so the changes made inside it are kept."
+        ),
+        Locale::ZhTw => format!(
+            "容器將以 {image} 重新建立，設定不變：環境變數、連接埠、磁碟區、指令與重新啟動原則都會保留。檔案來自該映像檔，因此容器內的變更會保留。"
+        ),
+    }
+}
+
+/// The line after a replacement failed, saying the image is still there.
+pub fn replace_image_kept_text(l: Locale, image: &str) -> String {
+    match l {
+        Locale::EnUs => format!("The image {image} is kept, so you can try again or run a new container from it."),
+        Locale::ZhTw => format!("映像檔 {image} 仍然保留，您可以再試一次，或以它執行新容器。"),
+    }
+}
+
+/// The text of a build's success line.
+pub fn build_done_text(l: Locale, tag: &str) -> String {
+    match l {
+        Locale::EnUs => format!("Built {tag}."),
+        Locale::ZhTw => format!("已建置 {tag}。"),
+    }
+}
+
+/// The text of a build failure. The engine's text passes through unchanged.
+pub fn build_failure_text(l: Locale, failure: &BuildFailure) -> String {
+    let text: &'static str = match failure {
+        BuildFailure::InvalidTag => {
+            l.pick("The tag is not a valid image name. Use repo or repo:tag.", "標籤不是有效的映像檔名稱，請使用 repo 或 repo:tag。")
+        }
+        BuildFailure::EmptyDockerfile => l.pick("The Dockerfile is empty.", "Dockerfile 是空的。"),
+        BuildFailure::Cancelled => {
+            l.pick("The build was cancelled. The engine stops the build when the connection closes.", "建置已取消。連線關閉時引擎會停止建置。")
+        }
+        BuildFailure::NoImageId => l.pick("The build ended without naming an image.", "建置結束，但沒有產生映像檔。"),
+        BuildFailure::Engine(message) => return message.clone(),
+    };
+    text.to_owned()
+}
+
+/// The text of a project error. The engine's text passes through unchanged.
+pub fn project_error_text(l: Locale, error: &ProjectError) -> String {
+    match error {
+        ProjectError::InvalidName(name) => match l {
+            Locale::EnUs => format!("\"{name}\" is not a valid project name."),
+            Locale::ZhTw => format!("「{name}」不是有效的專案名稱。"),
+        },
+        ProjectError::NotFound => l.pick("The project does not exist.", "專案不存在。").to_owned(),
+        ProjectError::Storage(error) => file_error_text(l, error),
+        ProjectError::Engine(text) => text.clone(),
+    }
+}
+
+/// Why the projects cannot be saved, for the note in unsaved mode.
+pub fn unsaved_reason_text(l: Locale, reason: &UnsavedReason) -> String {
+    match reason {
+        UnsavedReason::DockStopped => l
+            .pick(
+                "The Docker dock is stopped, so projects cannot be saved. The text can still be built.",
+                "Docker 工具列未在執行，因此無法保存專案。仍可建置目前的內容。",
+            )
+            .to_owned(),
+        UnsavedReason::Unavailable(error) => match l {
+            Locale::EnUs => format!("Projects cannot be read, so they cannot be saved: {}", project_error_text(l, error)),
+            Locale::ZhTw => format!("無法讀取專案，因此無法保存：{}", project_error_text(l, error)),
+        },
+    }
+}
+
+/// Why a new project name is refused.
+pub fn name_problem_text(l: Locale, problem: &NameProblem) -> &'static str {
+    match problem {
+        NameProblem::Invalid => l.pick(
+            "Start with a lowercase letter or digit, then letters, digits, _ . or - (up to 63).",
+            "請以小寫字母或數字開頭，其後可用字母、數字、_ . 或 -（最多 63 字元）。",
+        ),
+        NameProblem::Taken => l.pick("A project with this name already exists.", "已有同名的專案。"),
+    }
+}
+
+/// One Dockerfile lint problem, for the list under the editor.
+pub fn lint_text(l: Locale, kind: &LintKind) -> String {
+    match kind {
+        LintKind::NoFrom => l.pick("There is no FROM line, so there is no base image.", "沒有 FROM 行，因此沒有基底映像檔。").to_owned(),
+        LintKind::FromNotFirst => l
+            .pick("An instruction comes before the first FROM.", "有指令出現在第一個 FROM 之前。")
+            .to_owned(),
+        LintKind::UnknownInstruction(word) => match l {
+            Locale::EnUs => format!("\"{word}\" is not a Dockerfile instruction."),
+            Locale::ZhTw => format!("「{word}」不是 Dockerfile 指令。"),
+        },
+        LintKind::EmptyInstruction(word) => match l {
+            Locale::EnUs => format!("{word} has no arguments."),
+            Locale::ZhTw => format!("{word} 沒有參數。"),
+        },
+        LintKind::UnterminatedContinuation => {
+            l.pick("A line ends with a backslash, but the file ends first.", "有一行以反斜線結尾，但檔案已經結束。").to_owned()
+        }
+        LintKind::CopyNeedsContext => l
+            .pick(
+                "COPY or ADD of a local file will fail: the build sends only this Dockerfile.",
+                "COPY 或 ADD 本機檔案會失敗：建置只會傳送這個 Dockerfile。",
+            )
+            .to_owned(),
+    }
+}
+
+/// The title of a starter template, by its stable id.
+pub fn dockerfile_template_title(l: Locale, id: &str) -> &'static str {
+    match id {
+        "alpine" => l.pick("Alpine with curl and jq", "Alpine 加上 curl 與 jq"),
+        "debian-slim" => l.pick("Debian slim with curl", "Debian slim 加上 curl"),
+        "node" => l.pick("Node.js on Alpine", "Alpine 上的 Node.js"),
+        "python" => l.pick("Python on Alpine", "Alpine 上的 Python"),
+        _ => l.pick("Starter template", "起始範本"),
+    }
 }
 
 #[cfg(test)]
@@ -1239,5 +1557,170 @@ mod file_editor_text_tests {
         });
         assert_eq!(diff_text(Locale::EnUs, &item), "Config file /srv/myvm/web/nginx.conf -> /etc/nginx/nginx.conf added");
         assert_eq!(diff_text(Locale::ZhTw, &item), "已新增設定檔 /srv/myvm/web/nginx.conf → /etc/nginx/nginx.conf");
+    }
+}
+
+#[cfg(test)]
+mod images_text_tests {
+    use super::*;
+
+    fn both(en: &str, zh: &str) {
+        assert!(!en.is_empty() && !zh.is_empty());
+        assert_ne!(en, zh);
+    }
+
+    #[test]
+    fn every_package_error_has_both_texts_and_the_engine_text_passes_through() {
+        let errors = [
+            PkgError::NotRunning,
+            PkgError::NoManager,
+            PkgError::BadName("-rf".into()),
+            PkgError::NoPackages,
+            PkgError::NotReady,
+            PkgError::StepFailed { step_index: 1, exit_code: 100 },
+            PkgError::Cancelled,
+        ];
+        for error in &errors {
+            both(&pkg_error_text(Locale::EnUs, error), &pkg_error_text(Locale::ZhTw, error));
+        }
+        assert_eq!(pkg_error_text(Locale::EnUs, &PkgError::BadName("-rf".into())), "\"-rf\" is not a valid package name.");
+        assert_eq!(pkg_error_text(Locale::EnUs, &PkgError::StepFailed { step_index: 1, exit_code: 100 }), "Step 2 failed with exit code 100.");
+        let engine = PkgError::Engine("HTTP 500: no room".into());
+        assert_eq!(pkg_error_text(Locale::EnUs, &engine), "HTTP 500: no room");
+        assert_eq!(pkg_error_text(Locale::ZhTw, &engine), "HTTP 500: no room");
+    }
+
+    #[test]
+    fn an_apt_install_names_its_index_refresh_and_the_other_managers_only_install() {
+        assert_ne!(install_step_name(Locale::EnUs, Some(Manager::AptGet), 0), install_step_name(Locale::EnUs, Some(Manager::AptGet), 1));
+        assert_eq!(install_step_name(Locale::EnUs, Some(Manager::Apk), 0), "Installing the packages");
+        assert_eq!(install_step_name(Locale::EnUs, None, 0), "Installing the packages");
+        assert_eq!(
+            install_step_failed_text(Locale::EnUs, Some(Manager::AptGet), 1, 100),
+            "Installing the packages failed with exit code 100."
+        );
+        assert_eq!(install_step_failed_text(Locale::ZhTw, Some(Manager::AptGet), 0, 1), "正在更新套件索引失敗，結束代碼 1。");
+        both(install_persist_note(Locale::EnUs), install_persist_note(Locale::ZhTw));
+        both(install_cancel_note(Locale::EnUs), install_cancel_note(Locale::ZhTw));
+        assert_eq!(install_done_text(Locale::EnUs, 2), "Installed. 2 step ran.");
+        assert!(install_done_text(Locale::ZhTw, 2).contains('2'));
+    }
+
+    #[test]
+    fn every_commit_field_and_problem_has_both_texts() {
+        for field in [CommitField::Repo, CommitField::Tag, CommitField::Comment, CommitField::Author] {
+            both(commit_field_label(Locale::EnUs, field), commit_field_label(Locale::ZhTw, field));
+        }
+        for problem in [
+            CommitProblem::RepoRequired,
+            CommitProblem::RepoInvalid,
+            CommitProblem::TagRequired,
+            CommitProblem::TagInvalid,
+            CommitProblem::TagExists,
+        ] {
+            both(commit_problem_text(Locale::EnUs, problem), commit_problem_text(Locale::ZhTw, problem));
+        }
+    }
+
+    #[test]
+    fn every_instruction_and_change_line_problem_has_both_texts() {
+        let problems = [
+            InstructionProblem::Missing,
+            InstructionProblem::BadPort,
+            InstructionProblem::BadProto,
+            InstructionProblem::Quotes(SplitError::UnclosedQuote),
+            InstructionProblem::Quotes(SplitError::TrailingBackslash),
+            InstructionProblem::Text(InstructionError::BadName),
+            InstructionProblem::Text(InstructionError::NotAbsolute),
+            InstructionProblem::Text(InstructionError::ControlCharacter),
+        ];
+        for problem in &problems {
+            both(&instruction_problem_text(Locale::EnUs, problem), &instruction_problem_text(Locale::ZhTw, problem));
+        }
+        let line = ChangeLineProblem::UnknownWord { line: 2, word: "RUN".into() };
+        assert_eq!(change_line_problem_text(Locale::EnUs, &line), "Line 2: \"RUN\" is not an instruction a commit accepts.");
+        both(&change_line_problem_text(Locale::EnUs, &line), &change_line_problem_text(Locale::ZhTw, &line));
+    }
+
+    #[test]
+    fn the_counts_and_hidden_line_carry_their_numbers_in_both_locales() {
+        let summary = ChangeSummary { added: 4, modified: 2, deleted: 1 };
+        assert_eq!(changes_counts_text(Locale::EnUs, summary), "4 added · 2 modified · 1 deleted");
+        assert_eq!(changes_counts_text(Locale::ZhTw, summary), "新增 4 · 修改 2 · 刪除 1");
+        assert_eq!(changes_hidden_text(Locale::EnUs, 7), "7 more hidden");
+        assert!(changes_hidden_text(Locale::ZhTw, 7).contains('7'));
+    }
+
+    #[test]
+    fn commit_results_name_the_image_in_both_locales() {
+        assert_eq!(commit_done_text(Locale::EnUs, "myvm/web:t1"), "Image myvm/web:t1 created.");
+        assert!(commit_done_text(Locale::ZhTw, "myvm/web:t1").contains("myvm/web:t1"));
+        assert_eq!(commit_kept_text(Locale::EnUs, "myvm/web:t1"), "The changes were saved as image myvm/web:t1.");
+        assert!(commit_kept_text(Locale::ZhTw, "myvm/web:t1").contains("myvm/web:t1"));
+        assert!(replace_confirm_text(Locale::EnUs, "myvm/web:t1").contains("myvm/web:t1"));
+        assert!(replace_confirm_text(Locale::ZhTw, "myvm/web:t1").contains("myvm/web:t1"));
+        assert!(replace_image_kept_text(Locale::EnUs, "myvm/web:t1").contains("kept"));
+        assert!(replace_image_kept_text(Locale::ZhTw, "myvm/web:t1").contains("myvm/web:t1"));
+        both(recreate_step_label(Locale::EnUs, RecreateStep::Committing), recreate_step_label(Locale::ZhTw, RecreateStep::Committing));
+    }
+
+    #[test]
+    fn every_build_failure_has_both_texts_and_the_engine_text_passes_through() {
+        let failures = [
+            BuildFailure::InvalidTag,
+            BuildFailure::EmptyDockerfile,
+            BuildFailure::Cancelled,
+            BuildFailure::NoImageId,
+        ];
+        for failure in &failures {
+            both(&build_failure_text(Locale::EnUs, failure), &build_failure_text(Locale::ZhTw, failure));
+        }
+        let engine = BuildFailure::Engine("no room".into());
+        assert_eq!(build_failure_text(Locale::EnUs, &engine), "no room");
+        assert_eq!(build_failure_text(Locale::ZhTw, &engine), "no room");
+        assert_eq!(build_done_text(Locale::EnUs, "myvm/app:1"), "Built myvm/app:1.");
+        assert!(build_done_text(Locale::ZhTw, "myvm/app:1").contains("myvm/app:1"));
+    }
+
+    #[test]
+    fn every_project_error_name_and_unsaved_reason_has_both_texts() {
+        let errors = [
+            ProjectError::InvalidName("Bad".into()),
+            ProjectError::NotFound,
+            ProjectError::Storage(FileError::NotFound),
+        ];
+        for error in &errors {
+            both(&project_error_text(Locale::EnUs, error), &project_error_text(Locale::ZhTw, error));
+        }
+        // The engine's own text is shown as it is, in both languages.
+        assert_eq!(project_error_text(Locale::EnUs, &ProjectError::Engine("busy".into())), "busy");
+        assert_eq!(project_error_text(Locale::ZhTw, &ProjectError::Engine("busy".into())), "busy");
+        for reason in [UnsavedReason::DockStopped, UnsavedReason::Unavailable(ProjectError::Engine("no".into()))] {
+            both(&unsaved_reason_text(Locale::EnUs, &reason), &unsaved_reason_text(Locale::ZhTw, &reason));
+        }
+        for problem in [NameProblem::Invalid, NameProblem::Taken] {
+            both(name_problem_text(Locale::EnUs, &problem), name_problem_text(Locale::ZhTw, &problem));
+        }
+    }
+
+    #[test]
+    fn every_lint_kind_and_template_title_has_both_texts() {
+        let kinds = [
+            LintKind::NoFrom,
+            LintKind::FromNotFirst,
+            LintKind::UnknownInstruction("RUNN".into()),
+            LintKind::EmptyInstruction("RUN".into()),
+            LintKind::UnterminatedContinuation,
+            LintKind::CopyNeedsContext,
+        ];
+        for kind in &kinds {
+            both(&lint_text(Locale::EnUs, kind), &lint_text(Locale::ZhTw, kind));
+        }
+        for id in ["alpine", "debian-slim", "node", "python", "unknown"] {
+            both(dockerfile_template_title(Locale::EnUs, id), dockerfile_template_title(Locale::ZhTw, id));
+        }
+        for template in dockerkit::dockerfile::templates() {
+            assert_ne!(dockerfile_template_title(Locale::EnUs, template.id), "Starter template", "{}", template.id);
+        }
     }
 }

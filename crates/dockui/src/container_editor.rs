@@ -6,8 +6,9 @@
 use eframe::egui::{self, RichText, TextEdit};
 
 use dockerkit::api::Proto;
+use dockerkit::commit_flow::{CommitField, CommitForm};
 use dockerkit::edit::{DiffItem, FormField, PortRow, RestartChoice, VolumeKind, VolumeRow, is_config_bind};
-use dockerkit::editor_state::{self, ApplyJob, EditorState, Failure, LoadedData, Phase};
+use dockerkit::editor_state::{self, ApplyJob, ApplyRun, EditorState, Failure, LoadedData, Phase};
 use dockerkit::recreate::{RecreateError, RecreateOutcome, RecreateStep};
 
 use crate::docker_apps_ui::{AppsRequest, Task, accent_button};
@@ -15,15 +16,27 @@ use crate::i18n::{self, Locale};
 use crate::icons::{self, Icon};
 use crate::theme;
 
-/// The recreate steps in the order the window lists them.
-const STEPS: [RecreateStep; 6] = [
-    RecreateStep::Stopping,
-    RecreateStep::Renaming,
-    RecreateStep::Creating,
-    RecreateStep::Starting,
-    RecreateStep::WaitingRunning,
-    RecreateStep::RemovingOld,
-];
+/// The recreate steps in the order the window lists them. With "keep my changes" the commit is the first one.
+fn recreate_steps(keep: bool) -> Vec<RecreateStep> {
+    let mut steps = Vec::with_capacity(7);
+    if keep {
+        steps.push(RecreateStep::Committing);
+    }
+    steps.extend([
+        RecreateStep::Stopping,
+        RecreateStep::Renaming,
+        RecreateStep::Creating,
+        RecreateStep::Starting,
+        RecreateStep::WaitingRunning,
+        RecreateStep::RemovingOld,
+    ]);
+    steps
+}
+
+/// The current Unix time in seconds, for the commit form's proposed tag.
+fn now_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())
+}
 
 /// Words that mark a variable's value as a secret. It is masked until the user shows the values.
 const SECRET_WORDS: [&str; 4] = ["PASSWORD", "SECRET", "TOKEN", "KEY"];
@@ -46,11 +59,7 @@ fn spawn_load(ctx: &egui::Context, port: u16, id: &str) -> Task<(), LoadedData> 
     Task::spawn(ctx, move |_| editor_state::load_container(port, &id))
 }
 
-fn spawn_apply(
-    ctx: &egui::Context,
-    port: u16,
-    job: ApplyJob,
-) -> Task<RecreateStep, Result<RecreateOutcome, RecreateError>> {
+fn spawn_apply(ctx: &egui::Context, port: u16, job: ApplyJob) -> Task<RecreateStep, ApplyRun> {
     Task::spawn(ctx, move |progress| Ok(editor_state::run_apply(port, job, progress)))
 }
 
@@ -73,7 +82,7 @@ pub struct ContainerEditor {
     port: u16,
     state: EditorState,
     load: Option<Task<(), LoadedData>>,
-    apply: Option<Task<RecreateStep, Result<RecreateOutcome, RecreateError>>>,
+    apply: Option<Task<RecreateStep, ApplyRun>>,
     tab: EditorTab,
     /// Whether secret values are shown in clear.
     show_values: bool,
@@ -163,7 +172,7 @@ impl ContainerEditor {
             }
             match done {
                 None => self.apply = Some(task),
-                Some(Ok(result)) => self.state.finished(result),
+                Some(Ok(run)) => self.state.finished(run),
                 Some(Err(message)) => {
                     // The worker thread died. Its last step is the best guess of where it stopped.
                     let step = match self.state.phase() {
@@ -172,12 +181,16 @@ impl ContainerEditor {
                     };
                     let l = i18n::locale_ctx(ctx);
                     let text = l.pick("the background task stopped unexpectedly", "背景工作意外停止");
-                    self.state.finished(Err(RecreateError {
-                        step,
-                        message: format!("{text}: {message}"),
-                        rolled_back: false,
-                        old_kept_as: None,
-                    }));
+                    // The commit, if one ran, is not known here: the worker died before it reported back.
+                    self.state.finished(ApplyRun {
+                        committed: None,
+                        result: Err(RecreateError {
+                            step,
+                            message: format!("{text}: {message}"),
+                            rolled_back: false,
+                            old_kept_as: None,
+                        }),
+                    });
                 }
             }
         }
@@ -211,7 +224,10 @@ impl ContainerEditor {
             Phase::Loading => self.loading_body(ui),
             Phase::Editing => self.editing_body(ui),
             Phase::Confirming => self.confirm_body(ui, ctx),
-            Phase::Applying { step } => self.applying_body(ui, step),
+            Phase::Applying { step } => {
+                let keep = self.state.keep_layer_changes();
+                self.applying_body(ui, step, keep)
+            }
             Phase::Done(outcome) => self.done_body(ui, &outcome),
             Phase::Failed(Failure::Load(message)) => self.load_failed_body(ui, ctx, &message),
             Phase::Failed(Failure::Apply(error)) => self.apply_failed_body(ui, &error),
@@ -378,6 +394,58 @@ impl ContainerEditor {
             }
             ui.end_row();
         });
+        self.keep_section(ui, l);
+    }
+
+    /// "Keep these changes": commit the container first, so the files changed inside it are kept in the new image. It is
+    /// offered only when the container has changed files, and the compact commit form shows while it is on.
+    fn keep_section(&mut self, ui: &mut egui::Ui, l: Locale) {
+        let pal = theme::palette(ui);
+        ui.separator();
+        let changed = self.state.changes().unwrap_or(0) > 0;
+        let mut keep = self.state.keep_layer_changes();
+        let response = ui.add_enabled(changed, egui::Checkbox::new(&mut keep, l.pick("Keep these changes", "保留這些變更")));
+        if response.changed() && self.state.set_keep_layer_changes(keep) && keep {
+            self.state.propose_commit_form(now_unix());
+        }
+        if !changed {
+            ui.label(
+                RichText::new(l.pick(
+                    "Nothing has changed inside the container yet, so there is nothing to keep.",
+                    "容器內尚無變更，因此沒有需要保留的內容。",
+                ))
+                .small()
+                .color(pal.muted),
+            );
+        }
+        if self.state.keep_layer_changes() {
+            self.commit_fields(ui, l);
+        }
+    }
+
+    /// The compact commit form of "keep my changes": repository, tag and comment, with the problems under them.
+    fn commit_fields(&mut self, ui: &mut egui::Ui, l: Locale) {
+        let pal = theme::palette(ui);
+        let form = self.state.commit_form().clone();
+        let (mut repo, mut tag, mut comment) = (form.repo.clone(), form.tag.clone(), form.comment.clone());
+        egui::Grid::new(("myvm-editor-commit", self.id.as_str())).num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            ui.label(i18n::commit_field_label(l, CommitField::Repo));
+            ui.add(TextEdit::singleline(&mut repo).desired_width(280.0));
+            ui.end_row();
+            ui.label(i18n::commit_field_label(l, CommitField::Tag));
+            ui.add(TextEdit::singleline(&mut tag).desired_width(160.0));
+            ui.end_row();
+            ui.label(i18n::commit_field_label(l, CommitField::Comment));
+            ui.add(TextEdit::singleline(&mut comment).desired_width(280.0));
+            ui.end_row();
+        });
+        if repo != form.repo || tag != form.tag || comment != form.comment {
+            self.state.set_commit_form(CommitForm { repo, tag, comment, ..form });
+        }
+        for (field, problem) in self.state.commit_problems() {
+            let text = format!("{}: {}", i18n::commit_field_label(l, field), i18n::commit_problem_text(l, problem));
+            ui.colored_label(pal.red, text);
+        }
     }
 
     fn environment_tab(&mut self, ui: &mut egui::Ui, l: Locale) {
@@ -682,6 +750,11 @@ impl ContainerEditor {
             ui.add_space(4.0);
             ui.colored_label(pal.red, i18n::loss_warning_text(l, &warning));
         }
+        if self.state.keep_layer_changes() {
+            ui.add_space(4.0);
+            let image = self.state.commit_form().image_name();
+            ui.label(RichText::new(i18n::keep_changes_plan_text(l, &image)).color(pal.secondary));
+        }
         let items = self.state.diff_items();
         if items.iter().any(|item| matches!(item, DiffItem::VolumeAdded(volume) if is_config_bind(volume))) {
             ui.add_space(4.0);
@@ -717,7 +790,7 @@ impl ContainerEditor {
         });
     }
 
-    fn applying_body(&mut self, ui: &mut egui::Ui, step: Option<RecreateStep>) {
+    fn applying_body(&mut self, ui: &mut egui::Ui, step: Option<RecreateStep>, keep: bool) {
         let pal = theme::palette(ui);
         let l = i18n::locale(ui);
         ui.horizontal(|ui| {
@@ -730,8 +803,9 @@ impl ContainerEditor {
                 .color(pal.muted),
         );
         ui.add_space(6.0);
-        let current = step.and_then(|s| STEPS.iter().position(|known| *known == s));
-        for (index, step) in STEPS.iter().enumerate() {
+        let steps = recreate_steps(keep);
+        let current = step.and_then(|s| steps.iter().position(|known| *known == s));
+        for (index, step) in steps.iter().enumerate() {
             ui.horizontal(|ui| {
                 match current {
                     Some(now) if index < now => {
@@ -778,6 +852,10 @@ impl ContainerEditor {
             }
             ui.label(l.pick("Remove it yourself when you no longer need it.", "不再需要時，請自行移除。"));
         }
+        if let Some(image) = self.state.committed_image() {
+            ui.add_space(6.0);
+            ui.label(i18n::commit_kept_text(l, image));
+        }
         ui.add_space(8.0);
         if ui.button(l.pick("Close", "關閉")).clicked() {
             self.open = false;
@@ -797,6 +875,10 @@ impl ContainerEditor {
         );
         ui.label(RichText::new(&error.message).monospace().small());
         ui.add_space(6.0);
+        if let Some(image) = self.state.committed_image() {
+            ui.label(i18n::commit_kept_text(l, image));
+            ui.add_space(4.0);
+        }
         if error.rolled_back {
             ui.label(l.pick("The old container is back under its name.", "舊容器已還原為原名。"));
         } else if let Some(name) = &error.old_kept_as {
@@ -990,37 +1072,95 @@ mod tests {
                 draw(&ctx, &mut editor);
                 editor.state.progress(RecreateStep::Renaming);
                 draw(&ctx, &mut editor);
-                editor.state.finished(Ok(RecreateOutcome {
-                    new_id: "c".repeat(64),
-                    old_removed: false,
-                    old_kept_as: Some("web-old-1".to_owned()),
-                    old_remove_error: Some("conflict".to_owned()),
-                }));
+                editor.state.finished(ApplyRun {
+                    committed: Some("myvm/web:kept".to_owned()),
+                    result: Ok(RecreateOutcome {
+                        new_id: "c".repeat(64),
+                        old_removed: false,
+                        old_kept_as: Some("web-old-1".to_owned()),
+                        old_remove_error: Some("conflict".to_owned()),
+                    }),
+                });
                 draw(&ctx, &mut editor);
                 let mut editor = window(false, Some(loaded()));
                 editor.state.set_tty(true);
                 editor.state.request_apply();
                 editor.state.confirm();
-                editor.state.finished(Err(RecreateError {
-                    step: RecreateStep::Starting,
-                    message: "the port is busy".to_owned(),
-                    rolled_back: false,
-                    old_kept_as: Some("web-old-2".to_owned()),
-                }));
+                editor.state.finished(ApplyRun {
+                    committed: Some("myvm/web:kept".to_owned()),
+                    result: Err(RecreateError {
+                        step: RecreateStep::Starting,
+                        message: "the port is busy".to_owned(),
+                        rolled_back: false,
+                        old_kept_as: Some("web-old-2".to_owned()),
+                    }),
+                });
                 draw(&ctx, &mut editor);
                 let mut editor = window(false, Some(loaded()));
                 editor.state.set_tty(true);
                 editor.state.request_apply();
                 editor.state.confirm();
-                editor.state.finished(Err(RecreateError {
-                    step: RecreateStep::Creating,
-                    message: "conflict".to_owned(),
-                    rolled_back: true,
-                    old_kept_as: None,
-                }));
+                editor.state.finished(ApplyRun {
+                    committed: None,
+                    result: Err(RecreateError {
+                        step: RecreateStep::Creating,
+                        message: "conflict".to_owned(),
+                        rolled_back: true,
+                        old_kept_as: None,
+                    }),
+                });
                 draw(&ctx, &mut editor);
             }
         }
+    }
+
+    #[test]
+    fn the_keep_form_and_its_commit_step_render_in_both_locales_and_themes() {
+        let ctx = egui::Context::default();
+        for theme in [Theme::Dark, Theme::Light] {
+            theme::apply(&ctx, theme);
+            for locale in [Locale::EnUs, Locale::ZhTw] {
+                i18n::set_locale(&ctx, locale);
+                // Keep on (the container has changed files) on the form, then on the confirm step, then applying with
+                // the commit step reported, and a failed apply that still names the committed image.
+                let mut data = loaded();
+                data.changes = Some(3);
+                let mut editor = window(false, Some(data));
+                editor.state.set_keep_layer_changes(true);
+                editor.state.propose_commit_form(1_800_000_000);
+                editor.tab = EditorTab::General;
+                draw(&ctx, &mut editor);
+                // Review needs a change to the form (the same way the other screens get there).
+                editor.state.set_tty(true);
+                editor.state.request_apply();
+                draw(&ctx, &mut editor);
+                let job = editor.state.confirm().expect("a job");
+                assert!(job.keep.is_some(), "the job commits first");
+                editor.state.progress(RecreateStep::Committing);
+                draw(&ctx, &mut editor);
+                editor.state.finished(ApplyRun {
+                    committed: Some("myvm/web:20270101-000000".to_owned()),
+                    result: Err(RecreateError {
+                        step: RecreateStep::Creating,
+                        message: "conflict".to_owned(),
+                        rolled_back: true,
+                        old_kept_as: None,
+                    }),
+                });
+                draw(&ctx, &mut editor);
+            }
+        }
+    }
+
+    #[test]
+    fn the_keep_box_stays_off_for_a_container_without_changes() {
+        let mut data = loaded();
+        data.changes = Some(0);
+        let mut editor = window(false, Some(data));
+        assert!(!editor.state.set_keep_layer_changes(true), "nothing to keep, so it cannot be turned on");
+        assert!(!editor.state.keep_layer_changes());
+        assert_eq!(recreate_steps(false).len(), 6);
+        assert_eq!(recreate_steps(true).first(), Some(&RecreateStep::Committing));
     }
 
     #[test]

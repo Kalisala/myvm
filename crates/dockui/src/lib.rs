@@ -8,10 +8,13 @@
 //! [`host`].
 
 pub mod container_editor;
+pub mod commit_window;
 pub mod docker_apps_ui;
+pub mod dockerfile_window;
 pub mod file_editor;
 pub mod host;
 pub mod i18n;
 pub mod icons;
+pub mod install_window;
 pub mod theme;
 pub mod widgets;

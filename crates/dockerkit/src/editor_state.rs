@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashSet};
 use serde_json::Value;
 
 use crate::api::{self, ContainerSummary, Proto};
+use crate::commit_flow::{self, CommitField, CommitForm, CommitProblem, CommitRecreateError};
 use crate::desktop_access::LABEL_DESKTOP;
 use crate::edit::{
     self, ContainerForm, FormField, FormProblem, PortRow, ProblemKind, RestartChoice, VolumeKind, VolumeRow,
@@ -74,6 +75,15 @@ pub struct ApplyJob {
     pub body: Value,
     /// Named volumes the form uses that the engine does not have yet.
     pub create_volumes: Vec<String>,
+    /// Set when "keep my changes" is on: the container is committed first, and the recreate uses the image it made.
+    pub keep: Option<KeepLayers>,
+}
+
+/// What a "keep my changes" apply needs beyond the create body: the commit form and the edited form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeepLayers {
+    pub commit: CommitForm,
+    pub form: ContainerForm,
 }
 
 /// What the user is warned about before a recreate. The UI turns it into text.
@@ -282,10 +292,26 @@ pub struct EditorState {
     entrypoint_error: Option<SplitError>,
     cmd_error: Option<SplitError>,
     problems: Vec<FormProblem>,
+    /// The commit used by "keep my changes": the repository and tag, the comment and author, and the pause.
+    commit_form: CommitForm,
+    /// Whether the apply commits the container first. Only allowed when the container has changed files.
+    keep_layer_changes: bool,
+    /// The image the last apply committed, as the apply reported it (see [`ApplyRun`]). It is set when the apply
+    /// ends, whether the recreate worked or not, so a failed recreate can still say where the changes went.
+    committed: Option<String>,
+}
+
+/// What one apply produced: the image it committed, if it committed one, and the recreate's outcome. The image is
+/// reported even when the recreate failed or never started, so the user can find the changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyRun {
+    pub committed: Option<String>,
+    pub result: Result<RecreateOutcome, RecreateError>,
 }
 
 impl EditorState {
-    /// A new editor in `Loading`. `name` is shown until the container is read.
+    /// A new editor in `Loading`. `name` is shown until the container is read. The commit form starts from
+    /// [`CommitForm::default_for`] at time zero; the UI calls [`EditorState::propose_commit_form`] when it opens.
     pub fn new(container_id: &str, name: &str, desktop_requested: bool) -> Self {
         Self {
             container_id: container_id.to_owned(),
@@ -305,6 +331,9 @@ impl EditorState {
             entrypoint_error: None,
             cmd_error: None,
             problems: Vec::new(),
+            commit_form: CommitForm::default_for(name, 0),
+            keep_layer_changes: false,
+            committed: None,
         }
     }
 
@@ -440,6 +469,9 @@ impl EditorState {
         self.before = form.clone();
         self.form = form;
         self.changes = changes;
+        if self.changes.unwrap_or(0) == 0 {
+            self.keep_layer_changes = false;
+        }
         self.entrypoint_text = join_words(self.form.entrypoint.as_deref().unwrap_or_default());
         self.cmd_text = join_words(self.form.cmd.as_deref().unwrap_or_default());
         self.entrypoint_error = None;
@@ -636,6 +668,58 @@ impl EditorState {
         self.problems = problems;
     }
 
+    // ----- keeping layer changes (commit before recreate) -----------------------------------------
+
+    /// Whether the apply commits the container first, so the files changed inside it are kept in the new image.
+    pub fn keep_layer_changes(&self) -> bool {
+        self.keep_layer_changes
+    }
+
+    /// Turn "keep my changes" on or off. Turning it on is refused (returns `false`, nothing changes) unless the
+    /// container has changed files and the form is being edited. Turning it off always works while editing.
+    pub fn set_keep_layer_changes(&mut self, keep: bool) -> bool {
+        if self.phase != Phase::Editing {
+            return false;
+        }
+        if keep && self.changes.unwrap_or(0) == 0 {
+            return false;
+        }
+        self.keep_layer_changes = keep;
+        true
+    }
+
+    /// The commit form the review screen edits.
+    pub fn commit_form(&self) -> &CommitForm {
+        &self.commit_form
+    }
+
+    /// Replace the commit form. Only while editing.
+    pub fn set_commit_form(&mut self, form: CommitForm) -> bool {
+        if self.phase != Phase::Editing {
+            return false;
+        }
+        self.commit_form = form;
+        true
+    }
+
+    /// Propose a commit form for this container at `now_unix` (see [`CommitForm::default_for`]). Only while editing.
+    pub fn propose_commit_form(&mut self, now_unix: u64) -> bool {
+        let form = CommitForm::default_for(&self.name, now_unix);
+        self.set_commit_form(form)
+    }
+
+    /// The problems that stop a commit (warnings are not included; the existing images are not known here, so
+    /// [`CommitProblem::TagExists`] is left to the UI).
+    pub fn commit_problems(&self) -> Vec<(CommitField, CommitProblem)> {
+        commit_flow::validate_commit_form(&self.commit_form, &[]).into_iter().filter(|(_, p)| !p.is_warning()).collect()
+    }
+
+    /// The image the last apply committed, when it committed one. Read it after a failed apply to tell the user the
+    /// image is kept.
+    pub fn committed_image(&self) -> Option<&str> {
+        self.committed.as_deref()
+    }
+
     // ----- the steps -----------------------------------------------------------------------------
 
     /// Go to the confirm step. Only when [`EditorState::can_review`] holds. Returns whether it moved.
@@ -661,13 +745,23 @@ impl EditorState {
         if self.phase != Phase::Confirming {
             return None;
         }
+        // With "keep my changes" on, a commit form with an error blocks the apply: the form stays open for the fix.
+        if self.keep_layer_changes && !self.commit_problems().is_empty() {
+            return None;
+        }
         match edit::create_body_from_form(&self.old, &self.form) {
             Ok(body) => {
+                let keep = self.keep_layer_changes.then(|| KeepLayers {
+                    commit: self.commit_form.clone(),
+                    form: self.form.clone(),
+                });
+                self.committed = None;
                 let job = ApplyJob {
                     old_id: self.container_id.clone(),
                     name: self.form.name.clone(),
                     body,
                     create_volumes: self.new_volumes(),
+                    keep,
                 };
                 self.phase = Phase::Applying { step: None };
                 Some(job)
@@ -691,17 +785,19 @@ impl EditorState {
         out
     }
 
-    /// The recreate reached `step`. Only while `Applying`.
+    /// The recreate reached `step`. Only while `Applying`. With "keep my changes" the first step is `Committing`.
     pub fn progress(&mut self, step: RecreateStep) {
         if matches!(self.phase, Phase::Applying { .. }) {
             self.phase = Phase::Applying { step: Some(step) };
         }
     }
 
-    /// The recreate ended. Only while `Applying`: success goes to `Done`, an error to `Failed(Apply)`.
-    pub fn finished(&mut self, result: Result<RecreateOutcome, RecreateError>) {
+    /// The apply ended. Only while `Applying`: success goes to `Done`, an error to `Failed(Apply)`. The committed image
+    /// the run reports is kept whichever way it ended (see [`EditorState::committed_image`]).
+    pub fn finished(&mut self, run: ApplyRun) {
         if matches!(self.phase, Phase::Applying { .. }) {
-            self.phase = match result {
+            self.committed = run.committed;
+            self.phase = match run.result {
                 Ok(outcome) => Phase::Done(outcome),
                 Err(error) => Phase::Failed(Failure::Apply(error)),
             };
@@ -759,17 +855,39 @@ pub fn load_container(port: u16, id: &str) -> Result<LoadedData, String> {
     Ok(LoadedData { container, form, changes, containers, volumes })
 }
 
-/// Run the apply job: create the new named volumes, then recreate the container. A failed volume creation
-/// happens before anything is stopped, so the old container is untouched, and the error says so.
-pub fn run_apply(
-    port: u16,
-    job: ApplyJob,
-    progress: &mut dyn FnMut(RecreateStep),
-) -> Result<RecreateOutcome, RecreateError> {
+/// Run the apply job. With "keep my changes" (`job.keep`), the new named volumes are created, then the container is
+/// committed and recreated from the new image (see [`commit_flow::commit_then_recreate`]). Otherwise the volumes are
+/// created (reporting `Creating`), then the container is recreated from the job's body. A failed volume creation
+/// happens before anything is stopped, so the old container is untouched, and the error says so. The returned
+/// [`ApplyRun`] names the committed image whenever the commit worked, even when the recreate failed.
+pub fn run_apply(port: u16, job: ApplyJob, progress: &mut dyn FnMut(RecreateStep)) -> ApplyRun {
+    let engine = recreate::Live { port };
+    if let Some(keep) = &job.keep {
+        // Volumes are created before the commit and report no step, so a failed creation is a `Creating` failure.
+        if let Err(error) = create_new_volumes(port, &job.create_volumes) {
+            return ApplyRun { committed: None, result: Err(error) };
+        }
+        let result = commit_flow::commit_then_recreate(
+            &commit_flow::Live { port },
+            &engine,
+            &job.old_id,
+            &keep.form,
+            &keep.commit,
+            &mut |step| progress(step),
+        );
+        return keep_outcome(result);
+    }
     if !job.create_volumes.is_empty() {
         progress(RecreateStep::Creating);
     }
-    for volume in &job.create_volumes {
+    let result = create_new_volumes(port, &job.create_volumes)
+        .and_then(|()| recreate::recreate(&engine, &job.old_id, &job.body, &job.name, &mut |step| progress(step)));
+    ApplyRun { committed: None, result }
+}
+
+/// Create each named volume, stopping at the first failure. The failure is `Creating`, rolled back (nothing was stopped).
+fn create_new_volumes(port: u16, volumes: &[String]) -> Result<(), RecreateError> {
+    for volume in volumes {
         if let Err(message) = api::create_volume(port, volume, &BTreeMap::new()) {
             return Err(RecreateError {
                 step: RecreateStep::Creating,
@@ -779,8 +897,25 @@ pub fn run_apply(
             });
         }
     }
-    let engine = recreate::Live { port };
-    recreate::recreate(&engine, &job.old_id, &job.body, &job.name, &mut |step| progress(step))
+    Ok(())
+}
+
+/// Turn the result of a keep-my-changes apply into an [`ApplyRun`]. A commit that failed, or a form that was refused,
+/// is a `Committing` failure before any change (`rolled_back`), so the old container is untouched and nothing is
+/// committed. Once the commit worked, its image is reported with the outcome, whether the recreate finished or not.
+fn keep_outcome(result: Result<(String, RecreateOutcome), CommitRecreateError>) -> ApplyRun {
+    match result {
+        Ok((image, outcome)) => ApplyRun { committed: Some(image), result: Ok(outcome) },
+        Err(CommitRecreateError::Invalid(_)) => ApplyRun {
+            committed: None,
+            result: Err(commit_flow::commit_failure("the commit form has a problem, so nothing was changed".to_owned())),
+        },
+        Err(CommitRecreateError::Commit(message)) => ApplyRun {
+            committed: None,
+            result: Err(commit_flow::commit_failure(format!("could not commit the container: {message}"))),
+        },
+        Err(CommitRecreateError::Recreate { image, error }) => ApplyRun { committed: Some(image), result: Err(error) },
+    }
 }
 
 #[cfg(test)]
@@ -884,6 +1019,15 @@ mod tests {
             rolled_back,
             old_kept_as: if rolled_back { None } else { Some("web-old-1".to_owned()) },
         }
+    }
+
+    /// An apply run that did not commit anything.
+    fn ok_run(outcome: RecreateOutcome) -> ApplyRun {
+        ApplyRun { committed: None, result: Ok(outcome) }
+    }
+
+    fn err_run(error: RecreateError) -> ApplyRun {
+        ApplyRun { committed: None, result: Err(error) }
     }
 
     // ----- words and .env text -------------------------------------------------------------------
@@ -1239,11 +1383,148 @@ mod tests {
     }
 
     #[test]
+    fn keep_my_changes_is_refused_without_changed_files() {
+        let mut none = data();
+        none.changes = None;
+        let mut state = EditorState::new(OWN, "web", false);
+        state.loaded(Ok(none));
+        assert!(!state.set_keep_layer_changes(true));
+        assert!(!state.keep_layer_changes());
+
+        let mut zero = data();
+        zero.changes = Some(0);
+        let mut state = EditorState::new(OWN, "web", false);
+        state.loaded(Ok(zero));
+        assert!(!state.set_keep_layer_changes(true));
+        assert!(!state.keep_layer_changes());
+    }
+
+    #[test]
+    fn keep_my_changes_turns_on_and_off_while_editing_only() {
+        let mut state = editing();
+        assert!(state.set_keep_layer_changes(true));
+        assert!(state.keep_layer_changes());
+        assert!(state.set_keep_layer_changes(false));
+        assert!(!state.keep_layer_changes());
+
+        let mut confirming = confirming();
+        assert!(!confirming.set_keep_layer_changes(true), "the flag is set only while editing");
+        assert!(!confirming.keep_layer_changes());
+    }
+
+    #[test]
+    fn a_job_with_keep_carries_the_commit_form_and_the_edited_form() {
+        let mut state = confirming();
+        state.back();
+        assert!(state.set_keep_layer_changes(true));
+        assert!(state.propose_commit_form(1_800_000_000));
+        assert!(state.request_apply());
+        let commit = state.commit_form().clone();
+        let job = state.confirm().expect("a job");
+        let keep = job.keep.expect("the job keeps the changes");
+        assert_eq!(keep.commit, commit);
+        assert_eq!(keep.form.name, "web");
+        assert_eq!(keep.form.env.last().map(|(k, v)| (k.as_str(), v.as_str())), Some(("LEVEL", "debug")));
+        assert_eq!(state.committed_image(), None, "nothing is committed until the recreate reports progress");
+    }
+
+    #[test]
+    fn a_job_without_keep_has_no_commit() {
+        let mut state = confirming();
+        let job = state.confirm().expect("a job");
+        assert!(job.keep.is_none());
+        state.progress(RecreateStep::Stopping);
+        assert_eq!(state.committed_image(), None);
+    }
+
+    #[test]
+    fn an_invalid_commit_form_blocks_the_apply_and_keeps_the_review_open() {
+        let mut state = confirming();
+        state.back();
+        assert!(state.set_keep_layer_changes(true));
+        assert!(state.set_commit_form(CommitForm { repo: String::new(), ..CommitForm::default() }));
+        assert!(!state.commit_problems().is_empty());
+        assert!(state.request_apply());
+        assert!(state.confirm().is_none());
+        assert_eq!(state.phase(), &Phase::Confirming);
+
+        state.back();
+        assert!(state.set_commit_form(CommitForm { repo: "myvm/web".to_owned(), ..CommitForm::default() }));
+        assert!(state.commit_problems().is_empty());
+        assert!(state.request_apply());
+        assert!(state.confirm().is_some(), "the fixed form applies");
+    }
+
+    #[test]
+    fn the_committed_image_is_known_after_a_failed_recreate_too() {
+        let mut state = confirming();
+        state.back();
+        assert!(state.set_keep_layer_changes(true));
+        assert!(state.propose_commit_form(1_800_000_000));
+        let image = state.commit_form().image_name();
+        assert!(state.request_apply());
+        state.confirm().expect("a job");
+        assert_eq!(state.committed_image(), None, "nothing is known while the apply runs");
+        state.progress(RecreateStep::Committing);
+        state.progress(RecreateStep::Stopping);
+        assert_eq!(state.committed_image(), None, "progress alone does not say the commit worked");
+        state.finished(ApplyRun { committed: Some(image.clone()), result: Err(recreate_error(false)) });
+        assert_eq!(state.committed_image(), Some(image.as_str()), "the image stays known after a failure");
+        assert!(matches!(state.phase(), Phase::Failed(Failure::Apply(_))));
+    }
+
+    #[test]
+    fn a_run_that_never_committed_leaves_no_image() {
+        let mut state = confirming();
+        state.back();
+        assert!(state.set_keep_layer_changes(true));
+        assert!(state.request_apply());
+        state.confirm().expect("a job");
+        state.finished(ApplyRun { committed: None, result: Err(recreate_error(true)) });
+        assert_eq!(state.committed_image(), None);
+    }
+
+    #[test]
+    fn keep_outcome_reports_the_commit_step_for_a_failed_commit_and_the_image_otherwise() {
+        let commit = keep_outcome(Err(CommitRecreateError::Commit("no space".to_owned())));
+        assert_eq!(commit.committed, None, "a failed commit commits nothing");
+        let error = commit.result.unwrap_err();
+        assert_eq!(error.step, RecreateStep::Committing);
+        assert!(error.rolled_back);
+        assert_eq!(error.message, "could not commit the container: no space");
+
+        let invalid = keep_outcome(Err(CommitRecreateError::Invalid(Vec::new())));
+        assert_eq!(invalid.committed, None);
+        assert_eq!(invalid.result.unwrap_err().step, RecreateStep::Committing);
+
+        let recreated = keep_outcome(Err(CommitRecreateError::Recreate {
+            image: "myvm/web:latest".to_owned(),
+            error: recreate_error(false),
+        }));
+        assert_eq!(recreated.committed.as_deref(), Some("myvm/web:latest"), "the commit worked, so its image is named");
+        assert_eq!(recreated.result, Err(recreate_error(false)));
+
+        let done = keep_outcome(Ok(("myvm/web:latest".to_owned(), recreate_done())));
+        assert_eq!(done.committed.as_deref(), Some("myvm/web:latest"));
+        assert_eq!(done.result, Ok(recreate_done()));
+    }
+
+    #[test]
+    fn a_failed_inspect_after_the_commit_still_names_the_image() {
+        let run = keep_outcome(Err(CommitRecreateError::Recreate {
+            image: "myvm/web:t2".to_owned(),
+            error: commit_flow::prepare_failure("no such container".to_owned()),
+        }));
+        assert_eq!(run.committed.as_deref(), Some("myvm/web:t2"));
+        assert_eq!(run.result.unwrap_err().step, RecreateStep::Stopping);
+    }
+
+    #[test]
     fn progress_and_finish_move_only_while_applying() {
         let mut state = confirming();
         state.progress(RecreateStep::Stopping);
         assert_eq!(state.phase(), &Phase::Confirming, "progress before confirm is ignored");
-        state.finished(Ok(recreate_done()));
+        state.finished(ok_run(recreate_done()));
         assert_eq!(state.phase(), &Phase::Confirming, "a result before confirm is ignored");
 
         state.confirm().unwrap();
@@ -1251,10 +1532,10 @@ mod tests {
         assert_eq!(state.phase(), &Phase::Applying { step: Some(RecreateStep::Stopping) });
         state.progress(RecreateStep::WaitingRunning);
         assert_eq!(state.phase(), &Phase::Applying { step: Some(RecreateStep::WaitingRunning) });
-        state.finished(Ok(recreate_done()));
+        state.finished(ok_run(recreate_done()));
         assert_eq!(state.phase(), &Phase::Done(recreate_done()));
         state.progress(RecreateStep::Creating);
-        state.finished(Err(recreate_error(true)));
+        state.finished(err_run(recreate_error(true)));
         assert_eq!(state.phase(), &Phase::Done(recreate_done()), "a finished editor stays finished");
     }
 
@@ -1262,7 +1543,7 @@ mod tests {
     fn a_failed_recreate_records_the_error() {
         let mut state = confirming();
         state.confirm().unwrap();
-        state.finished(Err(recreate_error(false)));
+        state.finished(err_run(recreate_error(false)));
         assert_eq!(state.phase(), &Phase::Failed(Failure::Apply(recreate_error(false))));
     }
 
@@ -1270,11 +1551,11 @@ mod tests {
     fn retry_goes_back_to_confirming_only_after_a_rollback() {
         let mut state = confirming();
         state.confirm().unwrap();
-        state.finished(Err(recreate_error(true)));
+        state.finished(err_run(recreate_error(true)));
         state.retry();
         assert_eq!(state.phase(), &Phase::Confirming);
         state.confirm().unwrap();
-        state.finished(Err(recreate_error(false)));
+        state.finished(err_run(recreate_error(false)));
         state.retry();
         assert_eq!(state.phase(), &Phase::Failed(Failure::Apply(recreate_error(false))), "no retry without a rollback");
     }
@@ -1291,7 +1572,7 @@ mod tests {
         assert_eq!(state.phase(), &Phase::Editing, "confirm needs Confirming");
         let mut state = confirming();
         state.confirm().unwrap();
-        state.finished(Err(recreate_error(true)));
+        state.finished(err_run(recreate_error(true)));
         state.retry();
         assert_eq!(state.phase(), &Phase::Confirming);
     }

@@ -28,8 +28,11 @@ use dockerkit::ui_state::{
     SearchDebounce, check_env_rows, check_port_rows, delete_target, image_label, logs_refresh_due, resolve_open,
     size_mib,
 };
+use crate::commit_window::CommitWindow;
 use crate::container_editor::ContainerEditor;
+use crate::dockerfile_window::DockerfileWindow;
 use crate::file_editor::FileEditor;
+use crate::install_window::InstallWindow;
 use crate::host;
 use crate::i18n::{self, Locale};
 use crate::icons::{self, Icon};
@@ -116,6 +119,14 @@ pub enum AppsRequest {
     ContainerAction { id: String, name: String, action: ContainerAction },
     /// Ask for confirmation before removing a container. The panel shows the dialog.
     AskRemove { id: String, name: String, volumes: Vec<String> },
+    /// Open the install-packages window of a running container (see `install_window`).
+    InstallPackages { id: String, name: String },
+    /// Open the commit window of a container: its changes become an image (see `commit_window`).
+    CommitContainer { id: String, name: String },
+    /// Open the Dockerfile window: write a Dockerfile and build it into an image (see `dockerfile_window`).
+    BuildImage,
+    /// Run a new container from `image`, with the Docker Hub run form prefilled with it and its ports and environment read.
+    RunPrefilled { image: String },
 }
 
 // ----- state -------------------------------------------------------------------------------------
@@ -276,6 +287,12 @@ pub struct AppsUi {
     log_views: Vec<LogsView>,
     editors: Vec<ContainerEditor>,
     file_editors: Vec<FileEditor>,
+    /// One install-packages window per container.
+    installs: Vec<InstallWindow>,
+    /// One commit window per container.
+    commits: Vec<CommitWindow>,
+    /// The Dockerfile window, at most one.
+    dockerfile: Option<DockerfileWindow>,
 }
 
 fn category_icon(category: &str) -> Icon {
@@ -564,6 +581,21 @@ fn container_buttons(
     if button(ui, true, Icon::File, l.pick("Logs", "紀錄"), pal.muted).clicked() {
         requests.push(AppsRequest::Logs { id: c.id.clone(), name: name.clone() });
     }
+    // The ⋯ menu holds the less common actions: installing packages (running containers only) and committing the changes.
+    ui.menu_button("…", |ui| {
+        if running
+            && ui.add_enabled(!is_busy, egui::Button::new(l.pick("Install packages…", "安裝套件…"))).clicked()
+        {
+            requests.push(AppsRequest::InstallPackages { id: c.id.clone(), name: name.clone() });
+            ui.close_menu();
+        }
+        if ui.add_enabled(!is_busy, egui::Button::new(l.pick("Commit as image…", "提交為映像檔…"))).clicked() {
+            requests.push(AppsRequest::CommitContainer { id: c.id.clone(), name: name.clone() });
+            ui.close_menu();
+        }
+    })
+    .response
+    .on_hover_text(l.pick("More actions", "更多操作"));
     let hint = if !running {
         Some(l.pick("Start the app first.", "請先啟動容器。"))
     } else if let OpenAction::Unavailable(text) = action {
@@ -757,6 +789,15 @@ impl AppsUi {
         for editor in &mut self.file_editors {
             editor.poll(ctx);
         }
+        for window in &mut self.installs {
+            window.poll();
+        }
+        for window in &mut self.commits {
+            window.poll();
+        }
+        if let Some(window) = &mut self.dockerfile {
+            window.poll();
+        }
         if let Some(wake) = self.debounce.wake_in(Instant::now()) {
             ctx.request_repaint_after(wake.max(Duration::from_millis(20)));
         }
@@ -871,6 +912,31 @@ impl AppsUi {
                 self.open_editor(ctx, port, container.clone(), &name, false);
                 if let Some(editor) = self.editors.iter_mut().find(|editor| editor.id() == container) {
                     editor.config_bind(source, target, read_only);
+                }
+            }
+            AppsRequest::InstallPackages { id, name } => match self.installs.iter_mut().find(|w| w.id() == id) {
+                Some(window) => window.raise(),
+                None => self.installs.push(InstallWindow::start(ctx, port, id, &name)),
+            },
+            AppsRequest::CommitContainer { id, name } => match self.commits.iter_mut().find(|w| w.id() == id) {
+                Some(window) => window.raise(),
+                None => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |elapsed| elapsed.as_secs());
+                    self.commits.push(CommitWindow::start(ctx, port, id, &name, now));
+                }
+            },
+            AppsRequest::BuildImage => match &mut self.dockerfile {
+                Some(window) => window.raise(),
+                None => self.dockerfile = Some(DockerfileWindow::start(ctx, port)),
+            },
+            AppsRequest::RunPrefilled { image } => {
+                self.window_open = true;
+                self.tab = Tab::DockerHub;
+                // The image is known to exist (it was just built or committed), so its details are read now.
+                if let Some(detect) = self.select_image(ctx, &image, true) {
+                    let _ = self.dispatch(ctx, port, engine, detect);
                 }
             }
             other @ (AppsRequest::ContainerAction { .. } | AppsRequest::AskRemove { .. }) => return Some(other),
@@ -1166,6 +1232,23 @@ impl AppsUi {
             requests.extend(editor.take_requests());
         }
         self.file_editors.retain(FileEditor::is_open);
+        for window in &mut self.installs {
+            window.show(ctx);
+            requests.extend(window.take_requests());
+        }
+        self.installs.retain(InstallWindow::is_open);
+        for window in &mut self.commits {
+            window.show(ctx);
+            requests.extend(window.take_requests());
+        }
+        self.commits.retain(CommitWindow::is_open);
+        if let Some(window) = &mut self.dockerfile {
+            window.show(ctx);
+            requests.extend(window.take_requests());
+        }
+        if self.dockerfile.as_ref().is_some_and(|window| !window.is_open()) {
+            self.dockerfile = None;
+        }
         requests
     }
 
@@ -2039,6 +2122,9 @@ impl AppsUi {
         ui.horizontal(|ui| {
             if ui.small_button(l.pick("Refresh", "重新整理")).clicked() {
                 self.images = None;
+            }
+            if ui.add_enabled(running, egui::Button::new(l.pick("Build image…", "建置映像檔…"))).clicked() {
+                requests.push(AppsRequest::BuildImage);
             }
             if self.images_task.is_some() {
                 ui.spinner();

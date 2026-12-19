@@ -79,9 +79,11 @@ impl Default for Timing {
     }
 }
 
-/// The steps of a recreate, in order. Progress reports each one as it starts.
+/// The steps of a recreate, in order. Progress reports each one as it starts. `Committing` comes first only when
+/// the container is committed to an image before it is recreated (see `commit_flow::commit_then_recreate`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecreateStep {
+    Committing,
     Stopping,
     Renaming,
     Creating,
@@ -160,6 +162,8 @@ pub fn recreate_with_timing(
         .map(|name| name.trim_start_matches('/').to_owned())
         .filter(|name| !name.is_empty())
         .ok_or_else(|| before("the container has no name".to_owned()))?;
+    // From here on the container is addressed by id: its name changes with the rename, and the new container takes the old name.
+    let old_id: &str = inspected.get("Id").and_then(Value::as_str).filter(|id| !id.is_empty()).unwrap_or(old_id);
     let was_running = engine.state(old_id).map_err(before)? == "running";
 
     let mut staged = Staged {
@@ -369,7 +373,10 @@ mod tests {
         fn inspect(&self, id: &str) -> Result<Value, String> {
             self.log(format!("inspect {id}"));
             self.check("inspect")?;
-            let name = self.name_of(id).unwrap_or_default();
+            // Like the engine, take an id or a name, and answer with the id.
+            let by_name = self.names.borrow().iter().find(|(_, n)| n.as_str() == id).map(|(i, _)| i.clone());
+            let id = by_name.unwrap_or_else(|| id.to_owned());
+            let name = self.name_of(&id).unwrap_or_default();
             Ok(serde_json::json!({"Id": id, "Name": format!("/{name}")}))
         }
 
@@ -609,6 +616,19 @@ mod tests {
         let outcome = run(&mock, timing).0.unwrap();
         assert!(outcome.old_removed);
         assert_eq!(mock.calls().iter().filter(|c| c.starts_with("state new1")).count(), 3);
+    }
+
+    #[test]
+    fn a_container_given_by_name_is_removed_by_id_not_the_new_container_that_takes_the_name() {
+        let mock = Mock::new("app").states(&["running", "running"]);
+        let body = serde_json::json!({"Image": "nginx:alpine"});
+        let outcome = recreate_with_timing(&mock, "app", &body, "app", instant(), &mut |_| {}).unwrap();
+        assert!(outcome.old_removed);
+        let calls = mock.calls();
+        assert!(calls.iter().any(|c| c == "remove old1 force=true"), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.starts_with("remove app")), "{calls:?}");
+        assert_eq!(mock.name_of("new1").as_deref(), Some("app"), "the new container still exists");
+        assert!(mock.name_of("old1").is_none());
     }
 
     #[test]

@@ -246,6 +246,11 @@ pub fn parse_containers(body: &[u8]) -> Result<Vec<ContainerSummary>, String> {
 pub const STREAM_TIMEOUT: Duration = Duration::from_secs(120);
 /// Timeout for a log read. `tail` bounds the size, so this is generous.
 pub const LOGS_TIMEOUT: Duration = Duration::from_secs(15);
+/// The error text of a stream that the caller cancelled. Compare with `==`: a cancelled build or exec returns
+/// exactly this string, and the caller shows it as "cancelled" rather than as a failure.
+pub const CANCELLED: &str = "cancelled";
+/// How often a cancellable stream read wakes up to ask whether the caller cancelled it.
+const CANCEL_POLL: Duration = Duration::from_millis(200);
 /// Largest body read by [`request_full`] or an error body: the same cap as [`request`].
 const MAX_BODY_BYTES: u64 = MAX_RESPONSE_BYTES as u64;
 const MAX_HEADER_LINES: usize = 128;
@@ -337,8 +342,8 @@ fn read_head(reader: &mut impl BufRead) -> io::Result<Head> {
 /// Reads a reply body from the connection, undoing chunked framing or honouring `Content-Length`
 /// (or reading to the close when neither is given). It streams: a caller can parse the body while
 /// the rest of it is still arriving.
-pub struct BodyReader {
-    inner: BufReader<TcpStream>,
+pub struct BodyReader<R = BufReader<TcpStream>> {
+    inner: R,
     mode: BodyMode,
     /// Chunked: bytes left in the current chunk. Length: body bytes still to come.
     left: u64,
@@ -352,8 +357,8 @@ enum BodyMode {
     UntilClose,
 }
 
-impl BodyReader {
-    fn new(inner: BufReader<TcpStream>, head: &Head) -> Self {
+impl<R: BufRead> BodyReader<R> {
+    fn new(inner: R, head: &Head) -> Self {
         let (mode, left) = if head.chunked {
             (BodyMode::Chunked, 0)
         } else if let Some(len) = head.content_length {
@@ -384,7 +389,7 @@ impl BodyReader {
     }
 }
 
-impl Read for BodyReader {
+impl<R: BufRead> Read for BodyReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() || self.done {
             return Ok(0);
@@ -742,6 +747,25 @@ pub struct BuildEvent {
     error: Option<String>,
     #[serde(rename = "errorDetail", default)]
     error_detail: Option<ErrorDetail>,
+    /// `{"ID": "sha256:..."}` near the end of a successful build: the id of the image built.
+    #[serde(default)]
+    aux: Option<BuildAux>,
+}
+
+/// The `aux` object of a build event (the built image's id).
+#[derive(Debug, Deserialize)]
+struct BuildAux {
+    #[serde(rename = "ID", default)]
+    id: Option<String>,
+}
+
+/// Options of `POST /build` beyond the tag and the build arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BuildOptions {
+    /// Build every step again, ignoring the cache (`nocache=1`).
+    pub no_cache: bool,
+    /// Fetch newer base images first (`pull=1`).
+    pub pull: bool,
 }
 
 /// The output lines one event of the build stream carries: its `stream` text split at newlines, with
@@ -756,16 +780,42 @@ pub fn build_event_lines(event: &BuildEvent) -> Result<Vec<String>, String> {
     Ok(text.lines().filter(|line| !line.trim().is_empty()).map(str::to_owned).collect())
 }
 
-/// Read a whole `POST /build` stream, passing each output line to `on_line`. Stops at the first
-/// event that carries an error.
-fn read_build_stream(body: impl Read, on_line: &mut dyn FnMut(String)) -> Result<(), String> {
+/// Read a whole `POST /build` stream, passing each output line to `on_line`. Stops at the first event that
+/// carries an error. Returns the id of the image the stream names (the last `aux` ID, or the id on a
+/// `Successfully built` line), when there is one. `cancel` is checked before each event; when it says so the
+/// result is [`CANCELLED`].
+fn read_build_stream(
+    body: impl Read,
+    on_line: &mut dyn FnMut(String),
+    cancel: &dyn Fn() -> bool,
+) -> Result<Option<String>, String> {
+    // The aux id is the full id; a `Successfully built` line has the short one, so the aux id wins.
+    let (mut aux_id, mut line_id) = (None, None);
     for event in serde_json::Deserializer::from_reader(body).into_iter::<BuildEvent>() {
-        let event = event.map_err(|e| format!("build stream: {e}"))?;
+        if cancel() {
+            return Err(CANCELLED.to_owned());
+        }
+        let event = match event {
+            Ok(event) => event,
+            Err(_) if cancel() => return Err(CANCELLED.to_owned()),
+            Err(e) => return Err(format!("build stream: {e}")),
+        };
+        if let Some(id) = event.aux.as_ref().and_then(|aux| aux.id.clone()) {
+            aux_id = Some(id);
+        }
         for line in build_event_lines(&event)? {
+            if let Some(id) = built_image_id(&line) {
+                line_id = Some(id);
+            }
             on_line(line);
         }
     }
-    Ok(())
+    Ok(aux_id.or(line_id))
+}
+
+/// The image id on a `Successfully built <id>` line, if the line is one.
+fn built_image_id(line: &str) -> Option<String> {
+    line.trim().strip_prefix("Successfully built ").map(|id| id.trim().to_owned()).filter(|id| !id.is_empty())
 }
 
 /// Build the image `tag` (for example `myvm/desktop:abc123`) from `context_tar`, a tar archive holding
@@ -785,25 +835,91 @@ pub fn build_image_with_args(
     context_tar: &[u8],
     on_line: &mut dyn FnMut(String),
 ) -> Result<(), String> {
-    let path = build_path(tag, build_args);
-    let mut stream = connect(port, STREAM_TIMEOUT).map_err(|e| format!("POST {path}: {e}"))?;
+    build_stream(port, tag, BuildOptions::default(), build_args, context_tar, on_line, &|| false).map(|_| ())
+}
+
+/// The full build: [`build_image_with_args`] with `options` (no cache, pull), a `cancel` check, and the image id
+/// the stream names. A cancelled build closes the connection and returns [`CANCELLED`]. The engine stops the
+/// build when the client disconnects. A build that ends without naming an image returns `Ok(None)`.
+pub fn build_stream(
+    port: u16,
+    tag: &str,
+    options: BuildOptions,
+    build_args: &[(&str, &str)],
+    context_tar: &[u8],
+    on_line: &mut dyn FnMut(String),
+    cancel: &dyn Fn() -> bool,
+) -> Result<Option<String>, String> {
+    if cancel() {
+        return Err(CANCELLED.to_owned());
+    }
+    let path = build_path(tag, build_args, options);
+    let failed = |e: io::Error| -> String {
+        if cancel() {
+            CANCELLED.to_owned()
+        } else {
+            format!("POST {path}: {e}")
+        }
+    };
+    let mut stream =
+        TcpStream::connect_timeout(&local_addr(port), REQUEST_TIMEOUT).map_err(|e| format!("POST {path}: {e}"))?;
+    stream.set_read_timeout(Some(CANCEL_POLL)).map_err(|e| format!("POST {path}: {e}"))?;
+    stream.set_write_timeout(Some(STREAM_TIMEOUT)).map_err(|e| format!("POST {path}: {e}"))?;
     write_request(&mut stream, port, "POST", &path, &[("Content-Type", "application/x-tar")], Some(context_tar))
-        .map_err(|e| format!("POST {path}: {e}"))?;
-    let mut reader = BufReader::new(stream);
-    let head = read_head(&mut reader).map_err(|e| format!("POST {path}: {e}"))?;
+        .map_err(failed)?;
+    let mut reader = BufReader::new(Polled { stream, cancel, idle: STREAM_TIMEOUT, last: Instant::now() });
+    let head = read_head(&mut reader).map_err(failed)?;
     let mut body = BodyReader::new(reader, &head);
     if !(200..300).contains(&head.status) {
         let mut bytes = Vec::new();
-        body.by_ref().take(MAX_BODY_BYTES).read_to_end(&mut bytes).map_err(|e| format!("POST {path}: {e}"))?;
+        body.by_ref().take(MAX_BODY_BYTES).read_to_end(&mut bytes).map_err(failed)?;
         return Err(error_message(head.status, &bytes));
     }
-    read_build_stream(body, on_line)
+    read_build_stream(body, on_line, cancel)
 }
 
-/// The request target of `POST /build`: the tag, the forced removal of intermediate containers, and
-/// the build arguments as a JSON object when there are any.
-fn build_path(tag: &str, build_args: &[(&str, &str)]) -> String {
+/// A socket read that wakes every [`CANCEL_POLL`] to ask `cancel`. A read that gets nothing is retried; once
+/// `cancel` says so the read fails with an error that [`CANCELLED`] replaces, and a read that gets nothing for
+/// `idle` times out. The reader above it never sees a `WouldBlock`, so a half-read line is never lost.
+struct Polled<'a> {
+    stream: TcpStream,
+    cancel: &'a dyn Fn() -> bool,
+    idle: Duration,
+    last: Instant,
+}
+
+impl Read for Polled<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.stream.read(buf) {
+                Ok(n) => {
+                    self.last = Instant::now();
+                    return Ok(n);
+                }
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {
+                    if (self.cancel)() {
+                        return Err(io::Error::other(CANCELLED));
+                    }
+                    if self.last.elapsed() >= self.idle {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "the engine sent nothing for too long"));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// The request target of `POST /build`: the tag, the forced removal of intermediate containers, the options,
+/// and the build arguments as a JSON object when there are any.
+fn build_path(tag: &str, build_args: &[(&str, &str)], options: BuildOptions) -> String {
     let mut path = format!("/build?t={}&rm=1&forcerm=1", encode_query(tag));
+    if options.no_cache {
+        path.push_str("&nocache=1");
+    }
+    if options.pull {
+        path.push_str("&pull=1");
+    }
     if !build_args.is_empty() {
         let map: serde_json::Map<String, serde_json::Value> =
             build_args.iter().map(|(name, value)| ((*name).to_owned(), json!(value))).collect();
@@ -1467,6 +1583,142 @@ pub fn container_changes(port: u16, id: &str) -> Result<Vec<Change>, String> {
     parse_changes(&resp.body)
 }
 
+/// Counts of the changes between a container and its image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChangeSummary {
+    pub added: usize,
+    pub modified: usize,
+    pub deleted: usize,
+}
+
+/// How many changes are additions, modifications and deletions.
+pub fn container_changes_summary(changes: &[Change]) -> ChangeSummary {
+    let mut summary = ChangeSummary::default();
+    for change in changes {
+        match change.kind {
+            ChangeKind::Added => summary.added += 1,
+            ChangeKind::Modified => summary.modified += 1,
+            ChangeKind::Deleted => summary.deleted += 1,
+        }
+    }
+    summary
+}
+
+/// What `docker commit` needs: the new image's name and tag, its comment and author, whether to pause the
+/// container while it is captured, and Dockerfile instructions to apply to the new image (for example
+/// `CMD ["sh"]` or `ENV A=1`). An empty `repo` makes a dangling image, which MyVM never asks for.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CommitSpec {
+    pub repo: String,
+    pub tag: String,
+    pub comment: String,
+    pub author: String,
+    pub pause: bool,
+    pub changes: Vec<String>,
+}
+
+/// The request target of `POST /commit` for container `container` and `spec`. Every value is percent-encoded,
+/// and each change is its own `changes` parameter.
+pub fn commit_path(container: &str, spec: &CommitSpec) -> String {
+    let mut path = format!(
+        "/commit?container={}&repo={}&tag={}&comment={}&author={}&pause={}",
+        encode_query(container),
+        encode_query(&spec.repo),
+        encode_query(&spec.tag),
+        encode_query(&spec.comment),
+        encode_query(&spec.author),
+        if spec.pause { "true" } else { "false" },
+    );
+    for change in &spec.changes {
+        let _ = write!(path, "&changes={}", encode_query(change));
+    }
+    path
+}
+
+#[derive(Deserialize)]
+struct CommitReply {
+    #[serde(rename = "Id")]
+    id: String,
+}
+
+/// Commit container `container` as the image `spec.repo:spec.tag` (`POST /commit`). Returns the new image's id.
+/// The container keeps running (or stays stopped); `spec.pause` decides whether it is paused meanwhile. The name
+/// and tag are checked first, so an invalid one is refused without a request.
+pub fn commit_container(port: u16, container: &str, spec: &CommitSpec) -> Result<String, String> {
+    if !valid_container_ref(container) {
+        return Err(format!("'{container}' is not a container id"));
+    }
+    if !valid_image_repo(&spec.repo) {
+        return Err(format!("'{}' is not a valid image name", spec.repo));
+    }
+    if !valid_image_tag(&spec.tag) {
+        return Err(format!("'{}' is not a valid image tag", spec.tag));
+    }
+    let path = commit_path(container, spec);
+    let resp = request_full(port, "POST", &path, &[("Content-Type", "application/json")], Some(b"{}"), CONTAINER_ACTION_TIMEOUT)
+        .map_err(|e| format!("POST {path}: {e}"))?;
+    if !(200..300).contains(&resp.status) {
+        return Err(error_message(resp.status, &resp.body));
+    }
+    serde_json::from_slice::<CommitReply>(&resp.body).map(|r| r.id).map_err(|e| format!("commit JSON: {e}"))
+}
+
+/// Whether `text` is a repository name the engine accepts: lowercase path components of letters and digits joined
+/// by single `.`, `_` or `-` (`[a-z0-9]+(?:[._-][a-z0-9]+)*`), separated by `/`, with an optional registry host
+/// first (a host has a dot or a port, or is `localhost`). The whole name is at most 255 bytes.
+pub fn valid_image_repo(text: &str) -> bool {
+    if text.is_empty() || text.len() > 255 {
+        return false;
+    }
+    let mut parts: Vec<&str> = text.split('/').collect();
+    let has_host = parts.len() > 1 && (parts[0].contains('.') || parts[0].contains(':') || parts[0] == "localhost");
+    if has_host && !valid_registry_host(parts[0]) {
+        return false;
+    }
+    if has_host {
+        parts.remove(0);
+    }
+    !parts.is_empty() && parts.iter().all(|part| valid_path_component(part))
+}
+
+/// `host` or `host:port`, where the host is dot-separated labels of letters, digits and inner hyphens.
+fn valid_registry_host(text: &str) -> bool {
+    let (host, port) = match text.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (text, None),
+    };
+    let port_ok = port.is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()));
+    let label_ok = |label: &str| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    port_ok && !host.is_empty() && host.split('.').all(label_ok)
+}
+
+/// One path component: lowercase letters and digits, with single `.`, `_` or `-` between them.
+fn valid_path_component(text: &str) -> bool {
+    let mut previous_separator = true;
+    for b in text.bytes() {
+        match b {
+            b'a'..=b'z' | b'0'..=b'9' => previous_separator = false,
+            b'.' | b'_' | b'-' if !previous_separator => previous_separator = true,
+            _ => return false,
+        }
+    }
+    !text.is_empty() && !previous_separator
+}
+
+/// Whether `text` is a tag the engine accepts: `[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}`.
+pub fn valid_image_tag(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    let first_ok = bytes.next().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_');
+    first_ok
+        && text.len() <= 128
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 /// Header of a `HEAD /containers/{id}/archive` reply: the path's stat, as base64 of a JSON object.
 const PATH_STAT_HEADER: &str = "X-Docker-Container-Path-Stat";
 /// Go's `os.FileMode` bits, as the engine reports them in a path stat: directory and symbolic link.
@@ -1643,16 +1895,35 @@ struct ExecState {
 /// Create an exec instance in container `id` that runs `cmd` with stdin, stdout and stderr
 /// attached. Returns the exec id, to pass to [`exec_start_hijacked`].
 pub fn exec_create(port: u16, id: &str, cmd: &[String], tty: bool) -> Result<String, String> {
+    exec_create_as(port, id, cmd, &[], None, tty)
+}
+
+/// [`exec_create`] with `env` (`NAME=value` strings, added to the container's environment) and `user` (such as
+/// `root`, or `uid:gid`; `None` keeps the container's user). Empty `env` and `None` user are left out of the body.
+pub fn exec_create_as(
+    port: u16,
+    id: &str,
+    cmd: &[String],
+    env: &[String],
+    user: Option<&str>,
+    tty: bool,
+) -> Result<String, String> {
     if !valid_container_ref(id) {
         return Err(format!("'{id}' is not a container id"));
     }
-    let body = json!({
+    let mut body = json!({
         "AttachStdin": true,
         "AttachStdout": true,
         "AttachStderr": true,
         "Tty": tty,
         "Cmd": cmd,
     });
+    if !env.is_empty() {
+        body["Env"] = json!(env);
+    }
+    if let Some(user) = user {
+        body["User"] = json!(user);
+    }
     let resp = post_json(port, &format!("/containers/{id}/exec"), &body, REQUEST_TIMEOUT)?;
     if !(200..300).contains(&resp.status) {
         return Err(error_message(resp.status, &resp.body));
@@ -1784,17 +2055,31 @@ const EXEC_TIMED_OUT: &str = "the command did not finish in time";
 /// Stdout and stderr are captured separately. A container that is not running fails with a message that says
 /// so (the engine answers 409). Output over [`EXEC_OUTPUT_MAX`] fails too.
 pub fn exec_capture(port: u16, id: &str, cmd: &[String], timeout: Duration) -> Result<ExecOutput, String> {
+    exec_capture_as(port, id, cmd, None, timeout)
+}
+
+/// [`exec_capture`] as `user` (`None` keeps the container's user).
+pub fn exec_capture_as(
+    port: u16,
+    id: &str,
+    cmd: &[String],
+    user: Option<&str>,
+    timeout: Duration,
+) -> Result<ExecOutput, String> {
     if !valid_container_ref(id) {
         return Err(format!("'{id}' is not a container id"));
     }
     let deadline = Instant::now() + timeout;
-    let body = json!({
+    let mut body = json!({
         "AttachStdin": false,
         "AttachStdout": true,
         "AttachStderr": true,
         "Tty": false,
         "Cmd": cmd,
     });
+    if let Some(user) = user {
+        body["User"] = json!(user);
+    }
     let resp = post_json(port, &format!("/containers/{id}/exec"), &body, REQUEST_TIMEOUT)?;
     if resp.status == 409 {
         return Err(format!("container '{id}' is not running"));
@@ -1813,6 +2098,207 @@ pub fn exec_capture(port: u16, id: &str, cmd: &[String], timeout: Duration) -> R
     }
     let exit_code = wait_for_exit(port, &exec_id, deadline)?;
     Ok(ExecOutput { exit_code, stdout, stderr })
+}
+
+/// Which output stream a piece of an exec's output came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stream {
+    Stdout,
+    Stderr,
+}
+
+/// Bytes of one output stream of an exec, as the engine framed them (not yet split into lines).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamChunk {
+    pub stream: Stream,
+    pub bytes: Vec<u8>,
+}
+
+/// One complete line of output. The text has no line ending. See [`LineSplitter`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputLine {
+    pub stream: Stream,
+    pub text: String,
+}
+
+/// Most bytes a line may hold before it is passed on without waiting for its newline.
+pub const MAX_PARTIAL_LINE: usize = 64 << 10;
+
+/// Demultiplexes the 8-byte-header frames of a non-TTY exec stream, when they arrive in pieces of any size: a
+/// header or a payload may be split across any number of [`FrameDecoder::push`] calls. Stream 0 counts as stdout,
+/// as in [`demux_streams`]. Data that does not start with a valid header (a TTY stream, or anything else) is not
+/// framed: from there on every byte is stdout, which is what [`demux_streams`] does for such data. A header cut
+/// off by the end of the stream has no payload, so it is dropped.
+#[derive(Debug, Default)]
+pub struct FrameDecoder {
+    buf: Vec<u8>,
+    /// The frame being read: its stream, and the payload bytes still to come.
+    current: Option<(Stream, usize)>,
+    raw: bool,
+}
+
+impl FrameDecoder {
+    /// Feed the next bytes of the stream. Returns the payload pieces they complete, in order.
+    pub fn push(&mut self, data: &[u8]) -> Vec<(Stream, Vec<u8>)> {
+        let mut out = Vec::new();
+        if self.raw {
+            if !data.is_empty() {
+                out.push((Stream::Stdout, data.to_vec()));
+            }
+            return out;
+        }
+        self.buf.extend_from_slice(data);
+        loop {
+            if let Some((stream, left)) = self.current {
+                if self.buf.is_empty() {
+                    break;
+                }
+                let take = left.min(self.buf.len());
+                out.push((stream, self.buf.drain(..take).collect()));
+                let left = left - take;
+                self.current = (left > 0).then_some((stream, left));
+                continue;
+            }
+            if self.buf.len() < 8 {
+                if !header_prefix_ok(&self.buf) {
+                    self.go_raw(&mut out);
+                }
+                break;
+            }
+            if !header_ok(&self.buf[..8]) {
+                self.go_raw(&mut out);
+                break;
+            }
+            let size = u32::from_be_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]) as usize;
+            let stream = if self.buf[0] == 2 { Stream::Stderr } else { Stream::Stdout };
+            self.buf.drain(..8);
+            if size > 0 {
+                self.current = Some((stream, size));
+            }
+        }
+        out
+    }
+
+    /// Stop framing: the buffered bytes, and every later byte, are stdout.
+    fn go_raw(&mut self, out: &mut Vec<(Stream, Vec<u8>)>) {
+        self.raw = true;
+        if !self.buf.is_empty() {
+            out.push((Stream::Stdout, std::mem::take(&mut self.buf)));
+        }
+    }
+}
+
+/// A frame header that is complete: stream 0, 1 or 2, three zero bytes, then the size.
+fn header_ok(header: &[u8]) -> bool {
+    header[0] <= 2 && header[1..4] == [0, 0, 0]
+}
+
+/// The first bytes of a frame header (fewer than 8 so far) that can still become a valid header.
+fn header_prefix_ok(bytes: &[u8]) -> bool {
+    bytes.first().is_none_or(|&b| b <= 2) && bytes.iter().skip(1).take(3).all(|&b| b == 0)
+}
+
+/// Turns chunks of stdout and stderr into complete lines, one stream at a time. A line ends at `\n`; a `\r\n` ending
+/// loses its `\r`. A `\r` inside a line is how progress bars redraw in place, so only the last part after the last
+/// `\r` is kept. [`LineSplitter::finish`] returns the tail that had no newline. A line longer than
+/// [`MAX_PARTIAL_LINE`] is passed on early, so a stream without newlines cannot grow without bound.
+#[derive(Debug, Default)]
+pub struct LineSplitter {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl LineSplitter {
+    /// Add a chunk and return the lines it completes, in order.
+    pub fn push(&mut self, chunk: &StreamChunk) -> Vec<OutputLine> {
+        let pending = match chunk.stream {
+            Stream::Stdout => &mut self.stdout,
+            Stream::Stderr => &mut self.stderr,
+        };
+        pending.extend_from_slice(&chunk.bytes);
+        let mut lines = Vec::new();
+        while let Some(end) = pending.iter().position(|&b| b == b'\n') {
+            let raw: Vec<u8> = pending.drain(..=end).collect();
+            lines.push(OutputLine { stream: chunk.stream, text: progress_text(&raw[..raw.len() - 1]) });
+        }
+        if pending.len() > MAX_PARTIAL_LINE {
+            let raw = std::mem::take(pending);
+            lines.push(OutputLine { stream: chunk.stream, text: progress_text(&raw) });
+        }
+        lines
+    }
+
+    /// The unfinished lines of both streams, stdout first. Call once, when the stream ends.
+    pub fn finish(&mut self) -> Vec<OutputLine> {
+        let mut lines = Vec::new();
+        for (stream, pending) in [(Stream::Stdout, &mut self.stdout), (Stream::Stderr, &mut self.stderr)] {
+            if !pending.is_empty() {
+                lines.push(OutputLine { stream, text: progress_text(&std::mem::take(pending)) });
+            }
+        }
+        lines
+    }
+}
+
+/// The visible text of one line: without a final `\r`, and after the last `\r` inside it.
+fn progress_text(raw: &[u8]) -> String {
+    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+    let visible = match raw.iter().rposition(|&b| b == b'\r') {
+        Some(at) => &raw[at + 1..],
+        None => raw,
+    };
+    String::from_utf8_lossy(visible).into_owned()
+}
+
+/// How long [`exec_stream`] waits for the exit code after the output ends.
+const EXIT_WAIT: Duration = Duration::from_secs(2);
+
+/// Run `cmd` in the running container `id` (as `user`, with `env` added to its environment) and pass each piece of
+/// its output to `on_chunk` as it arrives. Returns the exit code. `cancel` is asked before each read, and every
+/// `CANCEL_POLL` while the command is silent; when it says so the connection is closed and the result is
+/// [`CANCELLED`]. Closing the connection does not stop the command, which may run on until it writes to the
+/// closed stream. The exit code is read after the output ends, for up to two seconds.
+pub fn exec_stream(
+    port: u16,
+    id: &str,
+    cmd: &[String],
+    env: &[String],
+    user: Option<&str>,
+    on_chunk: &mut dyn FnMut(StreamChunk),
+    cancel: &dyn Fn() -> bool,
+) -> Result<i64, String> {
+    if cancel() {
+        return Err(CANCELLED.to_owned());
+    }
+    let exec_id = exec_create_as(port, id, cmd, env, user, false)?;
+    let (mut reader, writer) = exec_start_hijacked(port, &exec_id, false)?.into_parts();
+    reader.get_ref().set_read_timeout(Some(CANCEL_POLL)).map_err(|e| format!("exec socket: {e}"))?;
+    let mut decoder = FrameDecoder::default();
+    let mut chunk = [0u8; 8192];
+    let mut last = Instant::now();
+    loop {
+        if cancel() {
+            return Err(CANCELLED.to_owned());
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                last = Instant::now();
+                for (stream, bytes) in decoder.push(&chunk[..n]) {
+                    on_chunk(StreamChunk { stream, bytes });
+                }
+            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {
+                if last.elapsed() >= STREAM_TIMEOUT {
+                    return Err(EXEC_TIMED_OUT.to_owned());
+                }
+            }
+            Err(e) => return Err(format!("read exec output: {e}")),
+        }
+    }
+    drop(reader);
+    drop(writer);
+    wait_for_exit(port, &exec_id, Instant::now() + EXIT_WAIT)
 }
 
 /// Read a stream to its end. The engine closes an exec stream when its command exits. Gives up at `deadline`.
@@ -2618,9 +3104,10 @@ pub mod tests {
 
     #[test]
     fn build_path_carries_build_args_as_one_json_object_only_when_there_are_some() {
-        assert_eq!(build_path("myvm/desktop:abc", &[]), "/build?t=myvm%2Fdesktop%3Aabc&rm=1&forcerm=1");
+        let plain = BuildOptions::default();
+        assert_eq!(build_path("myvm/desktop:abc", &[], plain), "/build?t=myvm%2Fdesktop%3Aabc&rm=1&forcerm=1");
         assert_eq!(
-            build_path("myvm/dock:abc", &[("BASE", "myvm/desktop:def")]),
+            build_path("myvm/dock:abc", &[("BASE", "myvm/desktop:def")], plain),
             "/build?t=myvm%2Fdock%3Aabc&rm=1&forcerm=1&buildargs=%7B%22BASE%22%3A%22myvm%2Fdesktop%3Adef%22%7D"
         );
     }
@@ -2644,6 +3131,7 @@ pub mod tests {
             stream: Some("one\n\n  \ntwo\r\n".to_owned()),
             error: None,
             error_detail: None,
+            aux: None,
         };
         assert_eq!(build_event_lines(&text).unwrap(), vec!["one", "two"]);
 
@@ -2665,13 +3153,14 @@ pub mod tests {
             "{\"stream\":\"Successfully built 0a1b2c3d4e5f\\n\"}\n",
         );
         let mut lines = Vec::new();
-        read_build_stream(stream.as_bytes(), &mut |l| lines.push(l)).unwrap();
+        let id = read_build_stream(stream.as_bytes(), &mut |l| lines.push(l), &|| false).unwrap();
+        assert_eq!(id.as_deref(), Some("sha256:0a1b2c3d4e5f"));
         assert_eq!(
             lines,
             vec!["Step 1/3 : FROM alpine:3.25", " ---> 0a1b2c3d4e5f", "Successfully built 0a1b2c3d4e5f"]
         );
         // A cut-off object is a stream error, not a silent success.
-        let cut = read_build_stream("{\"stream\":\"Step".as_bytes(), &mut |_| {});
+        let cut = read_build_stream("{\"stream\":\"Step".as_bytes(), &mut |_| {}, &|| false);
         assert!(cut.unwrap_err().starts_with("build stream:"));
     }
 
@@ -3183,6 +3672,370 @@ pub mod tests {
         assert_eq!(demux_streams(&cut), (vec![], b"he".to_vec()));
         assert_eq!(demux_streams(b"raw"), (b"raw".to_vec(), vec![]), "no frame header: stdout");
         assert_eq!(demux_frames(&framed(&[(1, b"a"), (2, b"b")])), b"ab".to_vec());
+    }
+
+    fn sample_commit() -> CommitSpec {
+        CommitSpec {
+            repo: "myvm/rtest-img".to_owned(),
+            tag: "t1".to_owned(),
+            comment: "a & b = c #1 ü".to_owned(),
+            author: "Ann Lee <a@b>".to_owned(),
+            pause: true,
+            changes: vec!["CMD [\"a\",\"b\"]".to_owned(), "ENV A=1".to_owned()],
+        }
+    }
+
+    #[test]
+    fn commit_path_encodes_every_value_and_repeats_each_change() {
+        assert_eq!(
+            commit_path("web", &sample_commit()),
+            "/commit?container=web&repo=myvm%2Frtest-img&tag=t1&comment=a%20%26%20b%20%3D%20c%20%231%20%C3%BC\
+             &author=Ann%20Lee%20%3Ca%40b%3E&pause=true&changes=CMD%20%5B%22a%22%2C%22b%22%5D&changes=ENV%20A%3D1"
+        );
+        let unpaused = CommitSpec { pause: false, changes: vec![], ..sample_commit() };
+        assert!(commit_path("web", &unpaused).ends_with("&pause=false"), "{}", commit_path("web", &unpaused));
+    }
+
+    #[test]
+    fn commit_container_posts_the_query_and_reads_the_new_image_id() {
+        let path = "/commit?container=web&repo=myvm%2Frtest-img&tag=t1&comment=&author=&pause=true";
+        let (port, seen) = scripted_engine(vec![(path, vec![http("201 Created", r#"{"Id":"sha256:0a1b2c"}"#)])]);
+        let spec = CommitSpec { comment: String::new(), author: String::new(), changes: vec![], ..sample_commit() };
+        assert_eq!(commit_container(port, "web", &spec).unwrap(), "sha256:0a1b2c");
+        let recorded = seen.lock().unwrap().clone();
+        assert!(recorded[0].0.starts_with(&format!("POST {path} HTTP/1.1")), "{}", recorded[0].0);
+        assert_eq!(recorded[0].1, b"{}");
+    }
+
+    #[test]
+    fn commit_errors_carry_the_engine_message_and_bad_names_are_refused_without_a_request() {
+        let (port, _) = scripted_engine(vec![(
+            "/commit",
+            vec![http("404 Not Found", r#"{"message":"No such container: web"}"#)],
+        )]);
+        assert_eq!(commit_container(port, "web", &sample_commit()).unwrap_err(), "Docker said: No such container: web");
+        let (port, _) = scripted_engine(vec![("/commit", vec![http("409 Conflict", r#"{"message":"paused"}"#)])]);
+        assert_eq!(commit_container(port, "web", &sample_commit()).unwrap_err(), "Docker said: paused");
+
+        // No request is sent: the port is unused, and the error names the bad part.
+        let unused = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let bad_repo = CommitSpec { repo: "Bad Name".to_owned(), ..sample_commit() };
+        assert!(commit_container(unused, "web", &bad_repo).unwrap_err().contains("not a valid image name"));
+        let bad_tag = CommitSpec { tag: String::new(), ..sample_commit() };
+        assert!(commit_container(unused, "web", &bad_tag).unwrap_err().contains("not a valid image tag"));
+        assert!(commit_container(unused, "a/b", &sample_commit()).unwrap_err().contains("not a container id"));
+    }
+
+    #[test]
+    fn image_repo_names_follow_the_reference_grammar() {
+        for ok in ["nginx", "myvm/rtest-img", "localhost:5000/app", "registry.example.com/team/app", "a.b-c/d_e", "x1"] {
+            assert!(valid_image_repo(ok), "{ok} should be valid");
+        }
+        let long = "a".repeat(256);
+        for bad in ["", "Upper/case", "a..b", "-lead", "trail-/x", "a/", "/a", "a//b", "a b", "host:/x", "a:b/c", ".a", long.as_str()] {
+            assert!(!valid_image_repo(bad), "{bad} should be refused");
+        }
+    }
+
+    #[test]
+    fn image_tags_follow_the_reference_grammar() {
+        for ok in ["t1", "latest", "_x", "v1.2-rc", "A".repeat(128).as_str()] {
+            assert!(valid_image_tag(ok), "{ok} should be valid");
+        }
+        for bad in ["", "-x", ".x", "a b", "a/b", "a:b", "é", "a".repeat(129).as_str()] {
+            assert!(!valid_image_tag(bad), "{bad} should be refused");
+        }
+    }
+
+    #[test]
+    fn exec_create_as_adds_env_and_user_only_when_given() {
+        let (port, seen) = scripted_engine(vec![("/containers/web/exec", vec![http("201 Created", r#"{"Id":"e9"}"#)])]);
+        let env = vec!["A=1".to_owned()];
+        assert_eq!(exec_create_as(port, "web", &["ls".to_owned()], &env, Some("root"), false).unwrap(), "e9");
+        assert_eq!(exec_create(port, "web", &["ls".to_owned()], false).unwrap(), "e9");
+        let recorded = seen.lock().unwrap().clone();
+        let with: serde_json::Value = serde_json::from_slice(&recorded[0].1).unwrap();
+        assert_eq!(with["Env"], json!(["A=1"]));
+        assert_eq!(with["User"], json!("root"));
+        let without: serde_json::Value = serde_json::from_slice(&recorded[1].1).unwrap();
+        assert!(without.get("Env").is_none() && without.get("User").is_none(), "{without}");
+    }
+
+    #[test]
+    fn exec_capture_as_sends_the_user() {
+        let stream = framed(&[(1, b"ok\n")]);
+        let (port, seen) = scripted_engine(vec![
+            ("/containers/web/exec", vec![http("201 Created", r#"{"Id":"e3"}"#)]),
+            ("/exec/e3/start", vec![upgraded(&stream)]),
+            ("/exec/e3/json", vec![http("200 OK", r#"{"Running":false,"ExitCode":0}"#)]),
+        ]);
+        let out = exec_capture_as(port, "web", &["id".to_owned()], Some("root"), REQUEST_TIMEOUT).unwrap();
+        assert_eq!(out.stdout, b"ok\n".to_vec());
+        let create: serde_json::Value = serde_json::from_slice(&seen.lock().unwrap()[0].1).unwrap();
+        assert_eq!(create["User"], json!("root"));
+    }
+
+    /// Serve one connection per request: `/exec/e1/start` gets `start_reply` and then stays open for a while,
+    /// and other paths get a `201` with the exec id `e1`, or a `200` exit code.
+    fn holding_exec_engine(start_reply: Vec<u8>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let start_reply = start_reply.clone();
+                std::thread::spawn(move || {
+                    let (head, _) = read_request(&mut stream);
+                    let target = head.split_whitespace().nth(1).unwrap_or_default().to_owned();
+                    if target == "/exec/e1/start" {
+                        let _ = stream.write_all(&start_reply);
+                        std::thread::sleep(Duration::from_secs(5));
+                    } else if target.starts_with("/containers/") {
+                        let _ = stream.write_all(&http("201 Created", r#"{"Id":"e1"}"#));
+                    } else {
+                        let _ = stream.write_all(&http("200 OK", r#"{"Running":false,"ExitCode":0}"#));
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn exec_stream_passes_each_piece_on_and_returns_the_exit_code() {
+        let frames = framed(&[(1, b"hello\n"), (2, b"warn\n"), (1, b"bye\n")]);
+        // The reply head and the first bytes come first, then the rest in pieces that split a header.
+        let parts = vec![upgraded(&frames[..3]), frames[3..11].to_vec(), frames[11..].to_vec()];
+        let (port, seen) = scripted_engine(vec![
+            ("/containers/web/exec", vec![http("201 Created", r#"{"Id":"e1"}"#)]),
+            ("/exec/e1/start", parts),
+            ("/exec/e1/json", vec![http("200 OK", r#"{"Running":false,"ExitCode":4}"#)]),
+        ]);
+        let mut chunks = Vec::new();
+        let code = exec_stream(
+            port,
+            "web",
+            &["sh".to_owned()],
+            &["A=1".to_owned()],
+            Some("root"),
+            &mut |c| chunks.push(c),
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(code, 4);
+        let stdout: Vec<u8> = chunks.iter().filter(|c| c.stream == Stream::Stdout).flat_map(|c| c.bytes.clone()).collect();
+        let stderr: Vec<u8> = chunks.iter().filter(|c| c.stream == Stream::Stderr).flat_map(|c| c.bytes.clone()).collect();
+        assert_eq!(stdout, b"hello\nbye\n");
+        assert_eq!(stderr, b"warn\n");
+        let create: serde_json::Value = serde_json::from_slice(&seen.lock().unwrap()[0].1).unwrap();
+        assert_eq!(create["User"], json!("root"));
+        assert_eq!(create["Env"], json!(["A=1"]));
+    }
+
+    #[test]
+    fn exec_stream_checks_cancel_first_and_stops_with_the_marker_mid_stream() {
+        // Nothing is sent when cancel is already set.
+        let unused = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert_eq!(exec_stream(unused, "web", &[], &[], None, &mut |_| {}, &|| true).unwrap_err(), CANCELLED);
+
+        // The command writes one line and then goes quiet. Cancel is asked after a few polls.
+        let frame = framed(&[(1, b"one\n")]);
+        let port = holding_exec_engine(upgraded(&frame));
+        let calls = std::cell::Cell::new(0u32);
+        let cancel = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 4
+        };
+        let mut got = Vec::new();
+        let err = exec_stream(port, "web", &["tail".to_owned()], &[], None, &mut |c| got.push(c.bytes), &cancel)
+            .unwrap_err();
+        assert_eq!(err, CANCELLED);
+        assert_eq!(got, vec![b"one\n".to_vec()], "the output before the cancel was delivered");
+    }
+
+    #[test]
+    fn frame_decoder_gives_the_same_bytes_whatever_the_split_point() {
+        let stream = framed(&[(1, b"out1"), (2, b"err"), (0, b"in"), (1, b""), (2, b"!")]);
+        let expected_out = b"out1in".to_vec();
+        let expected_err = b"err!".to_vec();
+        for cut in 0..=stream.len() {
+            let mut decoder = FrameDecoder::default();
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            for piece in [&stream[..cut], &stream[cut..]] {
+                for (kind, bytes) in decoder.push(piece) {
+                    match kind {
+                        Stream::Stdout => out.extend(bytes),
+                        Stream::Stderr => err.extend(bytes),
+                    }
+                }
+            }
+            assert_eq!((out, err), (expected_out.clone(), expected_err.clone()), "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn frame_decoder_matches_demux_streams_under_random_chunking() {
+        let stream = framed(&[(1, b"alpha\n"), (2, b"beta"), (1, &[7u8; 300]), (2, b"gamma\n"), (1, b"d")]);
+        let (want_out, want_err) = demux_streams(&stream);
+        // A small linear congruence generator: the same chunk sizes every run.
+        let mut seed: u32 = 12345;
+        for _ in 0..50 {
+            let mut decoder = FrameDecoder::default();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut at = 0;
+            while at < stream.len() {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let size = 1 + (seed >> 16) as usize % 9;
+                let end = (at + size).min(stream.len());
+                for (kind, bytes) in decoder.push(&stream[at..end]) {
+                    match kind {
+                        Stream::Stdout => out.extend(bytes),
+                        Stream::Stderr => err.extend(bytes),
+                    }
+                }
+                at = end;
+            }
+            assert_eq!((out.clone(), err.clone()), (want_out.clone(), want_err.clone()));
+        }
+    }
+
+    #[test]
+    fn frame_decoder_passes_unframed_data_through_as_stdout() {
+        let mut plain = FrameDecoder::default();
+        assert_eq!(plain.push(b"raw text"), vec![(Stream::Stdout, b"raw text".to_vec())]);
+        assert_eq!(plain.push(b" more"), vec![(Stream::Stdout, b" more".to_vec())], "stays raw");
+
+        // A valid stdout header followed by a header that is not valid: the bad one is raw from its start.
+        let mut bad = FrameDecoder::default();
+        let mut data = framed(&[(1, b"ok")]);
+        data.extend_from_slice(&[1, 0, 5, 0, 0, 0, 0, 1, b'x']);
+        let pieces = bad.push(&data);
+        assert_eq!(pieces[0], (Stream::Stdout, b"ok".to_vec()));
+        let rest: Vec<u8> = pieces[1..].iter().flat_map(|(_, b)| b.clone()).collect();
+        assert_eq!(rest, vec![1, 0, 5, 0, 0, 0, 0, 1, b'x']);
+        // And a header cut off at the end is held, not passed on as text.
+        let mut partial = FrameDecoder::default();
+        assert!(partial.push(&[1, 0, 0]).is_empty());
+        assert_eq!(partial.push(&[0, 0, 0, 0, 2, b'h', b'i']), vec![(Stream::Stdout, b"hi".to_vec())]);
+    }
+
+    #[test]
+    fn line_splitter_joins_chunks_and_drops_the_carriage_return_of_crlf() {
+        let mut lines = LineSplitter::default();
+        let chunk = |stream, bytes: &[u8]| StreamChunk { stream, bytes: bytes.to_vec() };
+        assert_eq!(lines.push(&chunk(Stream::Stdout, b"a\nb\r")), vec![OutputLine { stream: Stream::Stdout, text: "a".into() }]);
+        assert_eq!(lines.push(&chunk(Stream::Stdout, b"\nc")), vec![OutputLine { stream: Stream::Stdout, text: "b".into() }]);
+        assert_eq!(lines.finish(), vec![OutputLine { stream: Stream::Stdout, text: "c".into() }]);
+        assert!(lines.finish().is_empty(), "nothing is left after finish");
+    }
+
+    #[test]
+    fn line_splitter_keeps_the_last_part_of_a_carriage_return_progress_line() {
+        let mut lines = LineSplitter::default();
+        let chunk = |stream, bytes: &[u8]| StreamChunk { stream, bytes: bytes.to_vec() };
+        assert_eq!(
+            lines.push(&chunk(Stream::Stderr, b"10%\r20%\r30%\n")),
+            vec![OutputLine { stream: Stream::Stderr, text: "30%".into() }]
+        );
+        assert!(lines.push(&chunk(Stream::Stderr, b"x\r40%")).is_empty());
+        assert_eq!(lines.finish(), vec![OutputLine { stream: Stream::Stderr, text: "40%".into() }]);
+        assert_eq!(
+            lines.push(&chunk(Stream::Stdout, b"\r\n")),
+            vec![OutputLine { stream: Stream::Stdout, text: String::new() }],
+            "an empty CRLF line is kept"
+        );
+    }
+
+    #[test]
+    fn line_splitter_keeps_the_streams_apart_and_passes_on_a_very_long_line() {
+        let mut lines = LineSplitter::default();
+        let out = lines.push(&StreamChunk { stream: Stream::Stdout, bytes: b"a".to_vec() });
+        assert!(out.is_empty());
+        let err = lines.push(&StreamChunk { stream: Stream::Stderr, bytes: b"b\n".to_vec() });
+        assert_eq!(err, vec![OutputLine { stream: Stream::Stderr, text: "b".into() }]);
+        assert_eq!(lines.finish(), vec![OutputLine { stream: Stream::Stdout, text: "a".into() }]);
+
+        let long = StreamChunk { stream: Stream::Stdout, bytes: vec![b'x'; MAX_PARTIAL_LINE + 1] };
+        let passed = lines.push(&long);
+        assert_eq!(passed.len(), 1);
+        assert_eq!(passed[0].text.len(), MAX_PARTIAL_LINE + 1);
+    }
+
+    #[test]
+    fn changes_are_counted_by_kind() {
+        let change = |kind| Change { path: "/x".to_owned(), kind };
+        let list = [change(ChangeKind::Added), change(ChangeKind::Added), change(ChangeKind::Modified), change(ChangeKind::Deleted)];
+        assert_eq!(container_changes_summary(&list), ChangeSummary { added: 2, modified: 1, deleted: 1 });
+        assert_eq!(container_changes_summary(&[]), ChangeSummary::default());
+    }
+
+    #[test]
+    fn build_with_no_cache_and_pull_puts_them_in_the_query() {
+        let options = BuildOptions { no_cache: true, pull: true };
+        assert_eq!(build_path("myvm/x:t", &[], options), "/build?t=myvm%2Fx%3At&rm=1&forcerm=1&nocache=1&pull=1");
+        assert_eq!(
+            build_path("myvm/x:t", &[], BuildOptions { no_cache: false, pull: true }),
+            "/build?t=myvm%2Fx%3At&rm=1&forcerm=1&pull=1"
+        );
+    }
+
+    #[test]
+    fn build_stream_returns_the_image_id_from_the_aux_event_or_the_successfully_built_line() {
+        let body = concat!(
+            "{\"stream\":\"Step 1/1 : FROM alpine:3.25\\n\"}\n",
+            "{\"stream\":\"Successfully built 0a1b2c3d4e5f\\n\"}\n",
+            "{\"aux\":{\"ID\":\"sha256:feed\"}}\n",
+        );
+        let (port, seen) = scripted_engine(vec![("/build", chunked_reply("200 OK", &[body.as_bytes()]))]);
+        let mut lines = Vec::new();
+        let id = build_stream(
+            port,
+            "myvm/x:t",
+            BuildOptions { no_cache: true, pull: false },
+            &[],
+            b"ctx",
+            &mut |l| lines.push(l),
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(id.as_deref(), Some("sha256:feed"), "the aux id is the last one named");
+        assert_eq!(lines.len(), 2);
+        assert!(seen.lock().unwrap()[0].0.contains("nocache=1"));
+
+        let only_line = "{\"stream\":\"Successfully built 99ff\\n\"}\n";
+        let (port, _) = scripted_engine(vec![("/build", chunked_reply("200 OK", &[only_line.as_bytes()]))]);
+        assert_eq!(build_stream(port, "myvm/x:t", BuildOptions::default(), &[], b"", &mut |_| {}, &|| false).unwrap().as_deref(), Some("99ff"));
+
+        let none = "{\"stream\":\"hi\\n\"}\n";
+        let (port, _) = scripted_engine(vec![("/build", chunked_reply("200 OK", &[none.as_bytes()]))]);
+        assert_eq!(build_stream(port, "myvm/x:t", BuildOptions::default(), &[], b"", &mut |_| {}, &|| false).unwrap(), None);
+    }
+
+    #[test]
+    fn a_cancelled_build_closes_the_connection_and_returns_the_marker() {
+        // The engine streams one line, then goes quiet (the server holds the connection).
+        let line = "{\"stream\":\"Step 1/2 : RUN sleep 99\\n\"}\n";
+        let mut reply = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        reply.extend_from_slice(format!("{:x}\r\n{line}\r\n", line.len()).as_bytes());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request(&mut stream);
+            let _ = stream.write_all(&reply);
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let calls = std::cell::Cell::new(0u32);
+        let cancel = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 4
+        };
+        let mut lines = Vec::new();
+        let err = build_stream(port, "myvm/x:t", BuildOptions::default(), &[], b"ctx", &mut |l| lines.push(l), &cancel)
+            .unwrap_err();
+        assert_eq!(err, CANCELLED);
+        assert_eq!(lines, vec!["Step 1/2 : RUN sleep 99".to_owned()]);
     }
 
     #[test]

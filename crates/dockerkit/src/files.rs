@@ -447,7 +447,11 @@ pub fn write_file(
     if name.len() > NAME_MAX {
         return Err(FileError::NameTooLong);
     }
-    ensure_parent(engine, container, &parent, create_parents)?;
+    // The folders below the nearest existing one are made by the archive, which the engine unpacks as root.
+    let (anchor, missing) = missing_parents(engine, container, &parent)?;
+    if !missing.is_empty() && !create_parents {
+        return Err(FileError::ParentMissing);
+    }
 
     let existing = engine.stat(container, &path).map_err(FileError::Engine)?;
     let mode = match &existing {
@@ -463,28 +467,34 @@ pub fn write_file(
     }
     let mut tar = TarBuilder::new();
     tar.set_mtime(now_seconds());
-    tar.add_file(&name, mode, &bytes).map_err(FileError::Engine)?;
-    engine.put_archive(container, &parent, &tar.finish()).map_err(FileError::Engine)
+    let mut prefix = String::new();
+    for dir in &missing {
+        prefix.push_str(dir);
+        tar.add_dir(&prefix, DIR_MODE).map_err(FileError::Engine)?;
+        prefix.push('/');
+    }
+    tar.add_file(&format!("{prefix}{name}"), mode, &bytes).map_err(FileError::Engine)?;
+    engine.put_archive(container, &anchor, &tar.finish()).map_err(FileError::Engine)
 }
 
-/// Make sure `parent` is an existing directory: create it when asked, otherwise fail.
-fn ensure_parent(engine: &dyn FileEngine, container: &str, parent: &str, create: bool) -> Result<(), FileError> {
-    match engine.stat(container, parent).map_err(FileError::Engine)? {
-        Some(stat) if stat.is_dir => Ok(()),
-        Some(_) => Err(FileError::ParentNotDirectory),
-        None if create => {
-            require_running(engine, container)?;
-            let cmd = ["mkdir", "-p", "--", parent].map(str::to_owned);
-            let out = engine.exec(container, &cmd).map_err(FileError::Engine)?;
-            if out.exit_code == 0 {
-                Ok(())
-            } else {
-                let text = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                Err(FileError::Engine(if text.is_empty() { format!("mkdir exited with {}", out.exit_code) } else { text }))
+/// The nearest existing ancestor of `parent` (or `parent` itself) and the folder names below it that do not exist
+/// yet, outermost first. An ancestor that is not a directory is an error.
+fn missing_parents(engine: &dyn FileEngine, container: &str, parent: &str) -> Result<(String, Vec<String>), FileError> {
+    let mut current = parent.to_owned();
+    let mut missing = Vec::new();
+    loop {
+        match engine.stat(container, &current).map_err(FileError::Engine)? {
+            Some(stat) if stat.is_dir => break,
+            Some(_) => return Err(FileError::ParentNotDirectory),
+            None if current == "/" => break,
+            None => {
+                missing.push(basename(&current).to_owned());
+                current = parent_dir(&current);
             }
         }
-        None => Err(FileError::ParentMissing),
     }
+    missing.reverse();
+    Ok((current, missing))
 }
 
 /// The current time in Unix seconds, the modification time of a file the editor writes.
@@ -1347,42 +1357,21 @@ mod tests {
     }
 
     #[test]
-    fn create_parents_makes_the_folders_only_in_a_running_container() {
-        let running = Fake::new("running");
-        write_file(&running, "web", "/a/b/c.txt", None, "deep", true).unwrap();
-        assert_eq!(running.text("/a/b/c.txt"), "deep");
-        assert_eq!(running.commands(), vec![vec![s("mkdir"), s("-p"), s("--"), s("/a/b")]]);
-
-        let stopped = Fake::new("exited");
-        assert_eq!(write_file(&stopped, "web", "/a/c.txt", None, "x", true).unwrap_err(), FileError::NotRunning);
-        assert!(stopped.commands().is_empty(), "nothing runs in a stopped container");
+    fn create_parents_makes_the_folders_with_the_archive_in_a_running_or_a_stopped_container() {
+        for state in ["running", "exited"] {
+            let fake = Fake::new(state).with_dir("/a", 0o755);
+            write_file(&fake, "web", "/a/b/c/d.txt", None, "deep", true).unwrap();
+            assert_eq!(fake.text("/a/b/c/d.txt"), "deep");
+            assert!(fake.commands().is_empty(), "no command runs: the engine unpacks the archive as root");
+            assert_eq!(write_file(&fake, "web", "/a/x/y.txt", None, "x", false).unwrap_err(), FileError::ParentMissing);
+        }
     }
 
     #[test]
-    fn a_failed_mkdir_reports_the_engine_text() {
-        struct Refusing(Fake);
-        impl FileEngine for Refusing {
-            fn state(&self, c: &str) -> Result<String, String> {
-                self.0.state(c)
-            }
-            fn stat(&self, c: &str, p: &str) -> Result<Option<PathStat>, String> {
-                self.0.stat(c, p)
-            }
-            fn get_archive(&self, c: &str, p: &str) -> Result<Vec<u8>, String> {
-                self.0.get_archive(c, p)
-            }
-            fn put_archive(&self, c: &str, d: &str, t: &[u8]) -> Result<(), String> {
-                self.0.put_archive(c, d, t)
-            }
-            fn exec(&self, _c: &str, _cmd: &[String]) -> Result<ExecOutput, String> {
-                Ok(ExecOutput { exit_code: 1, stdout: vec![], stderr: b"mkdir: Read-only file system\n".to_vec() })
-            }
-        }
-        let fake = Refusing(Fake::new("running"));
-        assert_eq!(
-            write_file(&fake, "web", "/ro/x", None, "", true).unwrap_err(),
-            FileError::Engine(s("mkdir: Read-only file system"))
-        );
+    fn a_file_cannot_be_made_below_a_file() {
+        let fake = Fake::new("running");
+        write_file(&fake, "web", "/f", None, "x", false).unwrap();
+        assert_eq!(write_file(&fake, "web", "/f/g.txt", None, "x", true).unwrap_err(), FileError::ParentNotDirectory);
     }
 
     #[test]
