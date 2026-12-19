@@ -300,6 +300,10 @@ mod tests {
             Action::Dispatch(AppsRequest::OpenUrl(url)) => assert_eq!(url, "http://127.0.0.1:8080/"),
             _ => panic!("a link goes to the shared UI"),
         }
+        match route(AppsRequest::OpenCompose) {
+            Action::Dispatch(AppsRequest::OpenCompose) => {}
+            _ => panic!("the Compose window is opened by the shared UI"),
+        }
     }
 
     #[test]

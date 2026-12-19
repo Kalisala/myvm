@@ -13,6 +13,10 @@ use eframe::egui::{self, FontData, FontDefinitions, FontFamily, Id};
 use serde::{Deserialize, Serialize};
 
 use dockerkit::api::{ChangeSummary, Proto};
+use dockerkit::compose::{self, ComposeAction, ComposeError, ComposePhase, ComposeProblem, PullPolicy, YamlLintKind};
+use dockerkit::compose_window_state::{
+    DeleteFailure, FileNameProblem, ProblemKind as ComposeProblemKind, ProjectNameProblem, StatusTone, StorageReason,
+};
 use dockerkit::commit_flow::{CommitField, CommitProblem, InstructionError};
 use dockerkit::commit_window_state::{ChangeLineProblem, InstructionProblem};
 use dockerkit::desktop_ui_state::{CardStatus, Hint, OpenLabel};
@@ -1154,6 +1158,556 @@ pub fn dockerfile_template_title(l: Locale, id: &str) -> &'static str {
     }
 }
 
+// ----- the Compose window (slice D2) --------------------------------------------------------------
+
+/// The short labels and fixed sentences of the Compose window. Each has an en-US and a zh-TW text in
+/// [`compose_label`]; the words the engine prints (service names, states, `compose` output) are not here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposeLabel {
+    Title,
+    Projects,
+    NoProjects,
+    NewProject,
+    ProjectNameHint,
+    FileNameHint,
+    Template,
+    Create,
+    Cancel,
+    DeleteProject,
+    DeleteProjectQuestion,
+    DeleteStepsHeading,
+    DeleteStepStop,
+    DeleteStepFiles,
+    DeleteNow,
+    Back,
+    DiscardQuestion,
+    DiscardAndOpen,
+    KeepEditing,
+    Reading,
+    Refresh,
+    Files,
+    MainFile,
+    EnvFile,
+    Overrides,
+    NoOverrides,
+    ActiveHint,
+    Active,
+    MoveUp,
+    MoveDown,
+    AddOverride,
+    AddEnv,
+    DeleteFile,
+    DeleteFileQuestion,
+    DeleteFileNow,
+    Editor,
+    Merged,
+    Save,
+    SaveAll,
+    SaveHint,
+    Unsaved,
+    NothingToEdit,
+    MergedHint,
+    MergedIdle,
+    MergedLoading,
+    RunSavedAnyway,
+    Up,
+    Down,
+    Restart,
+    Stop,
+    Pull,
+    Logs,
+    CancelRun,
+    CancelNote,
+    Options,
+    OptBuild,
+    OptPull,
+    OptForce,
+    OptOrphans,
+    OptionsHint,
+    DownQuestion,
+    DownVolumes,
+    VolumesWarning,
+    DownConfirm,
+    Log,
+    LogEmpty,
+    Services,
+    ColService,
+    ColState,
+    ColHealth,
+    ColPorts,
+    ColImage,
+    ServicesEmpty,
+    ServicesReading,
+    OpenInBrowser,
+    Dismiss,
+    Close,
+    Saved,
+    ProjectCreated,
+    OverrideAdded,
+    EnvAdded,
+    FileDeleted,
+    DockHintIntro,
+    PickProject,
+    NeedsEngine,
+    OpenWindow,
+}
+
+impl ComposeLabel {
+    /// Every label, for the completeness test.
+    pub const ALL: &'static [ComposeLabel] = &[
+        ComposeLabel::Title,
+        ComposeLabel::Projects,
+        ComposeLabel::NoProjects,
+        ComposeLabel::NewProject,
+        ComposeLabel::ProjectNameHint,
+        ComposeLabel::FileNameHint,
+        ComposeLabel::Template,
+        ComposeLabel::Create,
+        ComposeLabel::Cancel,
+        ComposeLabel::DeleteProject,
+        ComposeLabel::DeleteProjectQuestion,
+        ComposeLabel::DeleteStepsHeading,
+        ComposeLabel::DeleteStepStop,
+        ComposeLabel::DeleteStepFiles,
+        ComposeLabel::DeleteNow,
+        ComposeLabel::Back,
+        ComposeLabel::DiscardQuestion,
+        ComposeLabel::DiscardAndOpen,
+        ComposeLabel::KeepEditing,
+        ComposeLabel::Reading,
+        ComposeLabel::Refresh,
+        ComposeLabel::Files,
+        ComposeLabel::MainFile,
+        ComposeLabel::EnvFile,
+        ComposeLabel::Overrides,
+        ComposeLabel::NoOverrides,
+        ComposeLabel::ActiveHint,
+        ComposeLabel::Active,
+        ComposeLabel::MoveUp,
+        ComposeLabel::MoveDown,
+        ComposeLabel::AddOverride,
+        ComposeLabel::AddEnv,
+        ComposeLabel::DeleteFile,
+        ComposeLabel::DeleteFileQuestion,
+        ComposeLabel::DeleteFileNow,
+        ComposeLabel::Editor,
+        ComposeLabel::Merged,
+        ComposeLabel::Save,
+        ComposeLabel::SaveAll,
+        ComposeLabel::SaveHint,
+        ComposeLabel::Unsaved,
+        ComposeLabel::NothingToEdit,
+        ComposeLabel::MergedHint,
+        ComposeLabel::MergedIdle,
+        ComposeLabel::MergedLoading,
+        ComposeLabel::RunSavedAnyway,
+        ComposeLabel::Up,
+        ComposeLabel::Down,
+        ComposeLabel::Restart,
+        ComposeLabel::Stop,
+        ComposeLabel::Pull,
+        ComposeLabel::Logs,
+        ComposeLabel::CancelRun,
+        ComposeLabel::CancelNote,
+        ComposeLabel::Options,
+        ComposeLabel::OptBuild,
+        ComposeLabel::OptPull,
+        ComposeLabel::OptForce,
+        ComposeLabel::OptOrphans,
+        ComposeLabel::OptionsHint,
+        ComposeLabel::DownQuestion,
+        ComposeLabel::DownVolumes,
+        ComposeLabel::VolumesWarning,
+        ComposeLabel::DownConfirm,
+        ComposeLabel::Log,
+        ComposeLabel::LogEmpty,
+        ComposeLabel::Services,
+        ComposeLabel::ColService,
+        ComposeLabel::ColState,
+        ComposeLabel::ColHealth,
+        ComposeLabel::ColPorts,
+        ComposeLabel::ColImage,
+        ComposeLabel::ServicesEmpty,
+        ComposeLabel::ServicesReading,
+        ComposeLabel::OpenInBrowser,
+        ComposeLabel::Dismiss,
+        ComposeLabel::Close,
+        ComposeLabel::Saved,
+        ComposeLabel::ProjectCreated,
+        ComposeLabel::OverrideAdded,
+        ComposeLabel::EnvAdded,
+        ComposeLabel::FileDeleted,
+        ComposeLabel::DockHintIntro,
+        ComposeLabel::PickProject,
+        ComposeLabel::NeedsEngine,
+        ComposeLabel::OpenWindow,
+    ];
+}
+
+/// The text of a Compose label.
+pub fn compose_label(l: Locale, label: ComposeLabel) -> &'static str {
+    use ComposeLabel as C;
+    let (en, zh) = match label {
+        C::Title => ("Docker Compose", "Docker Compose"),
+        C::Projects => ("Projects", "專案"),
+        C::NoProjects => ("No projects yet. Use New project to make one.", "尚無專案。請使用「新增專案」建立。"),
+        C::NewProject => ("New project…", "新增專案…"),
+        C::ProjectNameHint => ("project name", "專案名稱"),
+        C::FileNameHint => ("file name, for example web.yaml", "檔案名稱，例如 web.yaml"),
+        C::Template => ("Template", "範本"),
+        C::Create => ("Create", "建立"),
+        C::Cancel => ("Cancel", "取消"),
+        C::DeleteProject => ("Delete project…", "刪除專案…"),
+        C::DeleteProjectQuestion => ("Delete this project and its files?", "要刪除此專案及其檔案嗎？"),
+        C::DeleteStepsHeading => ("The delete runs these steps in order:", "刪除會依序執行以下步驟："),
+        C::DeleteStepStop => (
+            "Stop and remove the containers (compose down; volumes are kept).",
+            "停止並移除容器（compose down；保留磁碟區）。",
+        ),
+        C::DeleteStepFiles => ("Delete the project folder and its files.", "刪除專案資料夾及其檔案。"),
+        C::DeleteNow => ("Delete now", "立即刪除"),
+        C::Back => ("Back", "返回"),
+        C::DiscardQuestion => ("Discard the unsaved changes?", "捨棄尚未儲存的變更？"),
+        C::DiscardAndOpen => ("Discard and open", "捨棄並開啟"),
+        C::KeepEditing => ("Keep editing", "繼續編輯"),
+        C::Reading => ("Reading…", "讀取中…"),
+        C::Refresh => ("Refresh", "重新整理"),
+        C::Files => ("Files", "檔案"),
+        C::MainFile => ("Main file", "主檔"),
+        C::EnvFile => ("Environment file", "環境檔"),
+        C::Overrides => ("Override files", "覆寫檔"),
+        C::NoOverrides => ("No override files yet.", "尚無覆寫檔。"),
+        C::ActiveHint => (
+            "Checked overrides apply after the main file, in the order listed. Changes to the list save as you make them.",
+            "勾選的覆寫檔會依清單順序套用於主檔之後。清單的變更會隨即儲存。",
+        ),
+        C::Active => ("Active", "啟用"),
+        C::MoveUp => ("Move up", "上移"),
+        C::MoveDown => ("Move down", "下移"),
+        C::AddOverride => ("Add override file…", "新增覆寫檔…"),
+        C::AddEnv => ("Add .env", "新增 .env"),
+        C::DeleteFile => ("Delete file…", "刪除檔案…"),
+        C::DeleteFileQuestion => ("Delete this file?", "要刪除此檔案嗎？"),
+        C::DeleteFileNow => ("Delete", "刪除"),
+        C::Editor => ("Editor", "編輯器"),
+        C::Merged => ("Merged result", "合併結果"),
+        C::Save => ("Save", "儲存"),
+        C::SaveAll => ("Save all", "全部儲存"),
+        C::SaveHint => ("Ctrl+S saves the file while the editor has focus.", "編輯器有焦點時，Ctrl+S 可儲存檔案。"),
+        C::Unsaved => ("unsaved", "未儲存"),
+        C::NothingToEdit => ("Choose a project to edit its files.", "請選擇要編輯檔案的專案。"),
+        C::MergedHint => (
+            "What Compose runs: the main file and the active overrides, with the variables filled in. Read only.",
+            "Compose 會執行的內容：主檔與啟用的覆寫檔，並已代入變數。唯讀。",
+        ),
+        C::MergedIdle => ("Press Refresh to read the merged result.", "按「重新整理」讀取合併結果。"),
+        C::MergedLoading => ("Reading the merged result…", "正在讀取合併結果…"),
+        C::RunSavedAnyway => ("Run the saved files anyway", "仍以已儲存的檔案執行"),
+        C::Up => ("Up", "啟動"),
+        C::Down => ("Down", "關閉"),
+        C::Restart => ("Restart", "重新啟動"),
+        C::Stop => ("Stop", "停止"),
+        C::Pull => ("Pull", "拉取"),
+        C::Logs => ("Logs", "紀錄"),
+        C::CancelRun => ("Cancel run", "取消執行"),
+        C::CancelNote => (
+            "Cancelling stops the output. The command may keep running in the dock.",
+            "取消只會停止輸出，指令可能仍會在工具列中執行。",
+        ),
+        C::Options => ("Options", "選項"),
+        C::OptBuild => ("Build images first", "先建置映像檔"),
+        C::OptPull => ("Pull policy", "拉取政策"),
+        C::OptForce => ("Recreate all containers", "重新建立所有容器"),
+        C::OptOrphans => ("Remove orphan containers", "移除孤立的容器"),
+        C::OptionsHint => ("The options apply to the next Up.", "這些選項只套用於下一次「啟動」。"),
+        C::DownQuestion => ("Stop and remove this project's containers?", "要停止並移除此專案的容器嗎？"),
+        C::DownVolumes => ("Also delete the volumes", "同時刪除磁碟區"),
+        C::VolumesWarning => (
+            "Deleting the volumes also deletes the data in them. It cannot be undone.",
+            "刪除磁碟區會同時刪除其中的資料，無法復原。",
+        ),
+        C::DownConfirm => ("Down", "關閉"),
+        C::Log => ("Log", "紀錄"),
+        C::LogEmpty => ("Nothing has run yet.", "尚未執行任何指令。"),
+        C::Services => ("Services", "服務"),
+        C::ColService => ("Service", "服務"),
+        C::ColState => ("State", "狀態"),
+        C::ColHealth => ("Health", "健康"),
+        C::ColPorts => ("Ports", "連接埠"),
+        C::ColImage => ("Image", "映像檔"),
+        C::ServicesEmpty => ("No services yet. Up starts them.", "尚無服務。執行「啟動」即可開始。"),
+        C::ServicesReading => ("Reading the services…", "正在讀取服務…"),
+        C::OpenInBrowser => ("Open in the browser", "在瀏覽器中開啟"),
+        C::Dismiss => ("Dismiss", "關閉訊息"),
+        C::Close => ("Close", "關閉"),
+        C::Saved => ("Saved.", "已儲存。"),
+        C::ProjectCreated => ("Project created.", "已建立專案。"),
+        C::OverrideAdded => ("Override file added. Check it to apply it.", "已新增覆寫檔。勾選即可套用。"),
+        C::EnvAdded => (".env added.", "已新增 .env。"),
+        C::FileDeleted => ("File deleted.", "已刪除檔案。"),
+        C::PickProject => ("Choose a project on the left.", "請在左側選擇專案。"),
+        C::NeedsEngine => ("Start the engine to use Compose.", "請先啟動引擎，才能使用 Compose。"),
+        C::OpenWindow => ("Compose…", "開啟 Compose…"),
+        C::DockHintIntro => (
+            "Compose runs inside the Docker dock, so it needs Docker running.",
+            "Compose 在 Docker 工具列中執行，因此需要 Docker 正在執行。",
+        ),
+    };
+    l.pick(en, zh)
+}
+
+/// A typed Compose project error. The engine's and the storage's text passes through.
+pub fn compose_project_error_text(l: Locale, error: &compose::ProjectError) -> String {
+    use compose::ProjectError as E;
+    match error {
+        E::InvalidProjectName(name) => match l {
+            Locale::EnUs => format!("\"{name}\" is not a valid project name."),
+            Locale::ZhTw => format!("「{name}」不是有效的專案名稱。"),
+        },
+        E::InvalidFileName(name) => match l {
+            Locale::EnUs => format!("\"{name}\" is not a valid file name. Use letters, digits, ., _ or -, ending in .yml or .yaml."),
+            Locale::ZhTw => format!("「{name}」不是有效的檔案名稱。請使用字母、數字、. _ 或 -，並以 .yml 或 .yaml 結尾。"),
+        },
+        E::DuplicateFile(name) => match l {
+            Locale::EnUs => format!("\"{name}\" is listed twice."),
+            Locale::ZhTw => format!("「{name}」重複列出。"),
+        },
+        E::NotFound => l.pick("The project does not exist.", "專案不存在。").to_owned(),
+        E::FileNotFound => l.pick("That file is not in the project.", "專案中沒有該檔案。").to_owned(),
+        E::AlreadyExists => l.pick("A file or project with that name already exists.", "已有同名的檔案或專案。").to_owned(),
+        E::MainFileProtected => l.pick("compose.yaml cannot be deleted.", "compose.yaml 無法刪除。").to_owned(),
+        E::MissingMain => l.pick("The template has no compose.yaml.", "範本沒有 compose.yaml。").to_owned(),
+        E::Broken => l
+            .pick("This project has no compose.yaml, so Compose cannot read it.", "此專案沒有 compose.yaml，Compose 無法讀取。")
+            .to_owned(),
+        E::Storage(error) => file_error_text(l, error),
+        E::Engine(text) => text.clone(),
+    }
+}
+
+/// A failed or cancelled Compose run. The engine's text and the last error line pass through.
+pub fn compose_error_text(l: Locale, error: &ComposeError) -> String {
+    match error {
+        ComposeError::DockNotRunning => l
+            .pick("The Docker dock is not running, so Compose cannot run.", "Docker 工具列未在執行，因此無法執行 Compose。")
+            .to_owned(),
+        ComposeError::Engine(text) => text.clone(),
+        ComposeError::Cancelled => l
+            .pick(
+                "Cancelled. The output stopped; the command may still finish in the dock.",
+                "已取消。輸出已停止；指令可能仍會在工具列中完成。",
+            )
+            .to_owned(),
+        ComposeError::Failed { exit_code, last_error_line } => {
+            let base = match l {
+                Locale::EnUs => format!("Compose exited with code {exit_code}."),
+                Locale::ZhTw => format!("Compose 以代碼 {exit_code} 結束。"),
+            };
+            match last_error_line {
+                Some(line) => match l {
+                    Locale::EnUs => format!("{base} Last error: {line}"),
+                    Locale::ZhTw => format!("{base} 最後的錯誤：{line}"),
+                },
+                None => base,
+            }
+        }
+        ComposeError::Invalid(error) => compose_project_error_text(l, error),
+    }
+}
+
+/// The reason an action or a preview may not run now.
+pub fn compose_problem_text(l: Locale, problem: ComposeProblemKind) -> &'static str {
+    match problem {
+        ComposeProblemKind::NoProject => l.pick("Choose a project first.", "請先選擇專案。"),
+        ComposeProblemKind::DockNotRunning => {
+            l.pick("Start Docker first. Compose runs in the dock.", "請先啟動 Docker。Compose 在工具列中執行。")
+        }
+        ComposeProblemKind::StorageUnavailable => {
+            l.pick("The dock has no usable /srv/myvm folder for projects.", "工具列中沒有可用於專案的 /srv/myvm 資料夾。")
+        }
+        ComposeProblemKind::Busy => l.pick("Wait for the running step to finish.", "請等待執行中的步驟完成。"),
+        ComposeProblemKind::Broken => l.pick("This project has no compose.yaml.", "此專案沒有 compose.yaml。"),
+        ComposeProblemKind::Unsaved => {
+            l.pick("Save first: some files or the list of overrides have unsaved changes.", "請先儲存：有檔案或覆寫檔清單尚未儲存。")
+        }
+        ComposeProblemKind::NotConfirmed => {
+            l.pick("Confirm that the volumes should be deleted first.", "請先確認是否要刪除磁碟區。")
+        }
+    }
+}
+
+/// A message about one line of a file, such as a lint problem: "Line 3: …" or "第 3 行：…".
+pub fn compose_line_text(l: Locale, line: usize, message: &str) -> String {
+    match l {
+        Locale::EnUs => format!("Line {line}: {message}"),
+        Locale::ZhTw => format!("第 {line} 行：{message}"),
+    }
+}
+
+/// Why the projects cannot be read or used.
+pub fn storage_reason_text(l: Locale, reason: &StorageReason) -> String {
+    match reason {
+        StorageReason::DockStopped => l
+            .pick(
+                "The Docker dock is stopped, so projects cannot be read or changed. Start Docker to use Compose.",
+                "Docker 工具列未在執行，因此無法讀取或變更專案。請啟動 Docker 以使用 Compose。",
+            )
+            .to_owned(),
+        StorageReason::NoSrvMount => l
+            .pick(
+                "The dock has no /srv/myvm folder, so projects cannot be kept. Restarting Docker recreates the dock with it.",
+                "工具列沒有 /srv/myvm 資料夾，因此無法保存專案。重新啟動 Docker 會以該資料夾重新建立工具列。",
+            )
+            .to_owned(),
+        StorageReason::Unavailable(error) => match l {
+            Locale::EnUs => format!("The projects cannot be read: {}", compose_project_error_text(l, error)),
+            Locale::ZhTw => format!("無法讀取專案：{}", compose_project_error_text(l, error)),
+        },
+    }
+}
+
+/// The name of a Compose action, as the log's status line and the buttons use it.
+pub fn compose_action_name(l: Locale, action: &ComposeAction) -> &'static str {
+    let (en, zh) = match action {
+        ComposeAction::Up { .. } => ("Up", "啟動"),
+        ComposeAction::Down { .. } => ("Down", "關閉"),
+        ComposeAction::Stop => ("Stop", "停止"),
+        ComposeAction::Start => ("Start", "開始"),
+        ComposeAction::Restart => ("Restart", "重新啟動"),
+        ComposeAction::Pull => ("Pull", "拉取"),
+        ComposeAction::Ps => ("Status", "狀態"),
+        ComposeAction::Config { .. } => ("Merged result", "合併結果"),
+        ComposeAction::Logs { .. } => ("Logs", "紀錄"),
+    };
+    l.pick(en, zh)
+}
+
+/// The status line of a Compose action: running, done, or failed with its reason.
+pub fn compose_phase_text(l: Locale, phase: &ComposePhase) -> String {
+    match phase {
+        ComposePhase::Idle => String::new(),
+        ComposePhase::Running(action) => match l {
+            Locale::EnUs => format!("Running {}…", compose_action_name(l, action)),
+            Locale::ZhTw => format!("正在執行{}…", compose_action_name(l, action)),
+        },
+        ComposePhase::Done(_) => l.pick("Done.", "完成。").to_owned(),
+        ComposePhase::Failed(error) => match l {
+            Locale::EnUs => format!("Failed. {}", compose_error_text(l, error)),
+            Locale::ZhTw => format!("失敗。{}", compose_error_text(l, error)),
+        },
+    }
+}
+
+/// One YAML lint finding, for the list under the editor. Only [`YamlLintKind::ObsoleteVersion`] is information.
+pub fn yaml_lint_text(l: Locale, kind: &YamlLintKind) -> String {
+    match kind {
+        YamlLintKind::Empty => l.pick("The file is empty.", "檔案是空的。").to_owned(),
+        YamlLintKind::TabIndent => l
+            .pick("A line is indented with a tab. YAML needs spaces.", "有一行以定位字元縮排。YAML 必須使用空白。")
+            .to_owned(),
+        YamlLintKind::NoServices => l.pick("The main file has no services: key.", "主檔沒有 services: 項目。").to_owned(),
+        YamlLintKind::DuplicateKey(key) => match l {
+            Locale::EnUs => format!("\"{key}\" is written twice at the top level."),
+            Locale::ZhTw => format!("「{key}」在最上層重複出現。"),
+        },
+        YamlLintKind::ObsoleteVersion => l
+            .pick("Compose ignores the version: key (information only).", "Compose 會忽略 version: 項目（僅供參考）。")
+            .to_owned(),
+    }
+}
+
+/// The title of a Compose template, by its stable id.
+pub fn compose_template_title(l: Locale, id: &str) -> &'static str {
+    match id {
+        "web-database" => l.pick("Web app with a database (and .env)", "網站加資料庫（含 .env）"),
+        "single-service" => l.pick("One web service", "單一網站服務"),
+        "empty" => l.pick("Empty project", "空白專案"),
+        "override-blank" => l.pick("Blank override file", "空白覆寫檔"),
+        "override-port" => l.pick("Publish another host port", "改用另一個主機連接埠"),
+        "override-env" => l.pick("Extra environment variables", "額外的環境變數"),
+        "override-config" => l.pick("Mount a config file", "掛載設定檔"),
+        _ => l.pick("Template", "範本"),
+    }
+}
+
+/// Why a new project name is refused.
+pub fn project_name_problem_text(l: Locale, problem: ProjectNameProblem) -> &'static str {
+    match problem {
+        ProjectNameProblem::Invalid => l.pick(
+            "Start with a lowercase letter or digit, then lowercase letters, digits, _ or - (up to 63).",
+            "請以小寫字母或數字開頭，其後可用小寫字母、數字、_ 或 -（最多 63 字元）。",
+        ),
+        ProjectNameProblem::Taken => l.pick("A project with this name already exists.", "已有同名的專案。"),
+    }
+}
+
+/// Why a new override file name is refused.
+pub fn file_name_problem_text(l: Locale, problem: FileNameProblem) -> &'static str {
+    match problem {
+        FileNameProblem::Invalid => l.pick(
+            "Use a name such as web.yaml, ending in .yml or .yaml (not compose.yaml).",
+            "請使用如 web.yaml 的名稱，並以 .yml 或 .yaml 結尾（不可為 compose.yaml）。",
+        ),
+        FileNameProblem::Taken => l.pick("A file with this name is in the project already.", "專案中已有同名的檔案。"),
+    }
+}
+
+/// The hover text of a project's status dot.
+pub fn status_tone_text(l: Locale, tone: StatusTone) -> &'static str {
+    match tone {
+        StatusTone::Unknown => l.pick("Not read yet", "尚未讀取"),
+        StatusTone::Stopped => l.pick("No service is running", "沒有服務在執行"),
+        StatusTone::Partial => l.pick("Some services run", "部分服務在執行"),
+        StatusTone::Running => l.pick("All services run", "所有服務都在執行"),
+        StatusTone::Problem => l.pick("A service has exited or is unhealthy", "有服務已結束或狀況不佳"),
+    }
+}
+
+/// Why a delete stopped, in the words of the step that failed.
+pub fn delete_failure_text(l: Locale, failure: &DeleteFailure) -> String {
+    match failure {
+        DeleteFailure::Stop(error) => match l {
+            Locale::EnUs => format!("Stopping failed, so the folder was not removed. {}", compose_error_text(l, error)),
+            Locale::ZhTw => format!("停止失敗，因此未刪除資料夾。{}", compose_error_text(l, error)),
+        },
+        DeleteFailure::Files(error) => match l {
+            Locale::EnUs => format!(
+                "The containers were stopped, but the folder could not be removed: {}",
+                compose_project_error_text(l, error)
+            ),
+            Locale::ZhTw => format!("容器已停止，但無法刪除資料夾：{}", compose_project_error_text(l, error)),
+        },
+    }
+}
+
+/// A problem from `docker compose config`, with its line when it has one.
+pub fn preview_problem_text(l: Locale, problem: &ComposeProblem) -> String {
+    match problem.line {
+        Some(line) => match l {
+            Locale::EnUs => format!("Line {line}: {}", problem.text),
+            Locale::ZhTw => format!("第 {line} 行：{}", problem.text),
+        },
+        None => problem.text.clone(),
+    }
+}
+
+/// The name of a pull policy, for the Up options.
+pub fn pull_policy_label(l: Locale, policy: PullPolicy) -> &'static str {
+    match policy {
+        PullPolicy::Missing => l.pick("When missing", "缺少時"),
+        PullPolicy::Always => l.pick("Always", "一律"),
+        PullPolicy::Never => l.pick("Never", "不拉取"),
+    }
+}
+
+/// The line that says a project was deleted.
+pub fn delete_done_text(l: Locale, project: &str) -> String {
+    match l {
+        Locale::EnUs => format!("Deleted {project}."),
+        Locale::ZhTw => format!("已刪除 {project}。"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1722,5 +2276,204 @@ mod images_text_tests {
         for template in dockerkit::dockerfile::templates() {
             assert_ne!(dockerfile_template_title(Locale::EnUs, template.id), "Starter template", "{}", template.id);
         }
+    }
+}
+
+#[cfg(test)]
+mod compose_text_tests {
+    use super::*;
+    use dockerkit::compose::{ProjectError as ComposeProjectError, Recreate, YamlLintKind};
+    use dockerkit::compose_window_state::{DeleteFailure, FileNameProblem, ProjectNameProblem, StatusTone};
+    use dockerkit::files::FileError;
+
+    /// Two texts that are both non-empty, and differ between the locales.
+    fn assert_translated(en: &str, zh: &str, what: &str) {
+        assert!(!en.is_empty() && !zh.is_empty(), "{what}: empty text");
+        assert_ne!(en, zh, "{what}: the zh-TW text must differ from the en-US one");
+    }
+
+    #[test]
+    fn every_compose_label_has_a_zh_tw_text_except_the_product_name() {
+        for label in ComposeLabel::ALL {
+            let (en, zh) = (compose_label(Locale::EnUs, *label), compose_label(Locale::ZhTw, *label));
+            if *label == ComposeLabel::Title {
+                assert_eq!(en, "Docker Compose");
+                assert_eq!(zh, "Docker Compose", "the product name is not translated");
+            } else {
+                assert_translated(en, zh, &format!("{label:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn every_compose_project_error_has_both_texts() {
+        let errors = [
+            ComposeProjectError::InvalidProjectName("Bad".into()),
+            ComposeProjectError::InvalidFileName("x.txt".into()),
+            ComposeProjectError::DuplicateFile("a.yaml".into()),
+            ComposeProjectError::NotFound,
+            ComposeProjectError::FileNotFound,
+            ComposeProjectError::AlreadyExists,
+            ComposeProjectError::MainFileProtected,
+            ComposeProjectError::MissingMain,
+            ComposeProjectError::Broken,
+            ComposeProjectError::Storage(FileError::NotFound),
+            ComposeProjectError::Engine("gone".into()),
+        ];
+        for error in &errors {
+            // The engine's own text is shown as it came, in both locales (checked below).
+            if matches!(error, ComposeProjectError::Engine(_)) {
+                continue;
+            }
+            let en = compose_project_error_text(Locale::EnUs, error);
+            let zh = compose_project_error_text(Locale::ZhTw, error);
+            assert!(!en.is_empty() && !zh.is_empty(), "{error:?}");
+            assert_ne!(en, zh, "{error:?}");
+        }
+        let engine = ComposeProjectError::Engine("gone".into());
+        assert_eq!(compose_project_error_text(Locale::EnUs, &engine), "gone");
+        assert_eq!(compose_project_error_text(Locale::ZhTw, &engine), "gone");
+    }
+
+    #[test]
+    fn every_compose_error_has_both_texts_and_the_engine_text_passes_through() {
+        let errors = [
+            ComposeError::DockNotRunning,
+            ComposeError::Engine("boom".into()),
+            ComposeError::Cancelled,
+            ComposeError::Failed { exit_code: 1, last_error_line: Some("no such service".into()) },
+            ComposeError::Failed { exit_code: 2, last_error_line: None },
+            ComposeError::Invalid(ComposeProjectError::Broken),
+        ];
+        for error in &errors {
+            // The engine's own text is kept as it came (checked below), so only the other errors must differ.
+            if matches!(error, ComposeError::Engine(_)) {
+                continue;
+            }
+            assert_translated(&compose_error_text(Locale::EnUs, error), &compose_error_text(Locale::ZhTw, error), "error");
+        }
+        let failed = compose_error_text(Locale::EnUs, &errors[3]);
+        assert!(failed.contains("code 1") && failed.contains("no such service"), "{failed}");
+        for locale in [Locale::EnUs, Locale::ZhTw] {
+            assert!(compose_error_text(locale, &errors[1]).ends_with("boom"), "the engine's text is kept");
+        }
+    }
+
+    #[test]
+    fn compose_line_text_numbers_the_line_in_both_locales() {
+        assert_eq!(compose_line_text(Locale::EnUs, 3, "bad indent"), "Line 3: bad indent");
+        assert_eq!(compose_line_text(Locale::ZhTw, 3, "bad indent"), "第 3 行：bad indent");
+    }
+
+    #[test]
+    fn every_problem_kind_has_both_texts() {
+        for kind in [
+            ComposeProblemKind::NoProject,
+            ComposeProblemKind::DockNotRunning,
+            ComposeProblemKind::StorageUnavailable,
+            ComposeProblemKind::Busy,
+            ComposeProblemKind::Broken,
+            ComposeProblemKind::Unsaved,
+            ComposeProblemKind::NotConfirmed,
+        ] {
+            assert_translated(compose_problem_text(Locale::EnUs, kind), compose_problem_text(Locale::ZhTw, kind), "problem");
+        }
+    }
+
+    #[test]
+    fn every_storage_reason_has_both_texts() {
+        let reasons = [
+            StorageReason::DockStopped,
+            StorageReason::NoSrvMount,
+            StorageReason::Unavailable(ComposeProjectError::Engine("refused".into())),
+        ];
+        for reason in &reasons {
+            assert_translated(&storage_reason_text(Locale::EnUs, reason), &storage_reason_text(Locale::ZhTw, reason), "storage");
+        }
+        assert!(storage_reason_text(Locale::EnUs, &reasons[2]).ends_with("refused"));
+    }
+
+    #[test]
+    fn every_status_tone_and_yaml_lint_has_both_texts() {
+        for tone in [StatusTone::Unknown, StatusTone::Stopped, StatusTone::Partial, StatusTone::Running, StatusTone::Problem] {
+            assert_translated(status_tone_text(Locale::EnUs, tone), status_tone_text(Locale::ZhTw, tone), "tone");
+        }
+        let kinds = [
+            YamlLintKind::Empty,
+            YamlLintKind::TabIndent,
+            YamlLintKind::NoServices,
+            YamlLintKind::DuplicateKey("services".into()),
+            YamlLintKind::ObsoleteVersion,
+        ];
+        for kind in &kinds {
+            assert_translated(&yaml_lint_text(Locale::EnUs, kind), &yaml_lint_text(Locale::ZhTw, kind), "lint");
+        }
+        assert!(yaml_lint_text(Locale::EnUs, &YamlLintKind::DuplicateKey("services".into())).contains("\"services\""));
+    }
+
+    #[test]
+    fn every_template_and_name_problem_has_both_texts() {
+        for id in ["web-database", "single-service", "empty", "override-blank", "override-port", "override-env", "override-config"] {
+            assert_translated(compose_template_title(Locale::EnUs, id), compose_template_title(Locale::ZhTw, id), id);
+        }
+        assert_translated(compose_template_title(Locale::EnUs, "other"), compose_template_title(Locale::ZhTw, "other"), "fallback");
+        for problem in [ProjectNameProblem::Invalid, ProjectNameProblem::Taken] {
+            assert_translated(
+                project_name_problem_text(Locale::EnUs, problem),
+                project_name_problem_text(Locale::ZhTw, problem),
+                "project name",
+            );
+        }
+        for problem in [FileNameProblem::Invalid, FileNameProblem::Taken] {
+            assert_translated(
+                file_name_problem_text(Locale::EnUs, problem),
+                file_name_problem_text(Locale::ZhTw, problem),
+                "file name",
+            );
+        }
+    }
+
+    #[test]
+    fn every_action_phase_and_policy_has_both_texts() {
+        let actions = [
+            ComposeAction::Up { build: false, pull: PullPolicy::Missing, recreate: Recreate::Auto, remove_orphans: false },
+            ComposeAction::Down { volumes: false, remove_orphans: false },
+            ComposeAction::Stop,
+            ComposeAction::Start,
+            ComposeAction::Restart,
+            ComposeAction::Pull,
+            ComposeAction::Ps,
+            ComposeAction::Config { quiet: false },
+            ComposeAction::Logs { tail: 200 },
+        ];
+        for action in &actions {
+            assert_translated(compose_action_name(Locale::EnUs, action), compose_action_name(Locale::ZhTw, action), "action");
+        }
+        let running = [ComposePhase::Running(ComposeAction::Stop), ComposePhase::Done(0), ComposePhase::Failed(ComposeError::Cancelled)];
+        for phase in &running {
+            assert_translated(&compose_phase_text(Locale::EnUs, phase), &compose_phase_text(Locale::ZhTw, phase), "phase");
+        }
+        assert_eq!(compose_phase_text(Locale::EnUs, &ComposePhase::Idle), "");
+        for policy in [PullPolicy::Missing, PullPolicy::Always, PullPolicy::Never] {
+            assert_translated(pull_policy_label(Locale::EnUs, policy), pull_policy_label(Locale::ZhTw, policy), "policy");
+        }
+    }
+
+    #[test]
+    fn every_delete_text_and_the_preview_problem_have_both_texts() {
+        let failures = [
+            DeleteFailure::Stop(ComposeError::Cancelled),
+            DeleteFailure::Files(ComposeProjectError::Engine("busy".into())),
+        ];
+        for failure in &failures {
+            assert_translated(&delete_failure_text(Locale::EnUs, failure), &delete_failure_text(Locale::ZhTw, failure), "delete");
+        }
+        assert_translated(&delete_done_text(Locale::EnUs, "app"), &delete_done_text(Locale::ZhTw, "app"), "deleted");
+        assert!(delete_done_text(Locale::EnUs, "app").contains("app"));
+        let with_line = ComposeProblem { line: Some(12), text: "bad indent".into() };
+        assert_eq!(preview_problem_text(Locale::EnUs, &with_line), "Line 12: bad indent");
+        assert_eq!(preview_problem_text(Locale::ZhTw, &with_line), "第 12 行：bad indent");
+        let no_line = ComposeProblem { line: None, text: "gone".into() };
+        assert_eq!(preview_problem_text(Locale::EnUs, &no_line), "gone");
     }
 }

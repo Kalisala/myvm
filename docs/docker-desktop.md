@@ -1070,3 +1070,71 @@ Deviations and limits:
 - The error text of `merged_preview` for a bad name is debug text. The window avoids that case, since names are
   checked before the action is offered.
 - `unique_project_name` is the Dockerfile rule, reused.
+
+## 21. Phase 2b slice D2 results (2026-12-19): compose window (projects, files, merged result, up and down)
+
+Delivered: the Compose window in `dockui`, shared by the Windows manager and the dock. It is opened from "Compose…" in the
+Images header, which is enabled when the engine runs and says so when it does not. The window is single: a second open
+raises the first. The hosts change nothing; `apps/myvm-dock/src/logic.rs` gains an assertion that `OpenCompose` reaches
+the shared UI.
+
+- Projects (left): one dot per project. Grey is stopped or not read yet, amber is partly running, green is all running,
+  red is a service that exited or is unhealthy. The dots are read every 30 seconds, each from the project's saved
+  overrides. New project… checks the name and offers the starter templates or an empty project. Delete project… asks
+  first; a running project is stopped with `down` (volumes kept), then its folder is removed as root. Each step is named
+  in the window, and a failed step stops the delete there.
+- Files: `compose.yaml`, then the override files with an Active box and ↑/↓ order, then `.env`. Add override file… checks
+  the name and offers a blank file or an example. Add .env appears when the file is missing. Delete file… asks first, and
+  `compose.yaml` cannot be deleted.
+- Editor: monospace text with a dirty marker, Save, Save all, and Ctrl+S while the editor has focus. Under the text, the
+  light lint list (information lines in amber).
+- Merged result: the output of `docker compose config`, read-only and selectable. A problem shows its line number.
+- Action bar: Up (with options: build images first, pull policy, recreate all, remove orphans), Down (asks first, with
+  "Also delete the volumes" and a red warning), Restart, Stop, Pull, Logs (the last 200 lines), and Cancel run while an
+  action runs, with the note that the command may keep running in the dock. With unsaved edits, Up and the merged result
+  stay off, a "Run the saved files anyway" choice appears, and the window says to save first.
+- Log: monospace, coloured by line kind, following the end while an action runs. The status line reads Running, Done with
+  the exit code, or Failed with the last error line. The lines are kept in the session's `LogBuffer`.
+- Services: service, state and health, ports, and image. A port published on localhost (or on all addresses) is a link
+  that opens `http://localhost:<port>/` through the host's browser. The table is read every 5 seconds while a project is
+  selected and no action runs, and Refresh reads it at once.
+- The active override list is saved as soon as it changes (`myvm-compose.json`). A failed save shows its error and is not
+  retried until the list changes again.
+- Engine text passes through as it came. Typed errors (`ProjectError`, `ComposeError`, `ProblemKind`, `StorageReason`,
+  lint kinds, `ComposePhase`, `ComposeProblem`) are translated.
+
+State and i18n: `compose_window_state` gains the storage read (the dock must run and `/srv/myvm` must be a folder, or the
+reason is shown and the body stays off), status tones, the Up options, the name checks, the delete steps and failures,
+the service rows with their port links, and the template lists. `ProblemKind` gains `StorageUnavailable`. `i18n` gains
+`ComposeLabel` (about 90 short labels) and the typed-error and state functions, all with en-US and zh-TW texts.
+
+Checked: unit tests and render smoke tests only, with no engine started or stopped and no container touched.
+`cargo clippy --workspace --all-targets -- -D warnings` is clean. `cargo test --workspace` gives 1231 passed, 0 failed, 9
+ignored (1191 passed, 9 ignored at the start of this slice). The tests cover the window state's rules (storage, dock,
+busy, broken, unsaved, the volume confirmation, delete steps and failures, save and settings races, names, file deletes,
+lint, port links, service rows and templates), i18n completeness for every label and error in both languages, and an
+egui render smoke test of the window in both locales and both themes: nothing read yet, dock stopped, `/srv/myvm` missing,
+the new project form with a refused name, a project selected with services and the delete confirmation, the discard
+prompt, a broken project, a failed merged result with the Down dialog, and a running action with the options open.
+
+Not verified live: all of it on a real engine and in a real window. Specifically: the dots and the services table with
+real `ps` output; the merged result from a real `config`; Up, Down with volumes, Restart, Stop, Pull, Logs and Cancel;
+deleting a running project (down, then the root removal); Ctrl+S focus; the links opening the browser; the active-list
+save on the real folder; and the layout at small window sizes and in zh-TW. The render tests check only that the screens
+draw without panicking.
+
+Deviations and limits:
+- The options are an inline row under the action bar, opened by an Options toggle, not a popover.
+- The override order buttons are the characters ↑ and ↓ with tooltips, not icons.
+- A project that is not selected gets its dot from its saved overrides (its settings are read, then its status). A
+  project whose settings cannot be read has no dot.
+- The new project form stays open until the create succeeds. The new override form closes when Create is pressed, so a
+  failed add is reported in the notice and the form has to be opened again.
+- The active list saves itself; there is no Save button for it.
+- "Save first" for Up and the merged result is a line under the action bar and the buttons' hover text, not a line beside
+  Up.
+- The projects, the dots and the services wait while an action or a delete runs. A project cannot be switched during an
+  action or a delete.
+- Repaints happen every 5 seconds while the window is open (for the timers), not continuously.
+- Cancel is a flag that the output stream checks. The command may keep running in the dock, as in slice D1.
+- The discard prompt keeps the editor's text until the user chooses, as the Dockerfile window does.

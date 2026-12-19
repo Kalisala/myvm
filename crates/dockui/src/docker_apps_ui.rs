@@ -29,12 +29,13 @@ use dockerkit::ui_state::{
     size_mib,
 };
 use crate::commit_window::CommitWindow;
+use crate::compose_window::ComposeWindow;
 use crate::container_editor::ContainerEditor;
 use crate::dockerfile_window::DockerfileWindow;
 use crate::file_editor::FileEditor;
 use crate::install_window::InstallWindow;
 use crate::host;
-use crate::i18n::{self, Locale};
+use crate::i18n::{self, ComposeLabel, Locale};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::widgets::{notice_line, strip_terminal_codes};
@@ -127,6 +128,8 @@ pub enum AppsRequest {
     BuildImage,
     /// Run a new container from `image`, with the Docker Hub run form prefilled with it and its ports and environment read.
     RunPrefilled { image: String },
+    /// Open the Compose window: the projects in the dock, their files, and their up, down and logs (see `compose_window`).
+    OpenCompose,
 }
 
 // ----- state -------------------------------------------------------------------------------------
@@ -293,6 +296,8 @@ pub struct AppsUi {
     commits: Vec<CommitWindow>,
     /// The Dockerfile window, at most one.
     dockerfile: Option<DockerfileWindow>,
+    /// The Compose window, at most one.
+    compose: Option<ComposeWindow>,
 }
 
 fn category_icon(category: &str) -> Icon {
@@ -798,6 +803,9 @@ impl AppsUi {
         if let Some(window) = &mut self.dockerfile {
             window.poll();
         }
+        if let Some(window) = &mut self.compose {
+            window.poll(ctx);
+        }
         if let Some(wake) = self.debounce.wake_in(Instant::now()) {
             ctx.request_repaint_after(wake.max(Duration::from_millis(20)));
         }
@@ -926,6 +934,10 @@ impl AppsUi {
                         .map_or(0, |elapsed| elapsed.as_secs());
                     self.commits.push(CommitWindow::start(ctx, port, id, &name, now));
                 }
+            },
+            AppsRequest::OpenCompose => match &mut self.compose {
+                Some(window) => window.raise(),
+                None => self.compose = Some(ComposeWindow::start(ctx, port)),
             },
             AppsRequest::BuildImage => match &mut self.dockerfile {
                 Some(window) => window.raise(),
@@ -1245,6 +1257,13 @@ impl AppsUi {
         if let Some(window) = &mut self.dockerfile {
             window.show(ctx);
             requests.extend(window.take_requests());
+        }
+        if let Some(window) = &mut self.compose {
+            window.show(ctx);
+            requests.extend(window.take_requests());
+        }
+        if self.compose.as_ref().is_some_and(|window| !window.is_open()) {
+            self.compose = None;
         }
         if self.dockerfile.as_ref().is_some_and(|window| !window.is_open()) {
             self.dockerfile = None;
@@ -2122,6 +2141,15 @@ impl AppsUi {
         ui.horizontal(|ui| {
             if ui.small_button(l.pick("Refresh", "重新整理")).clicked() {
                 self.images = None;
+            }
+            let compose = ui.add_enabled(running, egui::Button::new(i18n::compose_label(l, ComposeLabel::OpenWindow)));
+            let compose = if running {
+                compose
+            } else {
+                compose.on_disabled_hover_text(i18n::compose_label(l, ComposeLabel::NeedsEngine))
+            };
+            if compose.clicked() {
+                requests.push(AppsRequest::OpenCompose);
             }
             if ui.add_enabled(running, egui::Button::new(l.pick("Build image…", "建置映像檔…"))).clicked() {
                 requests.push(AppsRequest::BuildImage);
