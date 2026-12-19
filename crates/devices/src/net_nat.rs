@@ -59,6 +59,8 @@ const TCP_BUF_SIZE: usize = 65_536;
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKER_TICK: Duration = Duration::from_millis(2);
+/// Poll interval while nothing but port-forward listeners is open.
+const LISTENER_TICK: Duration = Duration::from_millis(10);
 const UPSTREAM_DNS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53);
 /// Gateway-side ports used for host-initiated (inbound) flows come from this range.
 const GATEWAY_PORT_FIRST: u16 = 49_152;
@@ -1038,12 +1040,19 @@ fn run_worker(
 ) {
     let mut engine = NatEngine::new(guest_mac, on_rx, forward_listeners);
     loop {
-        // Listeners must be polled promptly, so they keep the fast tick like active flows do.
-        let idle = engine.tcp_flows.is_empty()
-            && engine.udp_flows.is_empty()
-            && engine.tcp_connecting.is_empty()
-            && engine.forward_listeners.is_empty();
-        let timeout = if idle { Duration::from_millis(20) } else { WORKER_TICK };
+        // Active flows keep the fast tick. Listeners alone (the engine API forward is always there)
+        // only wait for a new connection, which can take a few milliseconds more to be accepted:
+        // polling them every 2 ms cost about 3 % of a host core while the machine sat idle.
+        let busy = !engine.tcp_flows.is_empty()
+            || !engine.udp_flows.is_empty()
+            || !engine.tcp_connecting.is_empty();
+        let timeout = if busy {
+            WORKER_TICK
+        } else if engine.forward_listeners.is_empty() {
+            Duration::from_millis(20)
+        } else {
+            LISTENER_TICK
+        };
         match rx.recv_timeout(timeout) {
             Ok(msg) => {
                 if !engine.handle_msg(msg) {

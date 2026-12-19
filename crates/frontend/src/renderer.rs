@@ -811,8 +811,8 @@ fn render_loop(
                 Err(wgpu::SurfaceError::Timeout | wgpu::SurfaceError::Other) => {}
             }
         } else {
-            // Pace polling at ~2 ms while input or frames are active (and ~8 ms
-            // when completely idle) using a high-resolution waitable timer on
+            // Pace polling at ~2 ms while input or frames are active (~8 ms
+            // when quiet, ~16 ms after 2 s idle) using a high-resolution waitable timer on
             // Windows so sleeps do not quantize to the 15.6 ms OS system tick.
             let since_present = now.duration_since(last_present);
             let recent_input = input
@@ -820,8 +820,12 @@ fn render_loop(
                 .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(250));
             let wait = if recent_input || since_present < Duration::from_millis(200) {
                 Duration::from_millis(2)
-            } else {
+            } else if since_present < Duration::from_secs(2) {
                 Duration::from_millis(8)
+            } else {
+                // Nothing has been drawn for 2 s: the first frame after this waits at most one
+                // more tick, and the idle cost halves.
+                Duration::from_millis(16)
             };
             #[cfg(windows)]
             {

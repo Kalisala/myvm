@@ -6,6 +6,8 @@ pub mod appimage;
 pub mod commit_flow;
 pub mod commit_window_state;
 pub mod common;
+pub mod compose;
+pub mod compose_window_state;
 pub mod desktop_access;
 pub mod desktop_status;
 pub mod desktop_ui_state;

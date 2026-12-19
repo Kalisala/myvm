@@ -80,8 +80,7 @@ fn install_commit_build_and_replace_the_image_of_a_running_container() {
             BUILT,
             &mut |_| {},
         )
-        .map(|o| eprintln!("outcome: {o:?}")).expect("replace");
-        for c in api::all_containers(port).unwrap() { eprintln!("container {:?} {} {}", c.names, c.state, c.image); }
+        .expect("replace");
         let raw = api::inspect_container_raw(port, CONTAINER).expect("inspect the new container");
         assert_eq!(raw.pointer("/Config/Image").and_then(|v| v.as_str()), Some(BUILT));
     });

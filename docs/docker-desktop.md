@@ -1007,3 +1007,66 @@ Run on the real engine after a release build and a rebuilt dock image, by mouse 
 - Seen, not fixed: the review screen shows the red "files will be lost" line even when Keep is ticked (it should be
   softened then); the dock image from every rebuild stays on the engine (718 MB each, five so far), so the unused-image
   cleanup in phase 3 matters; cancelling a build was not exercised.
+
+## 20. Phase 2b slice D1 results (2026-12-19): compose engine (projects, files, preview, up and down)
+
+Delivered (engine and state only, no window; the D2 brief covers the window). Nothing in `crates/dockui` or `apps/`
+changed.
+
+`dockerkit::compose` (new) stores projects under `/srv/myvm/compose/<project>/` with the files engine, the way
+Dockerfile projects are stored: `compose.yaml` (always first and always active), override files `*.yml` or `*.yaml`
+(any name but `compose.yaml`), an optional `.env`, and `myvm-compose.json` with the ordered active list. Deleting a
+file or a project runs `rm` as root through `dockerfile::RootExec`. `list_projects` lists a folder without
+`compose.yaml` as broken; `load_project` keeps only listed names that are override files in the folder. Templates:
+two projects (web and database with `.env`, and a single service) and three override files (publish another host
+port with `!override`, extra environment variables, a bind-mounted config file). `lint_yaml` is a light check (an
+empty file, tabs used for indentation, no `services:` in a main file, duplicate top-level keys, and the obsolete
+`version:` key as information only). It is not a YAML parser; `docker compose config` is the real check.
+
+Running: `compose_argv` builds the argv for up, down, stop, start, restart, pull, ps, config and logs, with the
+`-f` files in order and `--progress plain` before up, down and pull. `compose_env` sets `DOCKER_HOST`, colour and menus
+off, and `HOME=/tmp`. `ComposeEngine` has a `Live` implementation (exec in `myvm-dock`, streamed through
+`api::exec_stream`, captured through the new `api::exec_capture_env`) and a fake for tests. `run_action` streams
+each line with `classify_line` (progress, error, warning or plain) and returns `ComposeError` for a stopped dock,
+an engine failure, a cancel, a non-zero exit (with the last error line) or an invalid name. `ComposeSession` holds
+the phase and the `LogBuffer`. `parse_ps_json` reads both `ps` shapes (one object per line, or one array) and the
+`Publishers` or `Ports` fields. `summarize`, `parse_config_problem` and `merged_preview` are the parsers for the
+status and preview.
+
+`compose_window_state` is the pure UI state: the project list, the editor's dirty tracking, `set_active` and
+`reorder_up`/`reorder_down` (the main file is always first and active), the `can_run` rules with `ProblemKind`
+(no project, dock stopped, busy, broken, unsaved for up and config, and the `down --volumes` confirmation), the
+preview state, the status refresh (every 5 s, not while an action runs, and refreshed at once after one), and the
+choice to run the saved files.
+
+Checked: unit tests only, with no engine started or stopped and no container touched. `cargo clippy --workspace
+--all-targets -- -D warnings` is clean. `cargo test --workspace` gives 1191 passed, 0 failed, 9 ignored (1127
+passed, 8 ignored before this slice). The 64 new tests are 63 in `compose` and `compose_window_state` and one in
+`api` (the capture body with its environment). The live test `crates/dockerkit/tests/live_compose.rs` is ignored
+and was not run. It creates `rtest-compose` on port 18095, runs config, up, ps, an override that moves it to 18096,
+up again, ps, down with volumes, and delete, and it cleans up even after a failure.
+
+Not verified live: all of it. Specifically: whether the image's `docker compose` accepts `--pull`, `--no-color`,
+`--progress plain` and `ps --format json` in the shape the parser reads; which Compose version the dock ships
+and whether it supports `!override` (2.24 or newer); the plain progress lines that `classify_line` expects;
+the relative bind mounts resolving on the engine; `exec_stream` closing on cancel and whether the command keeps
+running; the 120 second silence limit of `exec_stream` during a long pull; and the root `rm` of a project folder.
+
+Deviations and limits:
+- `compose_argv` returns a `Result` (a bad or duplicate override name is refused, not dropped), and `lint_yaml` takes
+  a second argument, `main`, because only a main file must have `services:`. Storage errors are `ProjectError`, and
+  run errors are `ComposeError` (with `Invalid` for a bad name).
+- `delete_file` also removes the name from the active list and rewrites the settings. `add_override` does not
+  activate the file; `save_settings` checks that each listed file exists and rejects duplicates.
+- A malformed settings file reads as nothing active (not an error), and the next save replaces it.
+- `run_action` streams every action, but the window reads `config` and `ps` through `merged_preview` and
+  `fetch_status`, which capture the output. Actions run with the saved active list (`run_files`), so an unsaved
+  change to the list never reaches a command.
+- The template's `./config/app.conf` needs a `config/` folder next to `compose.yaml`, which the flat file storage
+  cannot create. Until the file exists, up fails or Docker creates a folder at that path.
+- `delete_project` does not stop containers; the window must run down first. Cancel closes the stream, and the
+  command keeps running in the dock (the engine offers no way to stop an exec from here).
+- A file that is not valid UTF-8 cannot be saved through `save_file`, because the save reads the file first.
+- The error text of `merged_preview` for a bad name is debug text. The window avoids that case, since names are
+  checked before the action is offered.
+- `unique_project_name` is the Dockerfile rule, reused.

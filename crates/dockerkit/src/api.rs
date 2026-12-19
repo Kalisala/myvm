@@ -2066,20 +2066,24 @@ pub fn exec_capture_as(
     user: Option<&str>,
     timeout: Duration,
 ) -> Result<ExecOutput, String> {
+    exec_capture_env(port, id, cmd, &[], user, timeout)
+}
+
+/// [`exec_capture_as`] with `env` (`KEY=value` entries) added to the command's environment. An empty `env` sends no
+/// `Env` field, so the command keeps the container's environment.
+pub fn exec_capture_env(
+    port: u16,
+    id: &str,
+    cmd: &[String],
+    env: &[String],
+    user: Option<&str>,
+    timeout: Duration,
+) -> Result<ExecOutput, String> {
     if !valid_container_ref(id) {
         return Err(format!("'{id}' is not a container id"));
     }
     let deadline = Instant::now() + timeout;
-    let mut body = json!({
-        "AttachStdin": false,
-        "AttachStdout": true,
-        "AttachStderr": true,
-        "Tty": false,
-        "Cmd": cmd,
-    });
-    if let Some(user) = user {
-        body["User"] = json!(user);
-    }
+    let body = capture_body(cmd, env, user);
     let resp = post_json(port, &format!("/containers/{id}/exec"), &body, REQUEST_TIMEOUT)?;
     if resp.status == 409 {
         return Err(format!("container '{id}' is not running"));
@@ -2098,6 +2102,25 @@ pub fn exec_capture_as(
     }
     let exit_code = wait_for_exit(port, &exec_id, deadline)?;
     Ok(ExecOutput { exit_code, stdout, stderr })
+}
+
+/// The JSON body of a non-TTY exec that captures its output: the command, the user when one is given, and the extra
+/// environment when there is some.
+fn capture_body(cmd: &[String], env: &[String], user: Option<&str>) -> serde_json::Value {
+    let mut body = json!({
+        "AttachStdin": false,
+        "AttachStdout": true,
+        "AttachStderr": true,
+        "Tty": false,
+        "Cmd": cmd,
+    });
+    if let Some(user) = user {
+        body["User"] = json!(user);
+    }
+    if !env.is_empty() {
+        body["Env"] = json!(env);
+    }
+    body
 }
 
 /// Which output stream a piece of an exec's output came from.
@@ -3745,6 +3768,20 @@ pub mod tests {
         for bad in ["", "-x", ".x", "a b", "a/b", "a:b", "é", "a".repeat(129).as_str()] {
             assert!(!valid_image_tag(bad), "{bad} should be refused");
         }
+    }
+
+    #[test]
+    fn capture_body_adds_env_and_user_only_when_given() {
+        let cmd = ["docker".to_owned(), "compose".to_owned()];
+        let bare = capture_body(&cmd, &[], None);
+        assert_eq!(bare["Cmd"], json!(["docker", "compose"]));
+        assert!(bare.get("Env").is_none() && bare.get("User").is_none(), "{bare}");
+
+        let env = vec!["COMPOSE_ANSI=never".to_owned()];
+        let full = capture_body(&cmd, &env, Some("root"));
+        assert_eq!(full["Env"], json!(["COMPOSE_ANSI=never"]));
+        assert_eq!(full["User"], json!("root"));
+        assert_eq!(full["AttachStdout"], json!(true));
     }
 
     #[test]
