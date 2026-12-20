@@ -1293,3 +1293,11 @@ build without it, a development build warns. `wix\build-msi.ps1` was run end to 
 administrative extract (`msiexec /a`) shows `myvm.exe`, `myvmw.exe`, `myvm-img.exe`, `myvm-dock` and `myvm-agent` in
 `PFiles64\MyVM`. Installing it was not done (it would replace the working copy). `build-dock.ps1 -Image` was run: it builds `myvm/dock` (a Dockerfile warning about the empty default `BASE` is harmless, the script passes it). The plain
 `--gui` mode is the same window code as the on-demand display that every check above used, and was not run separately.
+
+### 22.4 Firefox with sound and links (2026-12-20, last check)
+
+A fresh `myvm docker run firefox` (image `myvm/app-firefox:39fe91ea9bf5`) has `HostConfig.NetworkMode=host`, `PULSE_SERVER`,
+`MOZ_DBUS_REMOTE=1` and the session bus address. `docker exec myvm-firefox firefox <url>` opened a new tab in the
+running window, and the tab for `http://localhost:8080/` showed the nginx welcome page (the earlier "Unable to connect"
+is gone). Playing a WAV from a page in Firefox created a PulseAudio sink input (`protocol-native.c`, 1 channel 44.1 kHz)
+and the ALSA sink went to `RUNNING`: Firefox plays through the desktop's sound socket. Still not checked by ear.
