@@ -104,8 +104,8 @@ pub fn locale(ui: &egui::Ui) -> Locale {
 /// Candidate system font files that cover Traditional Chinese (`zh-TW`) cleanly.
 ///
 /// Prefers Microsoft JhengHei (`msjh.ttc`) and Noto Sans TC on Windows, with Linux Noto CJK
-/// fallbacks. `.ttc` collections use `index: 0` (Regular).
-fn cjk_font_candidates() -> Vec<PathBuf> {
+/// fallbacks. Each candidate carries the face index to use inside its collection (Windows `.ttc` files: 0).
+fn cjk_font_candidates() -> Vec<(PathBuf, u32)> {
     let mut paths = Vec::new();
     #[cfg(windows)]
     {
@@ -114,18 +114,21 @@ fn cjk_font_candidates() -> Vec<PathBuf> {
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         let fonts = windir.join("Fonts");
         for name in ["msjh.ttc", "NotoSansTC-VF.ttf", "msjhl.ttc", "mingliu.ttc", "msyh.ttc"] {
-            paths.push(fonts.join(name));
+            paths.push((fonts.join(name), 0));
         }
     }
     #[cfg(not(windows))]
     {
-        for p in [
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/noto/NotoSansTC-Regular.otf",
-            "/System/Library/Fonts/PingFang.ttc",
+        // Noto Sans CJK collections list JP, KR, SC, TC, HK in that order, so face 3 is Traditional Chinese.
+        // Alpine installs it under /usr/share/fonts/noto.
+        for (p, index) in [
+            ("/usr/share/fonts/noto/NotoSansCJK-Regular.ttc", 3),
+            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 3),
+            ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 3),
+            ("/usr/share/fonts/truetype/noto/NotoSansTC-Regular.otf", 0),
+            ("/System/Library/Fonts/PingFang.ttc", 0),
         ] {
-            paths.push(PathBuf::from(p));
+            paths.push((PathBuf::from(p), index));
         }
     }
     paths
@@ -134,11 +137,11 @@ fn cjk_font_candidates() -> Vec<PathBuf> {
 /// Load the first available system Traditional Chinese font into `ctx` as a fallback for both
 /// `Proportional` and `Monospace` families. Returns the loaded font path, if any.
 pub fn install_cjk_fonts(ctx: &egui::Context) -> Option<PathBuf> {
-    for path in cjk_font_candidates() {
+    for (path, index) in cjk_font_candidates() {
         let Ok(bytes) = fs::read(&path) else { continue };
         let mut fonts = FontDefinitions::default();
         let mut data = FontData::from_owned(bytes);
-        data.index = 0;
+        data.index = index;
         let name = "myvm_cjk".to_owned();
         fonts.font_data.insert(name.clone(), Arc::new(data));
         if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
