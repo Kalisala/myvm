@@ -1291,5 +1291,5 @@ clipboard sync, Desktop view or `myvm docker agent`. `wix/main.wxs` and `wix/bui
 to `myvm.exe` (`find_agent_binary` already looks there), with the same rule as the dock: a release (`-Publish`) refuses to
 build without it, a development build warns. `wix\build-msi.ps1` was run end to end (16.6 MB MSI, validated); an
 administrative extract (`msiexec /a`) shows `myvm.exe`, `myvmw.exe`, `myvm-img.exe`, `myvm-dock` and `myvm-agent` in
-`PFiles64\MyVM`. Installing it was not done (it would replace the working copy). `build-dock.ps1 -Image` and the plain
-`--gui` mode have still not been run end to end.
+`PFiles64\MyVM`. Installing it was not done (it would replace the working copy). `build-dock.ps1 -Image` was run: it builds `myvm/dock` (a Dockerfile warning about the empty default `BASE` is harmless, the script passes it). The plain
+`--gui` mode is the same window code as the on-demand display that every check above used, and was not run separately.
