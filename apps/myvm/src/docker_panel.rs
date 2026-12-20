@@ -854,7 +854,7 @@ impl DockerPanel {
                 self.spawn(ctx, JobKind::Desktop(DesktopTask::Enable), move |progress| {
                     desktop::ensure_desktop(port, &DesktopSetup::from_settings(&settings), progress)?;
                     // The dock is a bonus: without its binary or image the desktop is still ready.
-                    if let Err(e) = crate::docker::dock::ensure_dock(port, settings.ime, progress) {
+                    if let Err(e) = crate::docker::dock::ensure_dock(port, settings.ime, settings.agent_port, progress) {
                         progress(DockerProgress::Log(format!("warning: the dock did not start: {e}")));
                     }
                     Ok(i18n::desktop_on_and_ready(l).to_owned())
@@ -907,7 +907,7 @@ impl DockerPanel {
         {
             self.spawn(ctx, JobKind::Desktop(DesktopTask::Enable), move |progress| {
                 desktop::ensure_desktop(port, &DesktopSetup::from_settings(&settings), progress)?;
-                if let Err(e) = crate::docker::dock::ensure_dock(port, settings.ime, progress) {
+                if let Err(e) = crate::docker::dock::ensure_dock(port, settings.ime, settings.agent_port, progress) {
                     progress(DockerProgress::Log(format!("warning: the dock did not start: {e}")));
                 }
                 Ok(i18n::desktop_on_and_ready(l).to_owned())

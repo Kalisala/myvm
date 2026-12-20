@@ -14,7 +14,7 @@ use devices::input::{KeyCode, MouseButtons};
 use thiserror::Error;
 
 pub use window::{
-    CloseAction, DisplayController, DisplayState, WindowConfig, run_window,
+    CloseAction, DisplayController, DisplayState, FileDrop, WindowConfig, run_window,
     run_window_with_controller,
 };
 

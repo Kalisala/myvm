@@ -12,3 +12,5 @@ eframe.workspace = true
 serde.workspace = true
 # Renders the SVG icons (the same version the app used before the move).
 resvg = "0.45"
+# Decodes the desktop picture of the Desktop popover (phase 4c). Already in the tree through eframe's image support.
+png = "0.18"

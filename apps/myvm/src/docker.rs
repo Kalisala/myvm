@@ -17,6 +17,7 @@ pub use dockerkit::common::{
 };
 pub use dockerkit::{api, desktop_ui_state, hub, tar, templates};
 pub mod agent;
+pub mod inbox;
 pub mod clipboard;
 pub mod desktop;
 pub mod dock;
@@ -55,7 +56,8 @@ pub const USAGE: &str = "usage:
                      [--name <container>] [--engine docker]
   myvm docker shell <container> [--cmd <program>] [--name docker]
   myvm docker desktop enable|disable|status|open|term <container>|layout <xkb|auto> [--name docker]
-  myvm docker agent status|windows|screenshot <file.png>|clipboard get|clipboard set <text>|launch <argv...>|mode <w> <h> [--name docker]";
+  myvm docker agent status|windows|screenshot <file.png>|clipboard get|clipboard set <text>|launch <argv...>|mode <w> <h> [--name docker]
+  myvm docker copy-in <file-or-folder>... [--name docker]   (copy into the engine's /srv/myvm/inbox, as a drop on the window does)";
 
 /// Alpine cloud image the engine VM is built from (x86_64, tiny, qcow2).
 const ALPINE_VERSION: &str = "3.25.1";
@@ -135,6 +137,7 @@ pub fn docker_cmd(args: &[String]) -> ExitCode {
         "apps" => return run::apps_cmd(rest),
         "desktop" => return desktop_cmd(rest),
         "agent" => return agent::agent_cmd(rest),
+        "copy-in" => return inbox::copy_in_cmd(rest),
         "start" | "stop" | "status" | "env" => {
             let name = match parse_name(rest) {
                 Ok(name) => name,
@@ -453,7 +456,7 @@ pub fn start_engine(entry: &VmEntry, progress: &mut dyn FnMut(DockerProgress)) -
         // The engine is up either way; a desktop or a dock that does not start is reported, not fatal.
         match desktop::ensure_desktop(port, &DesktopSetup::from_settings(&settings), progress) {
             Ok(()) => {
-                if let Err(e) = dock::ensure_dock(port, settings.ime, progress) {
+                if let Err(e) = dock::ensure_dock(port, settings.ime, settings.agent_port, progress) {
                     progress(DockerProgress::Log(format!("warning: the dock did not start: {e}")));
                 }
             }
@@ -640,7 +643,7 @@ fn run_desktop(opts: &DesktopOpts) -> Result<(), String> {
             if answering {
                 desktop::ensure_desktop(port, &DesktopSetup::from_settings(&settings), &mut print_cli)?;
                 println!("desktop: ready");
-                match dock::ensure_dock(port, settings.ime, &mut print_cli) {
+                match dock::ensure_dock(port, settings.ime, settings.agent_port, &mut print_cli) {
                     Ok(status) => println!("dock: {status}"),
                     Err(e) => eprintln!("docker desktop: warning: the dock did not start: {e}"),
                 }
@@ -728,7 +731,7 @@ pub(crate) fn prepare_desktop(
     }
     desktop::ensure_desktop(api_port, &DesktopSetup::from_settings(settings), progress)?;
     // An app runs without the dock, so a dock that does not start is reported, not fatal.
-    if let Err(e) = dock::ensure_dock(api_port, settings.ime, progress) {
+    if let Err(e) = dock::ensure_dock(api_port, settings.ime, settings.agent_port, progress) {
         progress(DockerProgress::Log(format!("warning: the dock did not start: {e}")));
     }
     Ok(())

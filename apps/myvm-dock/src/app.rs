@@ -15,15 +15,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, RichText};
 
 use dockerkit::api::{self, ContainerAction};
 use dockerkit::common::DEFAULT_VM_NAME;
+use dockerkit::desktop_view_state::{self, DesktopView, Reading, ViewError};
 use dockerkit::dock_settings::{self, DockSettings};
 use dockerkit::open_link::{self, OpenPlan};
 use dockerkit::state;
+use dockui::desktop_popover::{self, Picture};
 use dockui::docker_apps_ui::{AppsRequest, AppsUi};
 use dockui::i18n::{self, DockLabel, Locale};
 use dockui::icons::{self, Icon};
@@ -31,6 +33,7 @@ use dockui::settings_popover::{self, SettingsChange};
 use dockui::theme;
 use dockui::widgets::notice_line;
 
+use crate::desktop_read::{self, Outcome};
 use crate::logic::{self, Action, Config, EngineState, Snapshot};
 
 /// How often the poller reads the engine.
@@ -85,6 +88,17 @@ pub struct DockApp {
     settings: DockSettings,
     /// The settings file, in the dock's data volume.
     settings_path: PathBuf,
+    /// The Desktop popover's state: the windows and the picture, read while the popover is open.
+    desktop: DesktopView,
+    /// The picture as a texture, decoded again when a read brings a new one.
+    picture: Picture,
+    /// The results of the desktop reads, sent by their worker threads.
+    desktop_tx: mpsc::Sender<Outcome>,
+    desktop_rx: mpsc::Receiver<Outcome>,
+    /// The agent's token, kept between reads (see `desktop_read`). `None` until a read fetches it.
+    desktop_token: Option<String>,
+    /// When the dock started: the reads are timed from it.
+    started: Instant,
 }
 
 impl DockApp {
@@ -102,6 +116,7 @@ impl DockApp {
             text: i18n::settings_read_failed_text(locale, &settings_path.display().to_string(), &error),
             action: None,
         });
+        let (desktop_tx, desktop_rx) = mpsc::channel();
         Self {
             config,
             locale,
@@ -113,6 +128,44 @@ impl DockApp {
             notice,
             settings,
             settings_path,
+            desktop: DesktopView::new(),
+            picture: Picture::default(),
+            desktop_tx,
+            desktop_rx,
+            desktop_token: None,
+            started: Instant::now(),
+        }
+    }
+
+    /// Take the finished desktop read, and start the next one when the popover is open and one is due. Nothing runs
+    /// when the agent is off (`agent_port` 0), and nothing runs while the popover is closed.
+    fn poll_desktop(&mut self, ctx: &egui::Context) {
+        if self.config.agent_port == 0 {
+            return;
+        }
+        while let Ok(outcome) = self.desktop_rx.try_recv() {
+            self.desktop.finish_read(outcome.reading);
+            self.desktop_token = outcome.token;
+        }
+        let now = self.started.elapsed();
+        if self.desktop.read_due(now) {
+            self.desktop.start_read(now);
+            let token = self.desktop_token.take();
+            let spawned = desktop_read::spawn_read(
+                ctx.clone(),
+                self.desktop_tx.clone(),
+                self.config.port,
+                self.config.agent_port,
+                token,
+            );
+            if let Err(error) = spawned {
+                eprintln!("myvm-dock: the desktop read did not start: {error}");
+                let error = ViewError::Other;
+                self.desktop.finish_read(Reading { windows: Err(error), thumbnail: Err(error) });
+            }
+        }
+        if self.desktop.is_open() {
+            ctx.request_repaint_after(desktop_view_state::REFRESH);
         }
     }
 
@@ -297,6 +350,10 @@ impl DockApp {
                 // The settings sit beside the language button, to its left.
                 if let Some(change) = settings_popover::show(ui, l, &self.settings) {
                     self.change_setting(ui.ctx(), change);
+                }
+                // The Desktop button sits to the left of Settings, and only when the desktop agent is on.
+                if self.config.agent_port != 0 {
+                    desktop_popover::show(ui, l, &mut self.desktop, &mut self.picture);
                 }
             });
         });
@@ -493,6 +550,7 @@ impl eframe::App for DockApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
         }
         self.poll_jobs();
+        self.poll_desktop(ctx);
         let snapshot: Arc<Snapshot> = self.shared.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let state = snapshot.engine_state();
         let reachable = state == EngineState::Reachable;

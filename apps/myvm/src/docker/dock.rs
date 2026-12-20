@@ -46,6 +46,8 @@ const SHM_BYTES: u64 = 256 << 20;
 pub const RESTART_RETRIES: u32 = 5;
 /// The restart policy name the dock must have (`HostConfig.RestartPolicy.Name` in the inspect result).
 const RESTART_POLICY_NAME: &str = "on-failure";
+/// The environment entry that gives the dock the desktop agent's port (phase 4c). Only set when the agent is on.
+pub const AGENT_PORT_ENV: &str = "MYVM_AGENT_PORT";
 /// The dock's own data volume. Its settings file (`dockerkit::dock_settings::SETTINGS_PATH`) lives in it, so the UI scale,
 /// theme and language survive a recreate of the dock. A named volume is kept by a recreate.
 pub const DATA_VOLUME: &str = "myvm-dock-data";
@@ -117,11 +119,15 @@ pub fn dock_context_tar(binary: &[u8]) -> Result<Vec<u8>, String> {
 /// It does not take `apply_desktop_access`: that would raise the shared memory to 1 GiB and label the dock as a
 /// desktop app. The engine's `/srv/myvm` folder is bind-mounted read-write at the same path, so config files
 /// exported there are on the engine's filesystem and survive a dock restart. The dock's own data volume
-/// (`myvm-dock-data`) is mounted at `/data`, where the dock keeps its settings.
-pub fn dock_spec(image: &str) -> ContainerSpec {
+/// (`myvm-dock-data`) is mounted at `/data`, where the dock keeps its settings. With `agent_port` not 0, the dock gets
+/// the desktop agent's port in [`AGENT_PORT_ENV`], for its Desktop popover; with 0 it gets none.
+pub fn dock_spec(image: &str, agent_port: u16) -> ContainerSpec {
     let access = desktop_access(false);
     let mut env = access.env;
     env.push(format!("MYVM_DOCKER_PORT={GUEST_API_PORT}"));
+    if let Some(entry) = agent_env_entry(agent_port) {
+        env.push(entry);
+    }
     let mut volumes = access.volumes;
     volumes.push((DATA_VOLUME.to_owned(), DATA_DIR.to_owned()));
     ContainerSpec {
@@ -140,6 +146,11 @@ pub fn dock_spec(image: &str) -> ContainerSpec {
         ]),
         ..Default::default()
     }
+}
+
+/// The [`AGENT_PORT_ENV`] entry for `agent_port`, or `None` when the agent is off.
+pub fn agent_env_entry(agent_port: u16) -> Option<String> {
+    (agent_port != 0).then(|| format!("{AGENT_PORT_ENV}={agent_port}"))
 }
 
 /// Where the dock binary is: `myvm-dock` next to the running executable (an installation), or the same file
@@ -162,11 +173,11 @@ pub fn find_dock_binary(exe_dir: &Path, exists: impl Fn(&Path) -> bool) -> Optio
         .find(|candidate| exists(candidate))
 }
 
-/// Why a dock container with this inspect JSON does not match [`dock_spec`], or `None` when it does. A dock
-/// without the `/srv/myvm` bind mount or the `myvm-dock-data` volume at `/data`, or with another restart policy,
-/// was made by an older build. A change to the spec alone does not recreate a running container, so [`ensure_dock`]
-/// recreates it.
-pub fn dock_spec_mismatch(inspect: &Value) -> Option<&'static str> {
+/// Why a dock container with this inspect JSON does not match [`dock_spec`] for `agent_port`, or `None` when it does. A
+/// dock without the `/srv/myvm` bind mount or the `myvm-dock-data` volume at `/data`, with another restart policy, or
+/// with another agent port in its environment (or one where the agent is now off), was made by an older build. A change
+/// to the spec alone does not recreate a running container, so [`ensure_dock`] recreates it.
+pub fn dock_spec_mismatch(inspect: &Value, agent_port: u16) -> Option<&'static str> {
     let mounts = inspect.get("Mounts").and_then(Value::as_array);
     let has_mount = |kind: &str, name_key: &str, name: &str, destination: &str| {
         mounts.is_some_and(|mounts| {
@@ -187,12 +198,22 @@ pub fn dock_spec_mismatch(inspect: &Value) -> Option<&'static str> {
     if policy != Some(RESTART_POLICY_NAME) {
         return Some("has another restart policy");
     }
-    None
+    let env: Vec<&str> = inspect
+        .pointer("/Config/Env")
+        .and_then(Value::as_array)
+        .map(|entries| entries.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let agent_entries: Vec<&str> = env.into_iter().filter(|e| e.starts_with(&format!("{AGENT_PORT_ENV}="))).collect();
+    match agent_env_entry(agent_port) {
+        Some(wanted) if agent_entries != [wanted.as_str()] => Some("has another desktop agent port"),
+        None if !agent_entries.is_empty() => Some("has a desktop agent port but the agent is off"),
+        _ => None,
+    }
 }
 
-/// Whether the dock container must be recreated to match [`dock_spec`]. See [`dock_spec_mismatch`].
-pub fn dock_needs_recreate(inspect: &Value) -> bool {
-    dock_spec_mismatch(inspect).is_some()
+/// Whether the dock container must be recreated to match [`dock_spec`] for `agent_port`. See [`dock_spec_mismatch`].
+pub fn dock_needs_recreate(inspect: &Value, agent_port: u16) -> bool {
+    dock_spec_mismatch(inspect, agent_port).is_some()
 }
 
 /// Make sure the dock runs on the engine at `port`. Builds the image if it is missing, on top of the desktop
@@ -201,12 +222,17 @@ pub fn dock_needs_recreate(inspect: &Value) -> bool {
 /// it. It returns without waiting for the window: the dock is a client, and the desktop must already be up
 /// (`desktop::ensure_desktop`). With no binary it logs a line and returns [`DockStatus::BinaryMissing`]. Build
 /// output goes to `progress`.
-pub fn ensure_dock(port: u16, ime: bool, progress: &mut dyn FnMut(DockerProgress)) -> Result<DockStatus, String> {
+pub fn ensure_dock(
+    port: u16,
+    ime: bool,
+    agent_port: u16,
+    progress: &mut dyn FnMut(DockerProgress),
+) -> Result<DockStatus, String> {
     let binary = match locate_dock_binary() {
         Some(path) => Some(fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?),
         None => None,
     };
-    ensure_dock_with(port, binary.as_deref(), ime, progress)
+    ensure_dock_with(port, binary.as_deref(), ime, agent_port, progress)
 }
 
 /// [`ensure_dock`] with the binary's bytes already read. `None` means there is no binary.
@@ -214,6 +240,7 @@ fn ensure_dock_with(
     port: u16,
     binary: Option<&[u8]>,
     ime: bool,
+    agent_port: u16,
     progress: &mut dyn FnMut(DockerProgress),
 ) -> Result<DockStatus, String> {
     let Some(binary) = binary else {
@@ -240,7 +267,7 @@ fn ensure_dock_with(
     let running = existing.as_ref().is_some_and(|c| matches!(c.state.as_str(), "running" | "restarting"));
     // Only a running, current dock can be left alone, and only if it matches the spec.
     let inspect = if current && running { Some(api::inspect_container_raw(port, DOCK_CONTAINER)?) } else { None };
-    if inspect.as_ref().is_some_and(|inspect| !dock_needs_recreate(inspect)) {
+    if inspect.as_ref().is_some_and(|inspect| !dock_needs_recreate(inspect, agent_port)) {
         return Ok(DockStatus::Running);
     }
     if existing.is_some() {
@@ -249,13 +276,13 @@ fn ensure_dock_with(
         } else if !running {
             "is not running"
         } else {
-            inspect.as_ref().and_then(dock_spec_mismatch).unwrap_or("does not match its settings")
+            inspect.as_ref().and_then(|inspect| dock_spec_mismatch(inspect, agent_port)).unwrap_or("does not match its settings")
         };
         progress(DockerProgress::Log(format!("the dock container {reason}; recreating it")));
         api::container_action(port, DOCK_CONTAINER, ContainerAction::Remove)?;
     }
     progress(DockerProgress::Info("starting the dock…".to_owned()));
-    api::create_container(port, &dock_spec(&tag))?;
+    api::create_container(port, &dock_spec(&tag, agent_port))?;
     api::container_action(port, DOCK_CONTAINER, ContainerAction::Start)?;
     fix_data_owner(port, progress);
     // The container runs from the image it was just given, so the older dock and desktop builds can go (best effort).
@@ -341,6 +368,7 @@ fn find_dock(port: u16) -> Result<Option<ContainerSummary>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dockerkit::agent::DEFAULT_AGENT_PORT;
     use crate::docker::api::tests::{chunked_reply, http, scripted_engine};
     use crate::docker::tar::read_back;
 
@@ -404,7 +432,7 @@ mod tests {
 
     #[test]
     fn dock_spec_is_unprivileged_on_the_host_network_with_the_runtime_volume() {
-        let spec = dock_spec("myvm/dock:abc123");
+        let spec = dock_spec("myvm/dock:abc123", DEFAULT_AGENT_PORT);
         assert_eq!(spec.name, "myvm-dock");
         assert_eq!(spec.image, "myvm/dock:abc123");
         assert!(!spec.privileged);
@@ -429,7 +457,7 @@ mod tests {
 
     #[test]
     fn dock_spec_environment_points_the_client_at_the_desktop_and_the_engine() {
-        let env = dock_spec("myvm/dock:abc123").env;
+        let env = dock_spec("myvm/dock:abc123", DEFAULT_AGENT_PORT).env;
         for wanted in [
             "XDG_RUNTIME_DIR=/tmp/myvm-desktop/wl",
             "WAYLAND_DISPLAY=wayland-0",
@@ -443,7 +471,7 @@ mod tests {
 
     #[test]
     fn dock_create_body_mounts_the_volume_and_sets_host_network_and_shared_memory() {
-        let body = api::create_body(&dock_spec("myvm/dock:abc123"));
+        let body = api::create_body(&dock_spec("myvm/dock:abc123", DEFAULT_AGENT_PORT));
         assert_eq!(body["HostConfig"]["NetworkMode"], "host");
         assert_eq!(body["HostConfig"]["ShmSize"], 256u64 << 20);
         assert_eq!(
@@ -500,7 +528,7 @@ mod tests {
     fn without_a_binary_nothing_is_started_and_the_engine_is_not_called() {
         let (port, seen) = scripted_engine(vec![]);
         let mut logs = Vec::new();
-        let status = ensure_dock_with(port, None, false, &mut |p| logs.push(p)).unwrap();
+        let status = ensure_dock_with(port, None, false, DEFAULT_AGENT_PORT, &mut |p| logs.push(p)).unwrap();
         assert_eq!(status, DockStatus::BinaryMissing);
         assert!(seen.lock().unwrap().is_empty(), "no engine calls");
         assert!(matches!(&logs[..], [DockerProgress::Log(line)] if line.contains("not installed")), "{logs:?}");
@@ -525,7 +553,7 @@ mod tests {
             ("/containers/myvm-dock/start", vec![http("204 No Content", "")]),
         ]);
         let mut logs = Vec::new();
-        let status = ensure_dock_with(port, Some(BINARY), false, &mut |p| logs.push(p)).unwrap();
+        let status = ensure_dock_with(port, Some(BINARY), false, DEFAULT_AGENT_PORT, &mut |p| logs.push(p)).unwrap();
         assert_eq!(status, DockStatus::Running);
         assert!(logs.contains(&DockerProgress::Log("Step 1/5 : ARG BASE".to_owned())), "{logs:?}");
 
@@ -550,7 +578,7 @@ mod tests {
         }
         mounts.push(r#"{"Type":"volume","Name":"myvm-dock-data","Destination":"/data","RW":true}"#);
         let mounts = mounts.join(",");
-        format!(r#"{{"Id":"d1","Mounts":[{mounts}],"HostConfig":{{"RestartPolicy":{{"Name":"{policy}","MaximumRetryCount":5}}}}}}"#)
+        format!(r#"{{"Id":"d1","Mounts":[{mounts}],"Config":{{"Env":["MYVM_AGENT_PORT=7410"]}},"HostConfig":{{"RestartPolicy":{{"Name":"{policy}","MaximumRetryCount":5}}}}}}"#)
     }
 
     /// An inspect answer for a dock that has the `/srv/myvm` bind and the current restart policy, but no data volume.
@@ -561,21 +589,21 @@ mod tests {
     #[test]
     fn a_dock_without_the_data_volume_needs_recreating() {
         let current = serde_json::from_str::<Value>(&dock_inspect(true)).unwrap();
-        assert_eq!(dock_spec_mismatch(&current), None, "the current shape has both mounts");
+        assert_eq!(dock_spec_mismatch(&current, DEFAULT_AGENT_PORT), None, "the current shape has both mounts");
         let no_data = serde_json::from_str::<Value>(&dock_inspect_without_data()).unwrap();
-        assert!(dock_needs_recreate(&no_data));
-        assert_eq!(dock_spec_mismatch(&no_data), Some("does not mount the dock's data volume"));
+        assert!(dock_needs_recreate(&no_data, DEFAULT_AGENT_PORT));
+        assert_eq!(dock_spec_mismatch(&no_data, DEFAULT_AGENT_PORT), Some("does not mount the dock's data volume"));
         // A bind at /data is not the data volume, and a volume at another path is not it either.
         let bind_at_data = serde_json::json!({"Mounts": [
             {"Type": "bind", "Source": "/srv/myvm", "Destination": "/srv/myvm"},
             {"Type": "bind", "Source": "/tmp", "Destination": "/data"},
         ]});
-        assert!(dock_needs_recreate(&bind_at_data));
+        assert!(dock_needs_recreate(&bind_at_data, DEFAULT_AGENT_PORT));
         let other_volume = serde_json::json!({"Mounts": [
             {"Type": "bind", "Source": "/srv/myvm", "Destination": "/srv/myvm"},
             {"Type": "volume", "Name": "other", "Destination": "/data"},
         ]});
-        assert!(dock_needs_recreate(&other_volume), "only myvm-dock-data counts");
+        assert!(dock_needs_recreate(&other_volume, DEFAULT_AGENT_PORT), "only myvm-dock-data counts");
     }
 
     /// An inspect answer for a dock with the `/srv/myvm` bind and the current restart policy.
@@ -584,17 +612,39 @@ mod tests {
     }
 
     #[test]
+    fn the_dock_gets_the_agent_port_only_when_the_agent_is_on_and_a_dock_with_another_is_recreated() {
+        let env = |port| dock_spec("myvm/dock:x", port).env;
+        assert!(env(7410).contains(&"MYVM_AGENT_PORT=7410".to_owned()));
+        assert!(!env(0).iter().any(|e| e.starts_with("MYVM_AGENT_PORT=")), "agent off: no variable");
+        assert_eq!(agent_env_entry(0), None);
+        let current = serde_json::from_str::<Value>(&dock_inspect(true)).unwrap();
+        assert_eq!(dock_spec_mismatch(&current, 7410), None);
+        assert_eq!(dock_spec_mismatch(&current, 9000), Some("has another desktop agent port"));
+        assert_eq!(dock_spec_mismatch(&current, 0), Some("has a desktop agent port but the agent is off"));
+        // A dock made before the variable existed has none: it is recreated when the agent is on.
+        let before = serde_json::json!({
+            "Mounts": [
+                {"Type": "bind", "Source": "/srv/myvm", "Destination": "/srv/myvm"},
+                {"Type": "volume", "Name": "myvm-dock-data", "Destination": "/data"},
+            ],
+            "HostConfig": {"RestartPolicy": {"Name": "on-failure", "MaximumRetryCount": 5}},
+        });
+        assert_eq!(dock_spec_mismatch(&before, 7410), Some("has another desktop agent port"));
+        assert_eq!(dock_spec_mismatch(&before, 0), None, "and needs nothing when the agent is off");
+    }
+
+    #[test]
     fn a_dock_without_the_srv_myvm_bind_needs_recreating() {
-        assert!(!dock_needs_recreate(&serde_json::from_str::<Value>(&dock_inspect(true)).unwrap()));
-        assert!(dock_needs_recreate(&serde_json::from_str::<Value>(&dock_inspect(false)).unwrap()));
-        assert!(dock_needs_recreate(&serde_json::json!({})), "no mounts at all");
+        assert!(!dock_needs_recreate(&serde_json::from_str::<Value>(&dock_inspect(true)).unwrap(), DEFAULT_AGENT_PORT));
+        assert!(dock_needs_recreate(&serde_json::from_str::<Value>(&dock_inspect(false)).unwrap(), DEFAULT_AGENT_PORT));
+        assert!(dock_needs_recreate(&serde_json::json!({}), DEFAULT_AGENT_PORT), "no mounts at all");
         // A volume at the same path is not the bind, and neither is a bind of another folder.
         let volume = serde_json::json!({"Mounts": [{"Type": "volume", "Name": "srv", "Destination": "/srv/myvm"}]});
-        assert!(dock_needs_recreate(&volume));
+        assert!(dock_needs_recreate(&volume, DEFAULT_AGENT_PORT));
         let other_source = serde_json::json!({"Mounts": [{"Type": "bind", "Source": "/tmp", "Destination": "/srv/myvm"}]});
-        assert!(dock_needs_recreate(&other_source));
+        assert!(dock_needs_recreate(&other_source, DEFAULT_AGENT_PORT));
         let other_dest = serde_json::json!({"Mounts": [{"Type": "bind", "Source": "/srv/myvm", "Destination": "/other"}]});
-        assert!(dock_needs_recreate(&other_dest));
+        assert!(dock_needs_recreate(&other_dest, DEFAULT_AGENT_PORT));
     }
 
     #[test]
@@ -609,7 +659,7 @@ mod tests {
             ("/containers/myvm-dock/start", vec![http("204 No Content", "")]),
         ]);
         let mut logs = Vec::new();
-        assert_eq!(ensure_dock_with(port, Some(BINARY), false, &mut |p| logs.push(p)).unwrap(), DockStatus::Running);
+        assert_eq!(ensure_dock_with(port, Some(BINARY), false, DEFAULT_AGENT_PORT, &mut |p| logs.push(p)).unwrap(), DockStatus::Running);
         assert!(logs.iter().any(|p| matches!(p, DockerProgress::Log(l) if l.contains("/srv/myvm"))), "{logs:?}");
         let heads: Vec<String> = seen.lock().unwrap().iter().map(|(h, _)| h.lines().next().unwrap().to_owned()).collect();
         assert!(heads.contains(&"DELETE /containers/myvm-dock?force=1 HTTP/1.1".to_owned()), "{heads:?}");
@@ -619,19 +669,19 @@ mod tests {
     #[test]
     fn a_dock_with_another_restart_policy_needs_recreating() {
         let current = serde_json::from_str::<Value>(&dock_inspect(true)).unwrap();
-        assert!(!dock_needs_recreate(&current));
-        assert_eq!(dock_spec_mismatch(&current), None);
+        assert!(!dock_needs_recreate(&current, DEFAULT_AGENT_PORT));
+        assert_eq!(dock_spec_mismatch(&current, DEFAULT_AGENT_PORT), None);
 
         let unless_stopped = serde_json::from_str::<Value>(&dock_inspect_with(true, "unless-stopped")).unwrap();
-        assert!(dock_needs_recreate(&unless_stopped), "a dock that restarts after a clean exit");
-        assert_eq!(dock_spec_mismatch(&unless_stopped), Some("has another restart policy"));
+        assert!(dock_needs_recreate(&unless_stopped, DEFAULT_AGENT_PORT), "a dock that restarts after a clean exit");
+        assert_eq!(dock_spec_mismatch(&unless_stopped, DEFAULT_AGENT_PORT), Some("has another restart policy"));
 
         let no_policy = serde_json::json!({"Mounts": [{"Type": "bind", "Source": "/srv/myvm", "Destination": "/srv/myvm"}]});
-        assert!(dock_needs_recreate(&no_policy), "no policy at all is not on-failure");
+        assert!(dock_needs_recreate(&no_policy, DEFAULT_AGENT_PORT), "no policy at all is not on-failure");
 
         // A missing mount is reported first, whatever the policy.
         let no_mount = serde_json::from_str::<Value>(&dock_inspect_with(false, "unless-stopped")).unwrap();
-        assert_eq!(dock_spec_mismatch(&no_mount), Some("does not mount /srv/myvm"));
+        assert_eq!(dock_spec_mismatch(&no_mount, DEFAULT_AGENT_PORT), Some("does not mount /srv/myvm"));
     }
 
     #[test]
@@ -646,7 +696,7 @@ mod tests {
             ("/containers/myvm-dock/start", vec![http("204 No Content", "")]),
         ]);
         let mut logs = Vec::new();
-        assert_eq!(ensure_dock_with(port, Some(BINARY), false, &mut |p| logs.push(p)).unwrap(), DockStatus::Running);
+        assert_eq!(ensure_dock_with(port, Some(BINARY), false, DEFAULT_AGENT_PORT, &mut |p| logs.push(p)).unwrap(), DockStatus::Running);
         assert!(logs.iter().any(|p| matches!(p, DockerProgress::Log(l) if l.contains("restart policy"))), "{logs:?}");
         let heads: Vec<String> = seen.lock().unwrap().iter().map(|(h, _)| h.lines().next().unwrap().to_owned()).collect();
         assert!(heads.contains(&"DELETE /containers/myvm-dock?force=1 HTTP/1.1".to_owned()), "{heads:?}");
@@ -661,7 +711,7 @@ mod tests {
             ("/containers/myvm-dock/json", vec![http("200 OK", &dock_inspect(true))]),
         ]);
         let mut logs = Vec::new();
-        let status = ensure_dock_with(port, Some(BINARY), false, &mut |p| logs.push(p)).unwrap();
+        let status = ensure_dock_with(port, Some(BINARY), false, DEFAULT_AGENT_PORT, &mut |p| logs.push(p)).unwrap();
         assert_eq!(status, DockStatus::Running);
         assert!(logs.is_empty(), "{logs:?}");
         let heads: Vec<String> = seen.lock().unwrap().iter().map(|(h, _)| h.lines().next().unwrap().to_owned()).collect();
@@ -679,7 +729,7 @@ mod tests {
             ("/containers/myvm-dock/start", vec![http("204 No Content", "")]),
         ]);
         let mut logs = Vec::new();
-        assert_eq!(ensure_dock_with(port, Some(BINARY), false, &mut |p| logs.push(p)).unwrap(), DockStatus::Running);
+        assert_eq!(ensure_dock_with(port, Some(BINARY), false, DEFAULT_AGENT_PORT, &mut |p| logs.push(p)).unwrap(), DockStatus::Running);
         assert!(logs.iter().any(|p| matches!(p, DockerProgress::Log(l) if l.contains("older image"))), "{logs:?}");
         let heads: Vec<String> = seen.lock().unwrap().iter().map(|(h, _)| h.lines().next().unwrap().to_owned()).collect();
         assert!(heads.contains(&"DELETE /containers/myvm-dock?force=1 HTTP/1.1".to_owned()), "{heads:?}");
@@ -697,7 +747,7 @@ mod tests {
             ("/containers/myvm-dock/start", vec![http("204 No Content", "")]),
         ]);
         let mut logs = Vec::new();
-        assert_eq!(ensure_dock_with(port, Some(BINARY), false, &mut |p| logs.push(p)).unwrap(), DockStatus::Running);
+        assert_eq!(ensure_dock_with(port, Some(BINARY), false, DEFAULT_AGENT_PORT, &mut |p| logs.push(p)).unwrap(), DockStatus::Running);
         assert!(logs.iter().any(|p| matches!(p, DockerProgress::Log(l) if l.contains("not running"))), "{logs:?}");
         let heads: Vec<String> = seen.lock().unwrap().iter().map(|(h, _)| h.lines().next().unwrap().to_owned()).collect();
         assert!(heads.contains(&"DELETE /containers/myvm-dock?force=1 HTTP/1.1".to_owned()), "{heads:?}");
@@ -713,7 +763,7 @@ mod tests {
             (leak(format!("/images/{tag}/json")), vec![http("404 Not Found", r#"{"message":"no such image"}"#)]),
             (leak(format!("/images/{base}/json")), vec![http("404 Not Found", r#"{"message":"no such image"}"#)]),
         ]);
-        let err = ensure_dock_with(port, Some(BINARY), true, &mut |_| {}).unwrap_err();
+        let err = ensure_dock_with(port, Some(BINARY), true, DEFAULT_AGENT_PORT, &mut |_| {}).unwrap_err();
         assert!(err.contains(&base), "the error names the input-choice desktop image: {err}");
         let heads: Vec<String> = seen.lock().unwrap().iter().map(|(h, _)| h.lines().next().unwrap().to_owned()).collect();
         assert!(heads.iter().all(|h| !h.starts_with("POST")), "{heads:?}");
@@ -727,7 +777,7 @@ mod tests {
             (leak(format!("/images/{tag}/json")), vec![http("404 Not Found", r#"{"message":"no such image"}"#)]),
             (leak(format!("/images/{base}/json")), vec![http("404 Not Found", r#"{"message":"no such image"}"#)]),
         ]);
-        let err = ensure_dock_with(port, Some(BINARY), false, &mut |_| {}).unwrap_err();
+        let err = ensure_dock_with(port, Some(BINARY), false, DEFAULT_AGENT_PORT, &mut |_| {}).unwrap_err();
         assert!(err.contains("is not built"), "{err}");
         let heads: Vec<String> = seen.lock().unwrap().iter().map(|(h, _)| h.lines().next().unwrap().to_owned()).collect();
         assert!(!heads.iter().any(|h| h.starts_with("POST")), "{heads:?}");
