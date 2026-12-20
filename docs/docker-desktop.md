@@ -1380,3 +1380,24 @@ publisher hot for 30 s, so the guest interrupt rate was read from a detached con
 
 Measured: guest timer interrupts about 105 a second (hidden, desktop and nginx running). Host `myvm.exe` with the window
 hidden 4.5–6.8 % over several 30 s windows (mean about 5.5 %, host noise is large); visible 8.5–9.2 %.
+
+### 22.9 A stale PulseAudio pid file, and what is left of the visible-window cost
+
+**Bug found while measuring:** after the engine restarted, the desktop container came back with its old filesystem,
+including `/run/pulse/pid`. The pid had been reused, so PulseAudio refused to start ("Daemon already running") and the
+sound state stayed unreadable. The dock then retried `pactl get-sink-mute` through an engine `exec` every 5 s, which is
+expensive in the guest and showed up as `exec_create` events once a few seconds. `entry.sh` now removes the pid file
+before starting PulseAudio. Checked live: after `docker restart myvm-desktop`, `pactl` answers (`Mute: no`) and the
+`exec` events stop.
+
+**Clipboard bridge:** it now reads the Windows clipboard only when `GetClipboardSequenceNumber` has moved (it used to
+open the clipboard every 250 ms). With `clipboard_sync` toggled live in `vm.toml` (read every 2 s) on the same running
+engine, the sync cost about 1 point of host CPU before this change. The later A/B runs were done while the PC was at
+65–90 % load and are not usable.
+
+**Where it stands** (host `myvm.exe`, 30 s windows, PC otherwise quiet): hidden 5.0–6.3 %, visible 8.4–9.8 %. Guest
+timer interrupts with the window open: about 117 a second, so the guest itself is quiet. The 3–4 points that the open
+window adds are on the host: the render thread's 16 ms poll and the hypervisor dirty-page queries. Lengthening the poll
+to 50 ms made no difference I could measure, so it stays at 16 ms. A change that wakes the renderer from the display
+device would need a notification when the guest writes to VRAM, and the hypervisor only offers dirty bitmaps, so it
+is not planned.
