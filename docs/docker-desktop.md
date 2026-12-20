@@ -1283,3 +1283,13 @@ Findings, so the next person does not repeat them:
   inside the noise); `rcu_preempt` wakes 20-60 times a second.
 - Next experiment, not done: with a window open, check whether labwc commits frames continuously (`WAYLAND_DEBUG=1` on the
   dock, or `wlr` frame logging), and try `nohz=on`/`rcu_nocbs` on the guest command line.
+
+### 22.3 Installer (2026-12-20)
+
+The MSI did not carry the desktop agent from phase 4a (only `myvm-dock`), so an installed copy would have had no
+clipboard sync, Desktop view or `myvm docker agent`. `wix/main.wxs` and `wix/build-msi.ps1` now ship `myvm-agent` next
+to `myvm.exe` (`find_agent_binary` already looks there), with the same rule as the dock: a release (`-Publish`) refuses to
+build without it, a development build warns. `wix\build-msi.ps1` was run end to end (16.6 MB MSI, validated); an
+administrative extract (`msiexec /a`) shows `myvm.exe`, `myvmw.exe`, `myvm-img.exe`, `myvm-dock` and `myvm-agent` in
+`PFiles64\MyVM`. Installing it was not done (it would replace the working copy). `build-dock.ps1 -Image` and the plain
+`--gui` mode have still not been run end to end.

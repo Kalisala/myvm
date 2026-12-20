@@ -78,6 +78,16 @@
                     KeyPath="yes" />
             </Component>
             <?endif?>
+            <?ifdef HasAgentBinary?>
+            <!-- The desktop agent (Linux), built by scripts\build-agent.ps1. The desktop image build finds it next to myvm.exe. -->
+            <Component Id="AgentExecutable" Guid="*">
+                <File
+                    Id="MyVmAgentBin"
+                    Name="myvm-agent"
+                    Source="$(var.AgentBinary)"
+                    KeyPath="yes" />
+            </Component>
+            <?endif?>
         </ComponentGroup>
 
         <ComponentGroup Id="FirmwareComponents" Directory="OVMFDIR">

@@ -54,6 +54,17 @@ try {
         Write-Warning "'$dockBinary' is missing, so the MSI will not include the Docker manager. Run scripts\build-dock.ps1 first for a complete build."
     }
 
+    # The desktop agent (phase 4a) is built inside the engine by scripts\build-agent.ps1 and goes into the desktop
+    # image. Without it the desktop still works, but the clipboard, the Desktop view and `myvm docker agent` do not.
+    $agentBinary = "apps\myvm\assets\desktop\myvm-agent"
+    $hasAgent = Test-Path $agentBinary
+    if (-not $hasAgent) {
+        if ($Publish) {
+            throw "'$agentBinary' is missing. Run scripts\build-agent.ps1 first: a release ships the desktop agent."
+        }
+        Write-Warning "'$agentBinary' is missing, so the MSI will not include the desktop agent. Run scripts\build-agent.ps1 first for a complete build."
+    }
+
     if ($Build) {
         # Windows PowerShell 5.1 turns native stderr (cargo's progress output) into a terminating
         # error under ErrorActionPreference=Stop, so relax it for this call and check the exit code.
@@ -104,6 +115,10 @@ try {
 
     if ($hasDock) {
         $wixArgs += @("-d", "HasDockBinary=1", "-d", "DockBinary=$dockBinary")
+    }
+
+    if ($hasAgent) {
+        $wixArgs += @("-d", "HasAgentBinary=1", "-d", "AgentBinary=$agentBinary")
     }
 
     Write-Host "Building MSI: $msiPath"
