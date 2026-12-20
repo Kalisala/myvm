@@ -698,6 +698,7 @@ pub fn spec_from_template(t: &AppTemplate, inputs: &BTreeMap<String, String>, ta
         // A browser on the desktop opens links such as http://localhost:8080/ from the dock. Published ports live
         // on the engine VM, so the browser shares its network: "localhost" is then the machine the port is on.
         network_mode: (matches!(t.id, "firefox" | "chromium") && gui_x11.is_some()).then(|| "host".to_owned()),
+        pid_mode: None,
         shm_size: None,
         restart_unless_stopped,
         restart_on_failure: None,
@@ -847,6 +848,7 @@ pub fn custom_spec(image: &str, info: &ImageInfo, taken: &Taken) -> AppLaunch {
         binds_ro: Vec::new(),
         privileged: false,
         network_mode: None,
+        pid_mode: None,
         shm_size: None,
         restart_unless_stopped: true,
         restart_on_failure: None,

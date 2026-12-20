@@ -1216,3 +1216,25 @@ not built (see `docs/phase5-decisions.md`).
 
 **Not verified live yet:** unused-image cleanup window and auto-prune (3a-2), clipboard sync (4b), the stale amber
 Keep note, Chromium and the other browsers' DBus-less Open, the idle-CPU effect of the 10 ms / 16 ms polling changes.
+
+## 23. Phase 5b-2: Windows folders in the engine and containers (not yet live-checked)
+
+Results and the live-check list: `docs/phase5b2-results.md`. The design in short:
+
+- **Config:** `[[docker.shares]]` in `vm.toml` (`name`, `path`, `read_only`, `allow_root`). Names are letters, digits,
+  `-` and `_` (32 at most), unique ignoring case. Paths must be absolute Windows folders that exist; UNC, device, relative
+  and `..` paths are refused, and a drive root needs `allow_root = true`. The checks are in `dockerkit::shares`.
+- **Serving:** the VM process (`myvm boot --docker-shares`, thread `myvm-shares`) starts one `p9::serve` per share on a
+  random loopback port, with a token made for that VM start, held in memory. It reads `vm.toml` every 2 s, so a change
+  applies without a reboot.
+- **Mounting:** a one-shot privileged helper (`alpine:3.25`, `--pid=host --network=host`) enters the engine VM's mount
+  namespace (`nsenter -t 1 -m`) and mounts each share at `/mnt/host/<name>`, from the NAT gateway `10.0.2.2` (which the
+  NAT maps to the host's `127.0.0.1` port for any port, so no port forward is added). The reconcile is idempotent: it
+  reads `/proc/mounts`, keeps what is current, unmounts what is removed or changed, and mounts what is missing. The
+  helper is removed after each run, so the token is not in a container that lives on.
+- **Dock:** the names come from `/srv/myvm/shares.txt`, written by the reconcile (names only, no token) and read by the
+  container editor's bind row ("Windows folder…"), through the dock's existing `/srv/myvm` bind. No recreate is needed.
+- **CLI:** `myvm docker share add <name> <folder> [--ro] [--allow-root]`, `share list` (mounted yes/no from the engine),
+  `share remove <name>`. They edit `vm.toml`; the running VM applies the change within a few seconds.
+- **Security:** the token is per share per VM start. Any process in the engine VM that knows the port and token can read
+  the folder; read-only is enforced by the 9P server as well as the mount flag. See the results doc, section 4.

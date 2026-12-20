@@ -643,6 +643,12 @@ pub fn build_boot_args(entry: &VmEntry, gui: bool) -> Vec<String> {
         args.push("--clipboard-config".to_owned());
         args.push(entry.config_path.display().to_string());
     }
+    // The shared Windows folders (phase 5b-2) are read from the same config, so a `myvm docker share add` takes effect
+    // without a reboot. The thread runs for every engine, so a share added later is picked up too.
+    if def.docker.is_some() {
+        args.push("--docker-shares".to_owned());
+        args.push(entry.config_path.display().to_string());
+    }
     if let Some(docker) = &def.docker
         && docker.auto_publish
     {
@@ -954,6 +960,22 @@ mod tests {
 
         entry.def.docker = None;
         assert_eq!(config_arg(&build_boot_args(&entry, true)), None, "no docker settings, no clipboard sync");
+    }
+
+    #[test]
+    fn boot_args_pass_the_engine_config_to_the_shared_folders_for_every_engine() {
+        use machine::vm_config::{DockerSettings, GuestPreset, VmDefinition};
+        let shares_arg = |args: &[String]| {
+            args.windows(2).find(|w| w[0] == "--docker-shares").map(|w| w[1].clone())
+        };
+        let mut def = VmDefinition::for_preset("docker", GuestPreset::Linux, PathBuf::from("fw"));
+        def.docker = Some(DockerSettings::default());
+        let entry = VmEntry { dir: PathBuf::from("vm"), config_path: PathBuf::from("vm/vm.toml"), def };
+        assert_eq!(shares_arg(&build_boot_args(&entry, false)).as_deref(), Some("vm/vm.toml"), "no shares yet is still served");
+
+        let mut plain = entry.clone();
+        plain.def.docker = None;
+        assert_eq!(shares_arg(&build_boot_args(&plain, false)), None, "an ordinary VM has no shares");
     }
 
     #[test]

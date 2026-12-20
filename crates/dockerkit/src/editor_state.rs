@@ -18,6 +18,7 @@ use crate::edit::{
     self, ContainerForm, FormField, FormProblem, PortRow, ProblemKind, RestartChoice, VolumeKind, VolumeRow,
 };
 use crate::recreate::{self, RecreateError, RecreateOutcome, RecreateStep};
+use crate::shares::DockShare;
 use crate::templates::free_host_port;
 
 /// Label on the desktop container: `"1"` when its X11 socket directory is shared with other containers.
@@ -302,6 +303,8 @@ pub struct EditorState {
     taken_ports: HashSet<u16>,
     other_names: HashSet<String>,
     known_volumes: HashSet<String>,
+    /// The Windows folders the engine has mounted (doc section 23), offered as bind sources on the volumes tab.
+    share_folders: Vec<DockShare>,
     entrypoint_text: String,
     cmd_text: String,
     entrypoint_error: Option<SplitError>,
@@ -341,6 +344,7 @@ impl EditorState {
             taken_ports: HashSet::new(),
             other_names: HashSet::new(),
             known_volumes: HashSet::new(),
+            share_folders: Vec::new(),
             entrypoint_text: String::new(),
             cmd_text: String::new(),
             entrypoint_error: None,
@@ -421,6 +425,16 @@ impl EditorState {
         let mut names: Vec<String> = self.known_volumes.iter().cloned().collect();
         names.sort();
         names
+    }
+
+    /// The Windows folders shared with the engine, for the bind source picker (doc section 23). The dock sets them when
+    /// the editor opens; a window without the share list (the Windows manager) has none.
+    pub fn set_share_folders(&mut self, shares: Vec<DockShare>) {
+        self.share_folders = shares;
+    }
+
+    pub fn share_folders(&self) -> &[DockShare] {
+        &self.share_folders
     }
 
     /// The loss warning for the confirm step. With "keep my changes" on and a commit that is expected to succeed, the
@@ -1612,6 +1626,18 @@ mod tests {
         state.progress(RecreateStep::Creating);
         state.finished(err_run(recreate_error(true)));
         assert_eq!(state.phase(), &Phase::Done(recreate_done()), "a finished editor stays finished");
+    }
+
+    #[test]
+    fn share_folders_are_offered_as_given_and_start_empty() {
+        let mut state = EditorState::new("c1", "web", false);
+        assert!(state.share_folders().is_empty(), "no share list, no suggestions");
+        state.set_share_folders(vec![
+            crate::shares::DockShare { name: "docs".into(), read_only: true },
+            crate::shares::DockShare { name: "media".into(), read_only: false },
+        ]);
+        let guest: Vec<String> = state.share_folders().iter().map(|s| s.guest_path()).collect();
+        assert_eq!(guest, ["/mnt/host/docs", "/mnt/host/media"]);
     }
 
     #[test]
