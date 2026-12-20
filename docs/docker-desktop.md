@@ -1316,3 +1316,29 @@ Measurements swing by several points between runs, so each figure below is one 3
 So with a desktop running the engine costs about 7 % hidden and 9-10 % while its window is open, against the 5 % budget;
 without the desktop it meets the budget. The remaining cost is the desktop's own guest wakeups (labwc, fcitx5, the
 agent, PulseAudio), and a lower figure needs a guest-side look at them one by one.
+
+### 22.6 The dock waits for events (measured)
+
+The dock used to ask the engine for `/_ping` and `/containers/json?all=1` every
+two seconds. Commit `9387ce4` replaces that with a `/events` stream (container
+type) and a 30 s safety poll. The 2 s poll stays only while the engine does not
+answer.
+
+Measured on the live engine (desktop, nginx and dock running, one run each,
+noisy):
+
+| | before | after |
+|---|---|---|
+| guest timer interrupts/s with the dock | 325–345 | 205–242 |
+| guest timer interrupts/s without the dock | about 150 | 179 |
+| dock's share | about 145/s | about 26/s |
+| host `myvm.exe`, display hidden | 6.8–10.5 % | 6.1 % |
+| host `myvm.exe`, display visible | 9.3–14.8 % | 10.4 % |
+
+Live check: `docker stop myvm-nginx` showed in the dock table as "Exited (0) Less
+than a second ago" within the two seconds it took to take the screenshot.
+
+Still above the 5 % budget with the desktop and a visible window. The remaining
+leads are the host-side 2 s publisher poll (`publish.rs`), the 1 s clipboard
+bridge poll while the display is visible, and the render loop of the display
+window itself. None of them is a guest wakeup cost of the dock.
