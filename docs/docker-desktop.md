@@ -1238,3 +1238,33 @@ Results and the live-check list: `docs/phase5b2-results.md`. The design in short
   `share remove <name>`. They edit `vm.toml`; the running VM applies the change within a few seconds.
 - **Security:** the token is per share per VM start. Any process in the engine VM that knows the port and token can read
   the folder; read-only is enforced by the 9P server as well as the mount flag. See the results doc, section 4.
+
+### 22.1 Second live pass (2026-12-20, evening): 3a-2, 4c, 5a, 5b-2
+
+**Verified live:**
+- **Image cleanup (3a-2):** the "Clean up…" window listed four older app images (5.4 GB) and the untagged layers as an
+  off-by-default group; Remove selected → amber confirm → all four removed, summary "Removed 4 images". Auto-prune had
+  already left one `myvm/dock` and one `myvm/desktop` image.
+- **Shared folders (5b-2):** `share add demo <folder>` → mounted within seconds at `/mnt/host/demo`; a container
+  bind-mounting it read the Windows file, wrote a file that appeared in the Windows folder, and `ln -s` was refused
+  ("Operation not permitted"). A `--ro` share refused create and delete ("Read-only file system"). `share remove` unmounted
+  both (no 9p entries left). `nsenter` in `alpine:3.25` and the 9p module names work as assumed.
+- **Copy-in (4c):** `myvm docker copy-in` put a file and a folder into `/srv/myvm/inbox`; a second copy of the same file
+  became `hello (2).txt`.
+- **Desktop popover (4c):** window list (foot, MyVM Docker) and a live thumbnail of the desktop.
+- **Sound (5a):** pactl shows the HDA sink, sink state `RUNNING` while a stream plays, the dock's Sound popover shows
+  Mute and a 100 % slider, Mute toggles `pactl get-sink-mute` yes/no, and an unprivileged container reaches the socket
+  at `/tmp/myvm-desktop/pulse/native`.
+
+**Bugs the live pass found, fixed:**
+1. `/run/myvm/pulse` was owned by root, so PulseAudio (user `pulse`) could not bind its socket; `entry.sh` now chowns it.
+2. `module-alsa-sink` with no device opens ALSA's `default`, which routes back to PulseAudio and fails; it uses
+   `device=plughw:0,0` now.
+3. The dock gave up reading the sound state after 15 tries; it retries every 5 s while no state was read, and shows the
+   failure notice once.
+
+**Not verified here:** clipboard sync (4b): the Windows clipboard is closed to this session ("Access is denied" from
+`clip.exe` and `Set-Clipboard`), so neither direction could be driven; the guest side (`agent clipboard set/get`) works.
+Dropping a file on the display window (4c, winit `DroppedFile`) was not driven (no drop injection); its copy path is the
+verified `copy-in`. Hearing the sound on the speakers; Firefox playing through the socket. Each `docs/phaseXX-results.md`
+has the live-check list for these.
