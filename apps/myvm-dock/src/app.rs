@@ -1,10 +1,4 @@
-        if self.sound_available != Some(true) || self.sound_state.is_some() {
-            return;
-        }
-        if Instant::now() < self.sound_next_read {
-            ctx.request_repaint_after(SOUND_RETRY);
-            return;
-        }//! The dock's window: a top bar (title, engine status, settings and language), the containers table, the images
+//! The dock's window: a top bar (title, engine status, settings and language), the containers table, the images
 //! section and the apps gallery. The table, the gallery and the images are the shared `dockui` UI; this module feeds
 //! them the engine's state and carries out the requests they record.
 //!
