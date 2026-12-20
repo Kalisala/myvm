@@ -76,6 +76,10 @@ if [ -e /dev/snd ]; then
   # A restarted container keeps its filesystem, so the last run's pid file is still there. Another process now has that
   # pid, and PulseAudio refuses to start ("Daemon already running") and the sound state stays unreadable.
   rm -f /run/pulse/pid /var/run/pulse/pid
+  # The virtual HDA codec starts with its output amp muted, and nothing in the image restores a mixer state. Without this the
+  # sink runs and PulseAudio says it plays, but the host gets silence (Windows' own meter for the VM read 1e-9 until the
+  # Master control was switched on, and 1.0 after).
+  amixer -q -c 0 sset Master 100% unmute >>/run/myvm/pulse.log 2>&1 || echo "could not unmute the HDA Master control" >>/run/myvm/pulse.log
   cat > /etc/pulse/myvm.pa <<'PULSE_PA'
 load-module module-alsa-sink device=plughw:0,0
 load-module module-native-protocol-unix socket=/run/myvm/pulse/native auth-anonymous=1

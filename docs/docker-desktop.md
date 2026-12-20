@@ -1451,3 +1451,17 @@ dock's Settings button was drawn within a second in a live check. Measured, wind
 mean 4.9 %), against 5.8–6.2 % before. With the window hidden it is 3.0–3.8 %. Both are now at or under the 5 % budget.
 (An earlier test of the same change, made while the NAT worker was still ticking at 2 ms, showed no gain: the NAT thread's
 cost hid it.)
+
+### 22.13 Sound reaches the host (measured with Windows' own meter)
+
+Until now "sound works" meant that PulseAudio showed the sink running. Reading the Windows audio session of the VM
+process (`IAudioMeterInformation::GetPeakValue` for the `myvm.exe` session, a small C# COM script) while a full-volume
+noise stream played in the desktop container showed a peak of **1e-9: silence**. The virtual HDA codec starts with its
+output amp muted (`Amp-Out vals: [0x80 0x80]` in `/proc/asound/card0/codec#0`, and `Master Playback Switch` off), and
+nothing in the image restores a mixer state.
+
+Fix: the image installs `alsa-utils`, and `entry.sh` runs `amixer -c 0 sset Master 100% unmute` before PulseAudio starts.
+Measured after a fresh engine boot and a rebuilt desktop image: Master `[100%] [on]`, and the VM's Windows audio session
+peak is **1.0** with a full-volume noise stream (0.0018 at 12 % stream volume), 1e-9 when nothing plays. That is evidence
+that samples leave the VM and reach the Windows mixer; whether they are audible depends on the PC's output device and
+volume, which cannot be heard from here.

@@ -2,7 +2,7 @@ FROM alpine:3.25
 RUN apk add --no-cache labwc foot xwayland seatd mesa-dri-gallium mesa-gbm eudev kmod \
     wl-clipboard docker-cli grim wlr-randr lswt font-dejavu \
     xkeyboard-config util-linux mesa-egl \
-    pulseaudio pulseaudio-alsa pulseaudio-utils
+    pulseaudio pulseaudio-alsa pulseaudio-utils alsa-utils
 # The Chinese input add-on (phase 3b): fcitx5 with the chewing engine, its GTK and Qt modules, and the CJK fonts.
 # It is off unless the build passes IME=1 (desktop.rs), and then the image has its own tag.
 ARG IME=0
