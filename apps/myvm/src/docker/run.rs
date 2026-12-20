@@ -44,7 +44,7 @@ fn run_with(opts: &RunOpts) -> Result<(), String> {
     let template = templates::find(&opts.target);
     if template.is_some_and(|t| matches!(t.open, templates::OpenSpec::Desktop { .. })) {
         // A GUI app's image is built on the desktop image, so the desktop must be up before it is looked at.
-        super::prepare_desktop(&settings, api_port, &mut super::print_cli)?;
+        super::prepare_desktop(&settings, entry.def.audio, api_port, &mut super::print_cli)?;
     }
     let mut taken = templates::taken_resources(api_port)?;
     taken.wanted_name = opts.name.clone();

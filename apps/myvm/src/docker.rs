@@ -406,6 +406,16 @@ pub fn start_engine(entry: &VmEntry, progress: &mut dyn FnMut(DockerProgress)) -
     let state = entry.run_state_path();
     let vm_log = ipc::vm_log_path(entry);
 
+    // A boot reads the VM's `audio` from its vm.toml, so the managed setting is written before the boot below (not for an
+    // engine that is already running, which keeps the device it booted with).
+    let booted;
+    let entry = if ipc::query_status(&state).is_some() {
+        entry
+    } else {
+        booted = engine_for_boot(entry, &settings, progress)?;
+        &booted
+    };
+
     let mut child = None;
     if ipc::query_status(&state).is_some() {
         progress(DockerProgress::Info(format!(
@@ -449,7 +459,7 @@ pub fn start_engine(entry: &VmEntry, progress: &mut dyn FnMut(DockerProgress)) -
     progress(DockerProgress::Info(format!("Docker engine ready: server {version} on tcp://127.0.0.1:{port}")));
     if settings.desktop {
         // The engine is up either way; a desktop or a dock that does not start is reported, not fatal.
-        match desktop::ensure_desktop(port, &DesktopSetup::from_settings(&settings), progress) {
+        match desktop::ensure_desktop(port, &DesktopSetup::from_settings(&settings, entry.def.audio), progress) {
             Ok(()) => {
                 if let Err(e) = dock::ensure_dock(port, settings.ime, progress) {
                     progress(DockerProgress::Log(format!("warning: the dock did not start: {e}")));
@@ -459,6 +469,24 @@ pub fn start_engine(entry: &VmEntry, progress: &mut dyn FnMut(DockerProgress)) -
         }
     }
     Ok(version)
+}
+
+/// The engine's entry as the next boot uses it. With the desktop and its sound on, the VM's own `audio` is turned on in
+/// its `vm.toml`, so the boot has the HDA device the desktop's sound needs. The user never edits that file for it. Nothing
+/// else changes, and the entry is returned as it was when no change is needed.
+fn engine_for_boot(
+    entry: &VmEntry,
+    settings: &DockerSettings,
+    progress: &mut dyn FnMut(DockerProgress),
+) -> Result<VmEntry, String> {
+    if !desktop::wants_engine_sound(settings.desktop, settings.audio, entry.def.audio) {
+        return Ok(entry.clone());
+    }
+    let mut def = entry.def.clone();
+    def.audio = true;
+    def.save(&entry.config_path).map_err(|e| format!("write {}: {e}", entry.config_path.display()))?;
+    progress(DockerProgress::Log("turned on the engine's audio in vm.toml, so the desktop can play sound".to_owned()));
+    Ok(VmEntry { def, ..entry.clone() })
 }
 
 /// Boot arguments that the engine VM needs for its desktop. With the desktop on, the VM starts with
@@ -636,7 +664,7 @@ fn run_desktop(opts: &DesktopOpts) -> Result<(), String> {
             set_desktop(&entry, true)?;
             println!("desktop: on for '{}'", entry.def.name);
             if answering {
-                desktop::ensure_desktop(port, &DesktopSetup::from_settings(&settings), &mut print_cli)?;
+                desktop::ensure_desktop(port, &DesktopSetup::from_settings(&settings, entry.def.audio), &mut print_cli)?;
                 println!("desktop: ready");
                 match dock::ensure_dock(port, settings.ime, &mut print_cli) {
                     Ok(status) => println!("dock: {status}"),
@@ -646,6 +674,10 @@ fn run_desktop(opts: &DesktopOpts) -> Result<(), String> {
                 println!("desktop: it starts with the engine (myvm docker start)");
             }
             if let Some(hint) = desktop::ram_hint(entry.def.ram_mib, true, &entry.config_path.display().to_string()) {
+                println!("{hint}");
+            }
+            let config = entry.config_path.display().to_string();
+            if let Some(hint) = desktop::sound_restart_hint(true, settings.audio, entry.def.audio, &config) {
                 println!("{hint}");
             }
             println!(
@@ -668,6 +700,7 @@ fn run_desktop(opts: &DesktopOpts) -> Result<(), String> {
             println!("desktop setting: {}, X11 for containers: {}", on_off(settings.desktop), on_off(settings.desktop_x11));
             let layout = keyboard::resolve_layout(&settings.xkb_layout, keyboard::host_langid);
             println!("keyboard: {} (in use: {layout}), Chinese input: {}", settings.xkb_layout, on_off(settings.ime));
+            println!("sound: {} (the engine's VM audio: {})", on_off(settings.audio), on_off(entry.def.audio));
             if !running {
                 println!("desktop: engine stopped");
                 println!("dock: engine stopped");
@@ -718,13 +751,14 @@ pub fn open_desktop(entry: &VmEntry, progress: &mut dyn FnMut(DockerProgress)) -
 /// off the UI thread.
 pub(crate) fn prepare_desktop(
     settings: &DockerSettings,
+    vm_audio: bool,
     api_port: u16,
     progress: &mut dyn FnMut(DockerProgress),
 ) -> Result<(), String> {
     if !settings.desktop {
         return Err("The desktop is off. Turn it on in the Docker panel.".to_owned());
     }
-    desktop::ensure_desktop(api_port, &DesktopSetup::from_settings(settings), progress)?;
+    desktop::ensure_desktop(api_port, &DesktopSetup::from_settings(settings, vm_audio), progress)?;
     // An app runs without the dock, so a dock that does not start is reported, not fatal.
     if let Err(e) = dock::ensure_dock(api_port, settings.ime, progress) {
         progress(DockerProgress::Log(format!("warning: the dock did not start: {e}")));
@@ -737,7 +771,7 @@ pub(crate) fn prepare_desktop(
 pub(crate) fn host_prepare_desktop(api_port: u16) -> Result<(), String> {
     let entry = load_entry(DEFAULT_VM_NAME)?;
     let settings = docker_settings(&entry)?;
-    prepare_desktop(&settings, api_port, &mut |_| {})
+    prepare_desktop(&settings, entry.def.audio, api_port, &mut |_| {})
 }
 
 /// Show the desktop window of the default engine. A failure is ignored: the app is running either way.
@@ -796,6 +830,12 @@ pub(crate) fn set_desktop_layout(entry: &VmEntry, layout: &str) -> Result<(), St
 /// time it starts (`ensure_desktop` builds the other image).
 pub(crate) fn set_desktop_ime(entry: &VmEntry, on: bool) -> Result<(), String> {
     save_docker_settings(entry, |settings| settings.ime = on)
+}
+
+/// Save the desktop's sound setting. The desktop gets the sound device at its next start when the engine's VM has
+/// audio; the engine's next boot turns the VM's audio on when the desktop is on (see `engine_for_boot`).
+pub(crate) fn set_desktop_audio(entry: &VmEntry, on: bool) -> Result<(), String> {
+    save_docker_settings(entry, |settings| settings.audio = on)
 }
 
 /// Save which terminal the manager's Terminal buttons open (`console` or `foot`).

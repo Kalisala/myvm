@@ -114,6 +114,11 @@ pub struct DockerSettings {
     /// Install the Chinese input add-on (fcitx5 with chewing) in the desktop image. It adds about 150 MB.
     #[serde(default)]
     pub ime: bool,
+    /// Sound for the desktop: its containers play through the Windows speakers (doc section 5a). It needs the engine VM's
+    /// HDA audio device, which the host turns on in the VM's `audio` setting when the desktop is on and this is on; the
+    /// change takes effect at the engine's next start.
+    #[serde(default = "default_true")]
+    pub audio: bool,
     /// The terminal the manager's Terminal buttons open: `console` (the Windows console) or `foot` (a
     /// terminal on the desktop, when the desktop is on).
     #[serde(default = "default_terminal")]
@@ -159,6 +164,7 @@ impl Default for DockerSettings {
             xkb_layout: default_xkb_layout(),
             xkb_variant: String::new(),
             ime: false,
+            audio: true,
             terminal: default_terminal(),
             agent_port: default_agent_port(),
         }
@@ -599,6 +605,10 @@ mod tests {
         assert!(settings.ime);
         assert_eq!(settings.terminal, "foot");
         assert_eq!(DockerSettings::default().xkb_layout, "auto");
+        // Sound is on by default, and an old [docker] table without the key gets that default.
+        assert!(DockerSettings::default().audio);
+        let old: DockerSettings = toml::from_str("desktop = true\n").expect("an old [docker] table parses");
+        assert!(old.audio, "a table from before the key gets the default");
 
         // Saving and loading keeps the table, and a VM without it still writes no [docker].
         let tmp = std::env::temp_dir().join(format!("myvm-docker-cfg-{}", std::process::id()));
@@ -613,6 +623,7 @@ mod tests {
             xkb_layout: "gb".to_owned(),
             xkb_variant: String::new(),
             ime: true,
+            audio: false,
             terminal: "foot".to_owned(),
             agent_port: 0,
         });

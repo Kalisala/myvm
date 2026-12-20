@@ -30,7 +30,7 @@ use dockerkit::terminal::{DESKTOP_CONTAINER, DESKTOP_RUN_DIR};
 // The access recipe of a GUI container lives in dockerkit, where the GUI app runner needs it. These
 // re-exports keep the old paths.
 pub use dockerkit::desktop_access::{RUN_VOLUME, X11_VOLUME, desktop_access};
-use dockerkit::desktop_access::{LABEL_DESKTOP, LABEL_DESKTOP_IME, X11_DIR};
+use dockerkit::desktop_access::{LABEL_DESKTOP, LABEL_DESKTOP_AUDIO, LABEL_DESKTOP_IME, X11_DIR};
 
 /// Repository of the desktop image. The tag is a short hash of the assets and the input choice.
 const DESKTOP_REPO: &str = "myvm/desktop";
@@ -38,6 +38,8 @@ const DESKTOP_REPO: &str = "myvm/desktop";
 const LABEL_X11: &str = "io.myvm.desktop.x11";
 /// Label on the desktop container recording its keyboard: the layout, and `/` and the variant when there is one.
 const LABEL_KEYBOARD: &str = "io.myvm.desktop.keyboard";
+/// The sound device the desktop container gets when the engine has sound (phase 5a). Its PulseAudio server needs it.
+const SOUND_DEVICE: &str = "/dev/snd";
 
 const WAYLAND_READY: &str = "/run/myvm/wl/ready";
 const ENTRY_LOG: &str = "/run/myvm/entry.log";
@@ -89,24 +91,46 @@ pub struct DesktopSetup {
     pub variant: String,
     /// Whether the Chinese input add-on (fcitx5) is in the image.
     pub ime: bool,
+    /// Whether the desktop container gets the sound device and runs the sound server (phase 5a). It is the desktop's
+    /// sound setting and the engine VM's audio device together: the device exists only when the VM has it.
+    pub audio: bool,
 }
 
 impl DesktopSetup {
-    /// The setup for `settings`, with the keyboard resolved against the Windows keyboard.
-    pub fn from_settings(settings: &DockerSettings) -> Self {
-        Self::with_host_langid(settings, keyboard::host_langid)
+    /// The setup for `settings`, with the keyboard resolved against the Windows keyboard. `vm_audio` is the engine
+    /// VM's `audio` setting from its `vm.toml`, which is what the next boot uses.
+    pub fn from_settings(settings: &DockerSettings, vm_audio: bool) -> Self {
+        Self::with_host_langid(settings, vm_audio, keyboard::host_langid)
     }
 
     /// [`DesktopSetup::from_settings`] with the Windows keyboard's LANGID passed in, so the resolution is tested
     /// without Windows. `host_langid` is called only when the layout setting is `auto`.
-    pub fn with_host_langid(settings: &DockerSettings, host_langid: impl FnOnce() -> u16) -> Self {
+    pub fn with_host_langid(settings: &DockerSettings, vm_audio: bool, host_langid: impl FnOnce() -> u16) -> Self {
         Self {
             x11: settings.desktop_x11,
             layout: keyboard::resolve_layout(&settings.xkb_layout, host_langid),
             variant: settings.xkb_variant.trim().to_owned(),
             ime: settings.ime,
+            audio: settings.audio && vm_audio,
         }
     }
+}
+
+/// Whether the engine VM must boot with its audio device so the desktop can have sound: the desktop is on, the sound
+/// setting is on, and the VM's own `audio` is still off. `start_engine` then writes `audio = true` before the boot.
+pub fn wants_engine_sound(desktop: bool, sound: bool, vm_audio: bool) -> bool {
+    desktop && sound && !vm_audio
+}
+
+/// The engine's audio as the desktop will see it, for the CLI and the card: the VM boots with `audio` in its
+/// `vm.toml`, so a change to that takes effect at the next start. `None` when nothing is waiting for a restart.
+pub fn sound_restart_hint(desktop: bool, sound: bool, vm_audio: bool, config: &str) -> Option<String> {
+    wants_engine_sound(desktop, sound, vm_audio).then(|| {
+        format!(
+            "Sound for the desktop starts with the engine's next start, which turns on its audio in {config}: \
+             run myvm docker stop, then myvm docker start."
+        )
+    })
 }
 
 /// The keyboard label of a container: `layout`, or `layout/variant`.
@@ -221,18 +245,21 @@ pub fn desktop_env(setup: &DesktopSetup) -> Vec<String> {
 
 /// The spec of the desktop container: privileged, on the host network, with the VM's kernel modules
 /// read-only and the runtime volume. `setup.x11` decides whether the X11 socket directory is a shared volume,
-/// so other containers can reach Xwayland. The desktop's own Xwayland runs either way.
+/// so other containers can reach Xwayland. The desktop's own Xwayland runs either way. `setup.audio` passes the sound
+/// device in, and the desktop's entrypoint starts PulseAudio only when it finds the device.
 pub fn desktop_spec(setup: &DesktopSetup) -> ContainerSpec {
     let mut volumes = vec![(RUN_VOLUME.to_owned(), DESKTOP_RUN_DIR.to_owned())];
     if setup.x11 {
         volumes.push((X11_VOLUME.to_owned(), X11_DIR.to_owned()));
     }
+    let devices = if setup.audio { vec![SOUND_DEVICE.to_owned()] } else { Vec::new() };
     ContainerSpec {
         name: DESKTOP_CONTAINER.to_owned(),
         image: desktop_image_tag(setup.ime),
         env: desktop_env(setup),
         volumes,
         binds_ro: vec![("/lib/modules".to_owned(), "/lib/modules".to_owned())],
+        devices,
         privileged: true,
         network_mode: Some("host".to_owned()),
         restart_unless_stopped: true,
@@ -241,6 +268,7 @@ pub fn desktop_spec(setup: &DesktopSetup) -> ContainerSpec {
             (LABEL_X11.to_owned(), u8::from(setup.x11).to_string()),
             (LABEL_KEYBOARD.to_owned(), keyboard_label(&setup.layout, &setup.variant)),
             (LABEL_DESKTOP_IME.to_owned(), u8::from(setup.ime).to_string()),
+            (LABEL_DESKTOP_AUDIO.to_owned(), u8::from(setup.audio).to_string()),
         ]),
         ..Default::default()
     }
@@ -342,7 +370,7 @@ pub fn ensure_desktop(port: u16, setup: &DesktopSetup, progress: &mut dyn FnMut(
                 api::container_action(port, DESKTOP_CONTAINER, ContainerAction::Remove)?;
             }
             progress(DockerProgress::Info("creating and starting the desktop container…".to_owned()));
-            api::create_container(port, &desktop_spec(setup))?;
+            api::create_container(port, &desktop_spec(setup)).map_err(|e| sound_device_error(setup, e))?;
             api::container_action(port, DESKTOP_CONTAINER, ContainerAction::Start)?;
         }
     }
@@ -381,9 +409,24 @@ pub fn ensure_desktop(port: u16, setup: &DesktopSetup, progress: &mut dyn FnMut(
 fn is_stale(c: &ContainerSummary, tag: &str, setup: &DesktopSetup) -> bool {
     let x11 = u8::from(setup.x11).to_string();
     let keyboard = keyboard_label(&setup.layout, &setup.variant);
+    let audio = u8::from(setup.audio).to_string();
     c.image != tag
         || c.labels.get(LABEL_X11) != Some(&x11)
         || c.labels.get(LABEL_KEYBOARD) != Some(&keyboard)
+        || c.labels.get(LABEL_DESKTOP_AUDIO) != Some(&audio)
+}
+
+/// The error for a desktop that could not be created with the sound device. The engine has the device only when
+/// its VM booted with audio, so the fix is a restart of the engine, which the message says.
+fn sound_device_error(setup: &DesktopSetup, error: String) -> String {
+    if setup.audio && error.contains(SOUND_DEVICE) {
+        format!(
+            "the engine has no sound device ({SOUND_DEVICE}): it booted without audio. Restart the engine once \
+             (myvm docker stop, then myvm docker start) so it boots with it. ({error})"
+        )
+    } else {
+        error
+    }
 }
 
 /// Stop the desktop container if it runs. Its image and volumes stay.
@@ -469,13 +512,13 @@ mod tests {
 
     /// The desktop as the defaults make it: US keyboard, X11 on or off as the test says, no input method.
     fn setup(x11: bool) -> DesktopSetup {
-        DesktopSetup { x11, layout: "us".to_owned(), variant: String::new(), ime: false }
+        DesktopSetup { x11, layout: "us".to_owned(), variant: String::new(), ime: false, audio: false }
     }
 
     /// The JSON labels a running desktop of [`setup`] carries, as the engine reports them.
     fn desktop_labels(x11: bool) -> String {
         format!(
-            r#"{{"io.myvm.desktop.x11":"{}","io.myvm.desktop.keyboard":"us"}}"#,
+            r#"{{"io.myvm.desktop.x11":"{}","io.myvm.desktop.keyboard":"us","io.myvm.desktop.audio":"0"}}"#,
             u8::from(x11)
         )
     }
@@ -656,14 +699,14 @@ mod tests {
     #[test]
     fn the_desktop_setup_resolves_auto_against_the_host_keyboard() {
         let settings = DockerSettings { xkb_layout: "auto".into(), desktop_x11: false, ..DockerSettings::default() };
-        let setup = DesktopSetup::with_host_langid(&settings, || 0x0404);
+        let setup = DesktopSetup::with_host_langid(&settings, false, || 0x0404);
         assert_eq!(setup.layout, "tw", "a Taiwanese keyboard gives tw");
         assert!(!setup.x11);
         assert!(!setup.ime);
         assert_eq!(setup.variant, "");
 
         let fixed = DockerSettings { xkb_layout: "fr".into(), xkb_variant: " oss ".into(), ime: true, ..Default::default() };
-        let setup = DesktopSetup::with_host_langid(&fixed, || panic!("an explicit layout does not read the keyboard"));
+        let setup = DesktopSetup::with_host_langid(&fixed, true, || panic!("an explicit layout does not read the keyboard"));
         assert_eq!(setup.layout, "fr");
         assert_eq!(setup.variant, "oss", "the variant is trimmed");
         assert!(setup.ime);
@@ -701,16 +744,68 @@ mod tests {
             }))
             .unwrap()
         };
-        let good = [(LABEL_X11, "1"), (LABEL_KEYBOARD, "us")];
+        let good = [(LABEL_X11, "1"), (LABEL_KEYBOARD, "us"), (LABEL_DESKTOP_AUDIO, "0")];
         let want = setup(true);
         assert!(!is_stale(&container(&tag, &good), &tag, &want));
         assert!(is_stale(&container("myvm/desktop:000000000000", &good), &tag, &want), "older image");
-        assert!(is_stale(&container(&tag, &[(LABEL_X11, "0"), (LABEL_KEYBOARD, "us")]), &tag, &want), "x11");
-        assert!(is_stale(&container(&tag, &[(LABEL_X11, "1"), (LABEL_KEYBOARD, "de")]), &tag, &want), "keyboard");
+        let x11_off = [(LABEL_X11, "0"), (LABEL_KEYBOARD, "us"), (LABEL_DESKTOP_AUDIO, "0")];
+        assert!(is_stale(&container(&tag, &x11_off), &tag, &want), "x11");
+        assert!(is_stale(&container(&tag, &[(LABEL_X11, "1"), (LABEL_KEYBOARD, "de"), (LABEL_DESKTOP_AUDIO, "0")]), &tag, &want), "keyboard");
         assert!(is_stale(&container(&tag, &[(LABEL_X11, "1")]), &tag, &want), "a container from before the keyboard label");
+        assert!(
+            is_stale(&container(&tag, &[(LABEL_X11, "1"), (LABEL_KEYBOARD, "us")]), &tag, &want),
+            "a container from before the sound label"
+        );
+        let with_sound = DesktopSetup { audio: true, ..setup(true) };
+        assert!(is_stale(&container(&tag, &good), &tag, &with_sound), "sound is turned on: the device must be added");
 
         let german = DesktopSetup { layout: "de".into(), variant: "nodeadkeys".into(), ..setup(true) };
-        assert!(is_stale(&container(&tag, &[(LABEL_X11, "1"), (LABEL_KEYBOARD, "de")]), &tag, &german), "a variant is part of the keyboard");
+        assert!(
+            is_stale(&container(&tag, &[(LABEL_X11, "1"), (LABEL_KEYBOARD, "de"), (LABEL_DESKTOP_AUDIO, "0")]), &tag, &german),
+            "a variant is part of the keyboard"
+        );
+    }
+
+    #[test]
+    fn the_sound_device_is_passed_only_when_the_setup_wants_sound() {
+        let silent = desktop_spec(&setup(false));
+        assert!(silent.devices.is_empty(), "no sound, no device");
+        assert_eq!(silent.labels.get(LABEL_DESKTOP_AUDIO).map(String::as_str), Some("0"));
+        let loud = desktop_spec(&DesktopSetup { audio: true, ..setup(false) });
+        assert_eq!(loud.devices, vec!["/dev/snd".to_owned()]);
+        assert_eq!(loud.labels.get(LABEL_DESKTOP_AUDIO).map(String::as_str), Some("1"));
+        let body = api::create_body(&loud);
+        assert_eq!(body["HostConfig"]["Devices"][0]["PathOnHost"], "/dev/snd");
+        assert_eq!(body["HostConfig"]["Devices"][0]["CgroupPermissions"], "rwm");
+        assert!(api::create_body(&silent)["HostConfig"].get("Devices").is_none());
+    }
+
+    #[test]
+    fn sound_follows_the_desktop_setting_and_the_vm_audio_device() {
+        let on = DockerSettings { desktop: true, audio: true, ..DockerSettings::default() };
+        let setup_on_vm = DesktopSetup::with_host_langid(&on, true, || 0x0409);
+        assert!(setup_on_vm.audio, "sound on and the VM has the device");
+        assert!(!DesktopSetup::with_host_langid(&on, false, || 0x0409).audio, "the VM has no device yet");
+        let muted = DockerSettings { audio: false, ..on.clone() };
+        assert!(!DesktopSetup::with_host_langid(&muted, true, || 0x0409).audio, "sound off in the settings");
+
+        assert!(wants_engine_sound(true, true, false), "desktop and sound on, VM without audio: write it");
+        assert!(!wants_engine_sound(true, true, true), "already on");
+        assert!(!wants_engine_sound(false, true, false), "no desktop, no change to the VM");
+        assert!(!wants_engine_sound(true, false, false), "sound off, no change to the VM");
+        let hint = sound_restart_hint(true, true, false, "vm.toml").expect("a hint while the VM has no audio");
+        assert!(hint.contains("vm.toml") && hint.contains("myvm docker stop"));
+        assert_eq!(sound_restart_hint(true, true, true, "vm.toml"), None, "nothing waits for a restart");
+    }
+
+    #[test]
+    fn a_missing_sound_device_says_to_restart_the_engine() {
+        let with_sound = DesktopSetup { audio: true, ..setup(false) };
+        let msg = sound_device_error(&with_sound, "no such file or directory: /dev/snd".to_owned());
+        assert!(msg.contains("Restart the engine") && msg.contains("/dev/snd"), "{msg}");
+        let other = sound_device_error(&with_sound, "port is in use".to_owned());
+        assert_eq!(other, "port is in use", "other errors pass through");
+        assert_eq!(sound_device_error(&setup(false), "/dev/snd".to_owned()), "/dev/snd", "no sound, no sound error");
     }
 
     #[test]

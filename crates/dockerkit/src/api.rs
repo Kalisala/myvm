@@ -1220,6 +1220,9 @@ pub struct ContainerSpec {
     pub binds: Vec<(String, String)>,
     /// Read-only bind mounts, as `(path on the engine's filesystem, container path)`.
     pub binds_ro: Vec<(String, String)>,
+    /// Host device paths passed into the container, such as `/dev/snd`. Each is mounted at the same path with
+    /// read, write and mknod permission (`--device`).
+    pub devices: Vec<String>,
     /// Run with full privileges (`--privileged`), as the desktop container needs.
     pub privileged: bool,
     /// Network mode, such as `host`. `None` keeps the engine's default bridge network.
@@ -1282,6 +1285,14 @@ pub fn create_body(spec: &ContainerSpec) -> serde_json::Value {
     if !spec.binds_ro.is_empty() {
         let ro: Vec<String> = spec.binds_ro.iter().map(|(source, target)| format!("{source}:{target}:ro")).collect();
         host_config["Binds"] = json!(ro);
+    }
+    if !spec.devices.is_empty() {
+        let devices: Vec<serde_json::Value> = spec
+            .devices
+            .iter()
+            .map(|path| json!({"PathOnHost": path, "PathInContainer": path, "CgroupPermissions": "rwm"}))
+            .collect();
+        host_config["Devices"] = json!(devices);
     }
     if spec.privileged {
         host_config["Privileged"] = json!(true);
@@ -3015,6 +3026,17 @@ pub mod tests {
         assert_eq!(json["HostConfig"]["RestartPolicy"]["Name"], "unless-stopped");
         assert_eq!(json["Labels"]["io.myvm.app"], "nginx");
         assert!(json.get("Cmd").is_none(), "no Cmd unless the spec sets one");
+    }
+
+    #[test]
+    fn devices_are_passed_read_write_and_mknod_only_when_listed() {
+        let with = ContainerSpec { name: "d".into(), image: "x".into(), devices: vec!["/dev/snd".into()], ..Default::default() };
+        assert_eq!(
+            create_body(&with)["HostConfig"]["Devices"],
+            serde_json::json!([{"PathOnHost": "/dev/snd", "PathInContainer": "/dev/snd", "CgroupPermissions": "rwm"}])
+        );
+        let without = ContainerSpec { name: "d".into(), image: "x".into(), ..Default::default() };
+        assert!(create_body(&without)["HostConfig"].get("Devices").is_none(), "no devices key without devices");
     }
 
     #[test]
