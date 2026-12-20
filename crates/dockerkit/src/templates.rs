@@ -695,7 +695,9 @@ pub fn spec_from_template(t: &AppTemplate, inputs: &BTreeMap<String, String>, ta
         binds: t.binds.iter().map(|(host, target)| ((*host).to_owned(), (*target).to_owned())).collect(),
         binds_ro: Vec::new(),
         privileged: false,
-        network_mode: None,
+        // A browser on the desktop opens links such as http://localhost:8080/ from the dock. Published ports live
+        // on the engine VM, so the browser shares its network: "localhost" is then the machine the port is on.
+        network_mode: (matches!(t.id, "firefox" | "chromium") && gui_x11.is_some()).then(|| "host".to_owned()),
         shm_size: None,
         restart_unless_stopped,
         restart_on_failure: None,
@@ -1104,6 +1106,21 @@ mod tests {
         connection_hint: None,
         gui: Some(GuiSpec { packages: &["firefox", "font-dejavu"], x11: false }),
     };
+
+    #[test]
+    fn the_browsers_share_the_engine_network_and_firefox_gets_a_dbus_for_open_link() {
+        let taken = Taken { desktop_image: Some("myvm/desktop:abc123def456".to_owned()), ..Default::default() };
+        for id in ["firefox", "chromium"] {
+            let template = CATALOGUE.iter().find(|t| t.id == id).unwrap();
+            let launch = spec_from_template(template, &BTreeMap::new(), &taken);
+            assert_eq!(launch.container.network_mode.as_deref(), Some("host"), "{id}");
+        }
+        let firefox = CATALOGUE.iter().find(|t| t.id == "firefox").unwrap();
+        let launch = spec_from_template(firefox, &BTreeMap::new(), &taken);
+        assert!(launch.container.env.iter().any(|e| e == "MOZ_DBUS_REMOTE=1"));
+        assert!(launch.container.env.iter().any(|e| e.starts_with("DBUS_SESSION_BUS_ADDRESS=")));
+        assert_eq!(launch.container.cmd.as_ref().unwrap()[0], "sh");
+    }
 
     #[test]
     fn a_gui_template_is_built_on_the_desktop_image_with_the_desktop_access() {
