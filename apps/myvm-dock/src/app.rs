@@ -39,8 +39,14 @@ use crate::desktop_read::{self, Outcome};
 use crate::logic::{self, Action, Config, EngineState, Snapshot};
 use crate::sound::{self, SoundEvent};
 
-/// How often the poller reads the engine.
+/// How often the poller reads the engine while it does not answer.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How often the poller reads the engine while it answers. Container events wake it sooner; this only catches a missed one.
+const SAFETY_POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// How long the event watcher waits after an event for more of them before it wakes the poller.
+const EVENT_SETTLE: Duration = Duration::from_millis(300);
+/// How long the event watcher waits before it connects again.
+const EVENT_RECONNECT: Duration = Duration::from_secs(2);
 /// How often the dock tries to read the desktop's sound again while no read has worked.
 const SOUND_RETRY: Duration = Duration::from_secs(5);
 
@@ -125,6 +131,7 @@ impl DockApp {
         let shared: Shared = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
         let (wake, wake_rx) = mpsc::channel();
         spawn_poller(ctx.clone(), config.port, Arc::clone(&shared), wake_rx);
+        spawn_event_watcher(config.port, wake.clone());
         let (settings, read_problem) = load_settings(&settings_path);
         let locale = logic::start_locale(settings.language.as_deref(), config.locale);
         theme::apply(&ctx, theme::Theme::from(settings.theme));
@@ -606,7 +613,11 @@ fn spawn_poller(ctx: egui::Context, port: u16, shared: Shared, wake: mpsc::Recei
                 current = fresh;
                 ctx.request_repaint();
             }
-            match wake.recv_timeout(POLL_INTERVAL) {
+            // While the engine answers, its container events wake this thread, so a slow check is only a safety net.
+            // While it does not, look again soon to notice that it is back. Every look at the engine wakes its
+            // processes several times, which is a real cost on a VM with a few percent of a core to spare.
+            let interval = if current.reachable { SAFETY_POLL_INTERVAL } else { POLL_INTERVAL };
+            match wake.recv_timeout(interval) {
                 Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
@@ -614,6 +625,28 @@ fn spawn_poller(ctx: egui::Context, port: u16, shared: Shared, wake: mpsc::Recei
     });
     if let Err(e) = spawned {
         eprintln!("myvm-dock: cannot start the engine poller: {e}");
+    }
+}
+
+/// Watch the engine's container events and wake the poller after each burst of them. When the connection ends (the engine
+/// stopped or restarted) it wakes the poller too, so the loss shows at once, and connects again after a pause. It stops
+/// when the poller is gone.
+fn spawn_event_watcher(port: u16, wake: mpsc::Sender<()>) {
+    let spawned = thread::Builder::new().name("myvm-dock-events".into()).spawn(move || {
+        loop {
+            let mut poller_gone = false;
+            let _ = api::watch_container_events(port, EVENT_SETTLE, &mut || {
+                poller_gone = wake.send(()).is_err();
+                !poller_gone
+            });
+            if poller_gone || wake.send(()).is_err() {
+                return;
+            }
+            thread::sleep(EVENT_RECONNECT);
+        }
+    });
+    if let Err(e) = spawned {
+        eprintln!("myvm-dock: cannot start the engine event watcher: {e}");
     }
 }
 

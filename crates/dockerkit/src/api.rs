@@ -166,6 +166,78 @@ pub fn ping(port: u16) -> bool {
     get(port, "/_ping", PING_TIMEOUT).is_ok_and(|r| r.status == 200)
 }
 
+/// The container events the dock waits for: a container made, started, stopped, changed, renamed or removed. The
+/// filter keeps image, volume and network events out, so a build or a pull does not wake the dock.
+const CONTAINER_EVENTS_PATH: &str = "/events?filters=%7B%22type%22%3A%5B%22container%22%5D%7D";
+
+/// Wait for container events from `GET /events`, and call `on_event` once for each burst of them. The engine keeps the
+/// connection open and writes only when something happens, so a caller that waits here costs the engine nothing while
+/// idle, where asking for the container list every two seconds wakes the engine's processes each time. A burst is the
+/// events that arrive within `settle` of each other: `on_event` runs after the quiet, so one `docker compose up` makes
+/// one call. The function returns when the connection ends or fails (the engine stopped or restarted), when `on_event`
+/// returns `false`, and the caller decides when to connect again.
+pub fn watch_container_events(
+    port: u16,
+    settle: Duration,
+    on_event: &mut dyn FnMut() -> bool,
+) -> io::Result<()> {
+    let mut stream = TcpStream::connect_timeout(&local_addr(port), REQUEST_TIMEOUT)?;
+    stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+    let request = format!(
+        "GET {CONTAINER_EVENTS_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: myvm\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes())?;
+    let mut chunk = [0u8; 4096];
+    let mut head: Vec<u8> = Vec::new();
+    let mut headers_done = false;
+    let mut pending = false;
+    loop {
+        // With nothing pending, wait without a limit. After an event, wait one `settle` for more, then report.
+        stream.set_read_timeout(if pending { Some(settle) } else { None })?;
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                if pending {
+                    on_event();
+                }
+                return Ok(());
+            }
+            Ok(n) => {
+                if !headers_done {
+                    head.extend_from_slice(&chunk[..n]);
+                    let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        if head.len() > MAX_RESPONSE_BYTES {
+                            return Err(invalid("HTTP response is too large"));
+                        }
+                        continue;
+                    };
+                    let status_line = String::from_utf8_lossy(&head[..head.iter().position(|&b| b == b'\r').unwrap_or(0)])
+                        .into_owned();
+                    if !status_line.contains(" 200") {
+                        return Err(invalid(format!("GET /events: {status_line}")));
+                    }
+                    headers_done = true;
+                    // Bytes after the headers are already an event (the engine writes nothing until one happens).
+                    if head.len() > end + 4 {
+                        pending = true;
+                    }
+                    head = Vec::new();
+                } else {
+                    pending = true;
+                }
+            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                if pending {
+                    pending = false;
+                    if !on_event() {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// The engine's `Version` string from `GET /version`.
 pub fn version(port: u16) -> Result<String, String> {
     let resp = get(port, "/version", REQUEST_TIMEOUT).map_err(|e| format!("GET /version: {e}"))?;
@@ -2538,6 +2610,56 @@ pub mod tests {
     use std::sync::{Arc, Mutex};
 
     const JSON: &str = r#"[{"Id":"abc","Ports":[{"PrivatePort":80,"PublicPort":8080,"Type":"tcp"}]}]"#;
+
+    #[test]
+    fn container_events_report_one_call_per_burst_and_end_with_the_connection() {
+        use std::io::{Read, Write};
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let n = stream.read(&mut request).unwrap();
+            let text = String::from_utf8_lossy(&request[..n]).into_owned();
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+            // Nothing until something happens, then two events close together, a pause, and one more.
+            thread::sleep(Duration::from_millis(100));
+            stream.write_all(b"1a\r\n{\"Type\":\"container\"}\n\r\n").unwrap();
+            stream.write_all(b"1a\r\n{\"Type\":\"container\"}\n\r\n").unwrap();
+            thread::sleep(Duration::from_millis(400));
+            stream.write_all(b"1a\r\n{\"Type\":\"container\"}\n\r\n").unwrap();
+            thread::sleep(Duration::from_millis(300));
+            text
+        });
+        let mut calls = 0;
+        watch_container_events(port, Duration::from_millis(150), &mut || {
+            calls += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(calls, 2, "two bursts make two calls");
+        let request = server.join().unwrap();
+        assert!(request.starts_with("GET /events?filters="), "{request}");
+        assert!(request.contains("container"), "only container events are asked for");
+    }
+
+    #[test]
+    fn container_events_refused_by_the_engine_are_an_error() {
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 512];
+            let _ = stream.read(&mut request);
+            stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        let error = watch_container_events(port, Duration::from_millis(50), &mut || true).unwrap_err();
+        assert!(error.to_string().contains("500"), "{error}");
+        server.join().unwrap();
+    }
 
     #[test]
     fn content_length_body_is_taken_exactly() {
