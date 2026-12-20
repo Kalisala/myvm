@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use dockerkit::api::{ContainerAction, ContainerSummary};
 use dockerkit::common::DEFAULT_API_PORT;
-use dockerkit::ui_state::OpenAction;
+use dockerkit::ui_state::{OpenAction, status_without_uptime};
 use dockui::docker_apps_ui::AppsRequest;
 use dockui::i18n::Locale;
 use dockui::icons;
@@ -111,8 +111,23 @@ impl Snapshot {
 
 /// The snapshot to publish after a poll, or `None` when it equals the last one. The poller asks egui to
 /// repaint only in the first case, so an unchanged engine costs no frames.
+///
+/// The uptime in a container's status (`Up 12 seconds`) is not a change: it grows every second for a young
+/// container, which would repaint the dock every poll. A status that differs only in its uptime is not published, so
+/// the list keeps the text it had. The next real change publishes the fresh text.
 pub fn changed(previous: &Snapshot, next: Snapshot) -> Option<Snapshot> {
-    (*previous != next).then_some(next)
+    (uptime_blind(previous) != uptime_blind(&next)).then_some(next)
+}
+
+/// The snapshot as the change check compares it: each container's status without its uptime.
+fn uptime_blind(snapshot: &Snapshot) -> Snapshot {
+    let mut blind = snapshot.clone();
+    if let Some(Ok(containers)) = &mut blind.containers {
+        for container in containers {
+            container.status = status_without_uptime(&container.status);
+        }
+    }
+    blind
 }
 
 /// What the dock does with one request from the shared UI.
@@ -289,6 +304,50 @@ mod tests {
         let added = changed(&before, reachable_with(&["a", "b"])).expect("added");
         assert_eq!(listed_ids(&added), ["a", "b"]);
         assert!(changed(&before, reachable_with(&[])).is_some());
+    }
+
+    fn with_status(id: &str, status: &str) -> Snapshot {
+        let mut snapshot = reachable_with(&[id]);
+        if let Some(Ok(list)) = &mut snapshot.containers {
+            list[0].status = status.to_owned();
+        }
+        snapshot
+    }
+
+    fn status_of(snapshot: &Snapshot) -> String {
+        match &snapshot.containers {
+            Some(Ok(list)) => list[0].status.clone(),
+            _ => String::new(),
+        }
+    }
+
+    #[test]
+    fn a_status_that_only_gains_uptime_is_not_a_change() {
+        let before = with_status("a", "Up 12 seconds");
+        assert_eq!(changed(&before, with_status("a", "Up 13 seconds")), None);
+        assert_eq!(changed(&with_status("a", "Up 3 minutes"), with_status("a", "Up 9 minutes")), None);
+        assert_eq!(changed(&with_status("a", "Up 2 minutes (healthy)"), with_status("a", "Up 3 minutes (healthy)")), None);
+    }
+
+    #[test]
+    fn a_change_of_health_or_state_is_a_change_and_publishes_the_fresh_uptime() {
+        let before = with_status("a", "Up 12 seconds");
+        let healthy = with_status("a", "Up 14 seconds (healthy)");
+        assert_eq!(changed(&before, healthy.clone()), Some(healthy.clone()));
+        assert_eq!(status_of(&changed(&before, healthy).expect("health changed")), "Up 14 seconds (healthy)");
+        let mut exited = with_status("a", "Exited (0) 1 second ago");
+        if let Some(Ok(list)) = &mut exited.containers {
+            list[0].state = "exited".to_owned();
+        }
+        assert!(changed(&before, exited).is_some(), "a container that stopped is a change");
+    }
+
+    #[test]
+    fn a_real_change_publishes_the_new_uptime_not_the_old_one() {
+        let before = with_status("a", "Up 40 seconds");
+        let next = with_status("b", "Up 41 seconds");
+        let published = changed(&before, next).expect("a container was added");
+        assert_eq!(status_of(&published), "Up 41 seconds");
     }
 
     #[test]

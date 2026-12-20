@@ -8,6 +8,7 @@
 //! [`host`].
 
 pub mod container_editor;
+pub mod cleanup_window;
 pub mod commit_window;
 pub mod compose_window;
 pub mod docker_apps_ui;

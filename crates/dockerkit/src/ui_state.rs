@@ -571,6 +571,20 @@ pub fn size_mib(bytes: u64) -> String {
     format!("{} MB", bytes >> 20)
 }
 
+/// A container status text with its uptime taken out, for deciding whether the container list changed. `Up 12 seconds`
+/// becomes `Up`, and `Up 3 minutes (healthy)` becomes `Up (healthy)`, so the health state still counts. The uptime
+/// changes every second for a young container, and that alone must not repaint the list. Other texts are returned as
+/// they are.
+pub fn status_without_uptime(status: &str) -> String {
+    match status.strip_prefix("Up ") {
+        None => status.to_owned(),
+        Some(rest) => match rest.find(" (") {
+            Some(at) => format!("Up {}", &rest[at + 1..]),
+            None => "Up".to_owned(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -942,5 +956,19 @@ mod tests {
         assert_eq!(delete_target(&[], "sha256:0123"), "sha256:0123");
         assert_eq!(short_id("plainid"), "plainid");
         assert_eq!(size_mib(450 << 20), "450 MB");
+    }
+
+    #[test]
+    fn the_uptime_is_taken_out_of_a_status_but_the_health_is_kept() {
+        assert_eq!(status_without_uptime("Up 12 seconds"), "Up");
+        assert_eq!(status_without_uptime("Up 13 seconds"), "Up");
+        assert_eq!(status_without_uptime("Up About a minute"), "Up");
+        assert_eq!(status_without_uptime("Up Less than a second"), "Up");
+        assert_eq!(status_without_uptime("Up 3 minutes (healthy)"), "Up (healthy)");
+        assert_eq!(status_without_uptime("Up 2 hours (unhealthy)"), "Up (unhealthy)");
+        assert_eq!(status_without_uptime("Up 5 seconds (health: starting)"), "Up (health: starting)");
+        assert_eq!(status_without_uptime("Exited (0) 5 seconds ago"), "Exited (0) 5 seconds ago");
+        assert_eq!(status_without_uptime("Created"), "Created");
+        assert_eq!(status_without_uptime(""), "");
     }
 }
