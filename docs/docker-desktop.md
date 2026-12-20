@@ -1408,7 +1408,7 @@ Per-thread CPU of `myvm.exe` (threads identified by writing `GetCurrentThreadId`
 showed that with the window open the biggest single thread was the NAT worker (about 3 % of a core), ahead of the
 renderer (0.5 %). It ticked every 2 ms whenever any TCP or UDP flow existed, and a flow can exist without traffic: a
 DNS answer waits out a 60 s idle timeout, and the clipboard bridge opens a connection to the agent every second while the
-window is open. The worker now counts bytes and connections that moved and, after 200 ms with nothing moving, ticks at
+window is open. The worker now counts bytes and connections that moved and, after 50 ms with nothing moving, ticks at
 10 ms instead of 2 ms; the fast tick is back as soon as data flows (guest frame, host read or write, accept, connect).
 
 Measured (host `myvm.exe`, 30 s windows): window visible 9.0 % before, 6.6–7.6 % after; window hidden 5.3 % (5.1–5.4).
@@ -1428,3 +1428,11 @@ configuration arms it again. A unit test covers both directions.
 
 Measured (host `myvm.exe`, 30 s windows, desktop + nginx running): window hidden 5.3 % before, 2.8–4.4 % after (mean
 3.8 %); window visible 6.6 % before, 6.1–7.4 % after (mean 6.6 %). The idle desktop with the window hidden is now under the 5 % budget.
+
+Follow-up to 22.10: the quiet threshold is 50 ms, not 200 ms. The clipboard bridge opens a connection every second while
+the window is open, and each one kept the worker on the 2 ms tick for 200 ms afterwards (about 100 wake-ups a second).
+With 50 ms: window visible 5.8–6.2 %, window hidden 3.0–3.8 % (mean 3.4 %); an API request after idle still takes 5–15 ms.
+
+Not a regression, noted for later: `docker exec` and `docker run` from the host CLI take about 10 s each, while the same
+calls made directly against the API (curl, including the upgraded exec stream) take 50 ms. It is the same at the first
+commit of this stretch (9387ce4), so it predates these changes; the host's `docker` binary is the slow part, not the NAT.

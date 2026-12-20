@@ -66,7 +66,7 @@ const LISTENER_TICK: Duration = Duration::from_millis(10);
 /// [`WORKER_TICK`], a few hundred wake-ups a second for nothing. Data that arrives after a quiet spell waits at most
 /// this long, and the fast tick is back for as long as it keeps coming.
 const QUIET_FLOW_TICK: Duration = Duration::from_millis(10);
-const FLOW_QUIET_AFTER: Duration = Duration::from_millis(200);
+const FLOW_QUIET_AFTER: Duration = Duration::from_millis(50);
 const UPSTREAM_DNS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53);
 /// Gateway-side ports used for host-initiated (inbound) flows come from this range.
 const GATEWAY_PORT_FIRST: u16 = 49_152;
