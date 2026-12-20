@@ -346,6 +346,14 @@ impl Shared {
         if !st.enabled {
             return;
         }
+        // An edge-triggered timer whose interrupt is off does nothing a guest can see when it matches: no status bit, no
+        // pulse. Linux shuts its HPET clock event down this way once the local APIC timer takes over, but leaves the
+        // periodic bit set, and a 1 kHz match that nobody wants cost about 2.5 % of a host core. Writing the timer's
+        // configuration arms it again (`write_timer_config`).
+        let config = st.comparators[n].config;
+        if config & TN_INT_TYPE_LEVEL == 0 && config & TN_INT_ENB == 0 {
+            return;
+        }
         let Some(deadline) = st.time_of(target) else {
             return;
         };
@@ -775,6 +783,25 @@ mod tests {
         assert_eq!(w.pin20.rising(), 5);
         assert_eq!(rd64(&w.hpet, tcmp(0)), 600, "accumulator advanced 5 periods");
         assert_eq!(rd64(&w.hpet, REG_ISR), 0, "edge mode has no status bit");
+    }
+
+    #[test]
+    fn a_periodic_edge_timer_with_its_interrupt_off_schedules_nothing_until_it_is_enabled_again() {
+        let w = world();
+        // What Linux leaves behind when the local APIC timer takes over: periodic, interrupt enable cleared.
+        wr64(&w.hpet, REG_CONFIG, CFG_ENABLE);
+        wr64(&w.hpet, tcfg(0), TN_TYPE_PERIODIC | route(20));
+        wr64(&w.hpet, tcmp(0), 100);
+        assert_eq!(w.timers.pending.lock().unwrap().len(), 0, "nothing to wake the timer thread for");
+        w.timers.advance_to(Duration::from_micros(10));
+        assert_eq!(w.pin20.rising(), 0);
+
+        // Linux then programs the comparator again, from the counter (1000 ticks at 10 µs).
+        wr64(&w.hpet, tcfg(0), TN_INT_ENB | TN_TYPE_PERIODIC | route(20));
+        wr64(&w.hpet, tcmp(0), 1_100);
+        assert_eq!(w.timers.pending.lock().unwrap().len(), 1, "armed again");
+        w.timers.advance_to(Duration::from_micros(12));
+        assert!(w.pin20.rising() >= 1);
     }
 
     #[test]

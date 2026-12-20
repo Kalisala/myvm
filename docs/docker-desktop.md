@@ -1416,3 +1416,15 @@ Throughput is unchanged (20 MB download in a container in 0.9 s). Tried and not 
 only about 0.4 point and would add up to 100 ms to every first connection.
 
 With this the idle desktop with the window hidden is at the 5 % budget (5.1–5.4 %), and 7 % with the window open.
+
+### 22.11 The HPET no longer fires 1000 times a second for nothing
+
+Counting callbacks on the host timer thread (temporary instrumentation, then removed) showed about 1000 fires a second,
+all from the HPET, with the guest using the local APIC timer. Linux shuts its HPET clock event down by clearing the
+timer's interrupt enable but leaves the periodic bit set. The emulation kept matching every millisecond: no pulse
+(the interrupt is off, the guest saw 85 timer interrupts in total on IRQ 0), but the timer thread woke each time.
+`arm()` now schedules nothing for an edge-triggered timer whose interrupt enable is clear; writing the timer's
+configuration arms it again. A unit test covers both directions.
+
+Measured (host `myvm.exe`, 30 s windows, desktop + nginx running): window hidden 5.3 % before, 2.8–4.4 % after (mean
+3.8 %); window visible 6.6 % before, 6.1–7.4 % after (mean 6.6 %). The idle desktop with the window hidden is now under the 5 % budget.
