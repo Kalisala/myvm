@@ -16,6 +16,8 @@ use serde_json::json;
 
 /// Connect, read and write timeout for ordinary API calls.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+/// The image list can take a second on an engine with many images, so it waits longer than other calls.
+pub const IMAGE_LIST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Connect, read and write timeout for the readiness probe (`/_ping`).
 pub const PING_TIMEOUT: Duration = Duration::from_secs(1);
 /// Responses larger than this are refused; the Docker list and version endpoints are far smaller.
@@ -1015,7 +1017,7 @@ struct ImageListEntry {
 
 /// Every image on the engine, from `GET /images/json`.
 pub fn list_images(port: u16) -> Result<Vec<ImageSummary>, String> {
-    let resp = get(port, "/images/json", REQUEST_TIMEOUT).map_err(|e| format!("GET /images/json: {e}"))?;
+    let resp = get(port, "/images/json", IMAGE_LIST_TIMEOUT).map_err(|e| format!("GET /images/json: {e}"))?;
     if resp.status != 200 {
         return Err(error_message(resp.status, &resp.body));
     }

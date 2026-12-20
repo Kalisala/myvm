@@ -1138,3 +1138,49 @@ Deviations and limits:
 - Repaints happen every 5 seconds while the window is open (for the timers), not continuously.
 - Cancel is a flag that the output stream checks. The command may keep running in the dock, as in slice D1.
 - The discard prompt keeps the editor's text until the user chooses, as the Dockerfile window does.
+
+## 21.1 Slice D2 and Phase 3b: live results (2026-12-20)
+
+Run on the real engine, by mouse in the dock window, after merging Phase 3b (`docs/phase3b-results.md`).
+
+**Compose window (D2), verified:**
+- New project from the "Web app with a database" template; the editor, the Files list and `.env`.
+- Up with a port that was already taken (8080 held by `myvm-nginx`): the streamed log ended with the engine's message and
+  the status line said it failed. Up again with the override active: Done, port 8082 answered HTTP 200, the project dot
+  turned green, the services table showed `db running` and `web created` then running.
+- Override from the "Publish another host port" template, "Active" checkbox, and the merged result from a real
+  `docker compose config`.
+- Down with "Also delete the volumes": the red warning showed, the containers, the network and the volume were gone.
+- Delete project: `/srv/myvm/compose` was empty afterwards.
+
+**Bugs found live and fixed in the same pass:**
+1. A long error line (a port bind failure is about 300 characters) widened the whole window and pushed the layout
+   sideways. The status line is now wrapped and the log lines wrap.
+2. A pull printed one row per chunk ("Extracting 1B" many times). Runs of progress lines now show only their last line.
+3. The override templates are written for a service called `app`; on a project without one the merged result failed with
+   "service app has neither an image nor a build context". Adding an override now renames the placeholder to the first
+   service of `compose.yaml` (`first_service`, `retarget_override`).
+4. The order buttons drew empty boxes: the font has no arrow glyphs. They are `^` and `v` now.
+5. The log pane kept its full 160 px height with four lines in it; it shrinks to its content now.
+6. "Could not list the images: Resource temporarily unavailable": the image list takes about a second with 40 images and the
+   shared 2 s limit was too tight for the dock. The list has its own 15 s limit (`IMAGE_LIST_TIMEOUT`).
+
+**Phase 3b, verified live:**
+- Root menu on the desktop (right click): Docker manager, Terminal, Reload settings. Terminal opened foot.
+- Super+D: closing the dock window leaves the container `Exited (0)` (policy `on-failure:5` keeps it closed), Super+D
+  started it again.
+- Window rule: the dock opens centered at 80 % of the output (`ResizeTo`/`MoveTo` work in labwc 0.20.3).
+- Keyboard: `XKB_DEFAULT_LAYOUT=tw` taken from the Windows keyboard.
+- Bug: `labwc --reconfigure` needs `LABWC_PID`, which only labwc's own children have, so the poller's reload did nothing.
+  The poller now sends SIGHUP (`kill -HUP $(pidof labwc)`), which reloads the rule on a mode change.
+
+**Not verified live:** the RAM "Set to 6 GiB" button and the terminal choice in the Windows panel, IME (fcitx5 and
+chewing), the Super+Return key, and the compose Pull, Restart, Stop, Logs and Cancel buttons.
+
+**Idle host CPU (open item from section 20).** The engine VM costs about 17 % of one core while idle with nothing
+running in the guest (guest 95 % idle). By thread: the two vCPU threads 10 %, `myvm-timers` 2.8 %, `myvm-net-nat` 2.8 %,
+`myvm-renderer` 2.5 %. Stopping the guest's resize poller changed nothing (18.4 % to 16.8 %). The NAT worker polled the
+API forward's listener every 2 ms; it now polls every 10 ms when only listeners are open, and the renderer polls every
+16 ms after 2 s without a frame (was 8 ms). The vCPU share comes from guest timer interrupts (about 118 Hyper-V timer
+events a second per vCPU and as many function-call IPIs), which needs a guest-side look (tick rate, what wakes the
+CPUs).

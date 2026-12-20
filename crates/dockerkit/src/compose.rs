@@ -398,6 +398,41 @@ pub fn delete_project(root: &dyn RootExec, name: &str) -> Result<(), ProjectErro
 // Templates
 // ---------------------------------------------------------------------------------------------
 
+/// The service an override template (which is written for a service called `app`) should name, so that the
+/// override fits the project it is added to: the first service of the main file, or `app` when there is none.
+pub fn first_service(main_text: &str) -> Option<String> {
+    let mut in_services = false;
+    for line in main_text.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() || trimmed.trim_start().starts_with('#') {
+            continue;
+        }
+        let indent = trimmed.len() - trimmed.trim_start().len();
+        if indent == 0 {
+            in_services = trimmed == "services:";
+            continue;
+        }
+        if in_services {
+            let key = trimmed.trim_start();
+            if let Some(name) = key.strip_suffix(':').filter(|n| {
+                !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+            }) {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// An override template's text with its placeholder service `app` replaced by `service`.
+pub fn retarget_override(text: &str, service: &str) -> String {
+    text.lines()
+        .map(|line| if line == "  app:" { format!("  {service}:") } else { line.to_owned() })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
 /// The starter projects and override files. Each main file lints clean, and so does each override.
 pub fn templates() -> Vec<ComposeTemplate> {
     vec![
@@ -1504,6 +1539,18 @@ mod tests {
         );
         assert_eq!(save_file(&dock, "nope", MAIN_FILE, "x"), Err(ProjectError::NotFound));
         assert_eq!(save_file(&dock, "app", "../x.yaml", "x"), Err(ProjectError::InvalidFileName("../x.yaml".into())));
+    }
+
+    #[test]
+    fn an_override_template_is_retargeted_to_the_first_service_of_the_main_file() {
+        let main = "# comment\nname: x\nservices:\n  web:\n    image: nginx\n  db:\n    image: pg\n";
+        assert_eq!(first_service(main), Some("web".to_owned()));
+        assert_eq!(first_service("services: {}\n"), None);
+        assert_eq!(first_service("volumes:\n  v:\nservices:\n  api:\n    image: x\n"), Some("api".to_owned()));
+        let port = retarget_override(OVERRIDE_PORT_YAML, "web");
+        assert!(port.contains("\n  web:\n") && !port.contains("\n  app:\n"));
+        assert!(port.contains("Replaces the published ports of app"), "comments are left alone");
+        assert!(lint_yaml(&port, false).is_empty());
     }
 
     #[test]

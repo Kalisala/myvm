@@ -35,6 +35,16 @@ switch ($Action) {
   'type'  { foreach ($ch in $Text.ToCharArray()) { $k = "$ch".ToLower(); if ($sc.ContainsKey($k)) { Key ([int][char]$k.ToUpper()) $sc[$k] } } }
   'enter' { Key 0x0D 0x1C }
   'f12'   { Key 0x7B 0x58 }
+  'rclick' {
+    [void][I]::PostMessage($script:hwnd, $WM_MOUSEMOVE, [IntPtr]0, (Pos $X $Y)); Start-Sleep -Milliseconds 60
+    [void][I]::PostMessage($script:hwnd, 0x204, [IntPtr]2, (Pos $X $Y)); Start-Sleep -Milliseconds 40
+    [void][I]::PostMessage($script:hwnd, 0x205, [IntPtr]0, (Pos $X $Y)) }
+  'super' {
+    # Win key chord with the letter in -Text ("d" for Super+D, "enter" for Super+Return): LWIN is an extended key.
+    $ext = 0x01000000
+    [void][I]::PostMessage($script:hwnd, $WM_KEYDOWN, [IntPtr]0x5B, [IntPtr](1 -bor (0x5B -shl 16) -bor $ext)); Start-Sleep -Milliseconds 30
+    if ($Text -eq 'enter') { Key 0x0D 0x1C } else { $k = $Text.ToLower(); Key ([int][char]$k.ToUpper()) $sc[$k] }
+    [void][I]::PostMessage($script:hwnd, $WM_KEYUP, [IntPtr]0x5B, [IntPtr](1 -bor (0x5B -shl 16) -bor $ext -bor 0xC0000000)) }
   'close' { [void][I]::PostMessage($script:hwnd, 0x10, [IntPtr]0, [IntPtr]0) }
 }
 Write-Output "$Action done"

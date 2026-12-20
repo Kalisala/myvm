@@ -847,12 +847,12 @@ impl ComposeWindow {
                     let count = self.state.active_overrides().len();
                     let up = matches!(position, Some(index) if index > 0);
                     let down = matches!(position, Some(index) if index + 1 < count);
-                    if ui.add_enabled(editable && up, egui::Button::new("↑")).on_hover_text(say(l, ComposeLabel::MoveUp)).clicked()
+                    if ui.add_enabled(editable && up, egui::Button::new("^")).on_hover_text(say(l, ComposeLabel::MoveUp)).clicked()
                         && self.state.reorder_up(name)
                     {
                         self.settings_failed = false;
                     }
-                    if ui.add_enabled(editable && down, egui::Button::new("↓")).on_hover_text(say(l, ComposeLabel::MoveDown)).clicked()
+                    if ui.add_enabled(editable && down, egui::Button::new("v")).on_hover_text(say(l, ComposeLabel::MoveDown)).clicked()
                         && self.state.reorder_down(name)
                     {
                         self.settings_failed = false;
@@ -924,6 +924,11 @@ impl ComposeWindow {
                     .and_then(|t| t.files.first())
                     .map(|f| f.text.clone())
                     .unwrap_or_default();
+                // The examples are written for a service called app: name the project's own first service.
+                let text = match self.state.file(MAIN_FILE).and_then(|f| compose::first_service(&f.text)) {
+                    Some(service) if service != "app" => compose::retarget_override(&text, &service),
+                    _ => text,
+                };
                 let task = spawn_add(ctx, self.port, project.clone(), form.name.clone(), text.clone());
                 self.add = Some((project, form.name.clone(), text, task));
                 keep = false;
@@ -1130,7 +1135,8 @@ impl ComposeWindow {
             ComposePhase::Failed(_) => pal.red,
         };
         let status = i18n::compose_phase_text(l, phase);
-        ui.horizontal(|ui| {
+        // Wrapped, because the status can carry a long engine message and must not widen the window.
+        ui.horizontal_wrapped(|ui| {
             ui.strong(say(l, ComposeLabel::Log));
             ui.label(RichText::new(status).color(color));
         });
@@ -1142,17 +1148,27 @@ impl ComposeWindow {
         egui::ScrollArea::vertical()
             .id_salt("myvm-compose-log")
             .max_height(160.0)
-            .auto_shrink([false, false])
+            .auto_shrink([false, true])
             .stick_to_bottom(self.run.is_some())
             .show(ui, |ui| {
-                for line in log.iter() {
+                let lines: Vec<_> = log.iter().collect();
+                for (i, line) in lines.iter().enumerate() {
+                    // A pull prints a progress line for every chunk. Only the last of a run is worth a row.
+                    if line.kind == LineKind::Progress
+                        && lines.get(i + 1).is_some_and(|next| next.kind == LineKind::Progress)
+                    {
+                        continue;
+                    }
                     let color = match line.kind {
                         LineKind::Error => pal.red,
                         LineKind::Warning => pal.amber,
                         LineKind::Progress => pal.secondary,
                         LineKind::Plain => pal.text,
                     };
-                    ui.label(RichText::new(strip_terminal_codes(&line.text)).monospace().color(color));
+                    ui.add(
+                        egui::Label::new(RichText::new(strip_terminal_codes(&line.text)).monospace().color(color))
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
                 }
             });
     }

@@ -18,8 +18,8 @@ while sleep $nap; do
   if [ -n "$m" ] && [ "$m" != "$last" ]; then
     wlr-randr --output "$out" --custom-mode "$m@60" && echo "$(date +%s%N) mode $m" >> /run/myvm/poller.log
     # The Docker manager's window rule is sized from the output, so it follows the new mode; labwc reads its
-    # configuration again to apply the rule.
-    sh /dock-rule.sh "$m" && labwc --reconfigure 2>/dev/null
+    # configuration again (SIGHUP; `labwc --reconfigure` needs LABWC_PID, which only labwc's own children have).
+    sh /dock-rule.sh "$m" && kill -HUP $(pidof labwc) 2>/dev/null
     last=$m
     fast=16
     nap=0.25
