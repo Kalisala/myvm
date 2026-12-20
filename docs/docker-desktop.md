@@ -1301,3 +1301,18 @@ A fresh `myvm docker run firefox` (image `myvm/app-firefox:39fe91ea9bf5`) has `H
 running window, and the tab for `http://localhost:8080/` showed the nginx welcome page (the earlier "Unable to connect"
 is gone). Playing a WAV from a page in Firefox created a PulseAudio sink input (`protocol-native.c`, 1 channel 44.1 kHz)
 and the ALSA sink went to `RUNNING`: Firefox plays through the desktop's sound socket. Still not checked by ear.
+
+### 22.5 Idle host CPU, second look (2026-12-20, supersedes 22.2)
+
+Measurements swing by several points between runs, so each figure below is one 30 s window and read as ±2.
+- No containers at all, display hidden: **4.8 %** (the engine VM alone is inside the 5 % budget).
+- Desktop only 5.6 %, desktop and nginx 6.8 %, nothing else changes much: a simulated dock that calls `/_ping` and
+  `/containers/json?all=1` every 2 s adds under 0.5 point, so the dock's polling is not the cost.
+- PulseAudio without `module-suspend-on-idle` keeps the ALSA sink open (state IDLE), and the HDA stream keeps the host
+  audio path busy. Loading the module (sink goes SUSPENDED) took 7.8 % to 6.8 % with the display hidden. It is in the
+  `myvm.pa` that `entry.sh` writes now.
+- Display window visible: 9.3-9.5 %, hidden: 6.8 %. The first readings in 22.2 (14.8 % and 9.9 %) were taken just after
+  container starts and the kernel's timer-interrupt counts (270-370 a second) were also high then.
+So with a desktop running the engine costs about 7 % hidden and 9-10 % while its window is open, against the 5 % budget;
+without the desktop it meets the budget. The remaining cost is the desktop's own guest wakeups (labwc, fcitx5, the
+agent, PulseAudio), and a lower figure needs a guest-side look at them one by one.

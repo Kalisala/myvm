@@ -77,6 +77,7 @@ if [ -e /dev/snd ]; then
 load-module module-alsa-sink device=plughw:0,0
 load-module module-native-protocol-unix socket=/run/myvm/pulse/native auth-anonymous=1
 load-module module-always-sink
+load-module module-suspend-on-idle
 PULSE_PA
   pulseaudio --system --daemonize=no --disallow-exit --exit-idle-time=-1 -n -F /etc/pulse/myvm.pa >>/run/myvm/pulse.log 2>&1 &
   # The socket is made world-writable once it exists. This waits in the background, so the agent and the poller do not wait for it.
