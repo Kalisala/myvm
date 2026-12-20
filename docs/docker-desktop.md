@@ -1361,3 +1361,22 @@ Measured after the change (host `myvm.exe`, three 30 s windows each): display hi
 about 246 a second. Two things that did not help and were reverted: lengthening the renderer's idle poll from 16 ms
 to 50 ms, and (clipboard sync off) nothing else changed. The budget of 5 % still holds only for the engine without
 the desktop (4.8 %).
+
+### 22.8 The publisher asks rarely unless someone is using the engine
+
+`auto_publish` asked the engine for `/containers/json` every 2 s through the NAT. Each ask keeps dockerd and containerd
+awake in the guest for a while, and it was the largest remaining idle cost: guest timer interrupts per second with the
+display hidden fell from about 218 to about 143 when the poll was 6 s, and to about 105 with the pacing below.
+
+`dockerkit::publish::PollPacer` decides when to ask. While nobody uses the engine it asks every 10 s. The NAT counts the
+connections each forward accepts (`NetControl::forward_accepts(host_port)`); a connection to the API forward that the
+publisher did not make itself (the Docker CLI, the manager panel) makes it ask at once and then every second for 30 s.
+A new machine starts hot too. The clipboard bridge talks to a different forward (the agent's), so it does not keep the
+publisher hot. The wait loop also wakes every 200 ms instead of 100 ms.
+
+Live check: `docker run -d -p 18081:80 nginx:alpine` from the host answered on `127.0.0.1:18081` 1.2 s and 0.2 s after
+the command returned (two runs, from idle). Note for measuring: any `docker run` from the host counts as use and keeps the
+publisher hot for 30 s, so the guest interrupt rate was read from a detached container that samples after the wait.
+
+Measured: guest timer interrupts about 105 a second (hidden, desktop and nginx running). Host `myvm.exe` with the window
+hidden 4.5–6.8 % over several 30 s windows (mean about 5.5 %, host noise is large); visible 8.5–9.2 %.

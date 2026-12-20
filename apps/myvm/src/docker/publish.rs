@@ -15,10 +15,13 @@ use super::api;
 
 pub use dockerkit::publish::*;
 
-/// How often the engine is asked for its containers.
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// Shutdown is noticed within this slice even while waiting for the next poll.
-const STOP_CHECK: Duration = Duration::from_millis(100);
+/// How often the engine is asked for its containers while nobody uses it.
+const IDLE_POLL: Duration = Duration::from_secs(10);
+/// How often it is asked while someone does (see [`PollPacer`]), and for how long after the last connection.
+const HOT_POLL: Duration = Duration::from_secs(1);
+const HOT_FOR: Duration = Duration::from_secs(30);
+/// Shutdown and new connections are noticed within this slice.
+const STOP_CHECK: Duration = Duration::from_millis(200);
 
 /// The host's NAT as the publisher's forward control. The pure logic speaks [`PortForward`] and the
 /// NAT speaks `devices::PortForward`, which has the same fields. (A direct `impl ForwardControl for
@@ -90,33 +93,34 @@ impl Drop for DockerPublisher {
 
 fn run(target: PublishTarget, slot: &Mutex<Slot>, stop: &AtomicBool) {
     let mut state = PublishState::default();
+    let mut pacer = PollPacer::new(IDLE_POLL, HOT_POLL, HOT_FOR);
     let mut seen_generation: Option<u64> = None;
     while !stop.load(Ordering::Acquire) {
         let (generation, net) = {
             let slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
             (slot.generation, slot.net.clone())
         };
+        let now = Instant::now();
         if seen_generation != Some(generation) {
             state.forget();
+            pacer.reset(now);
             seen_generation = Some(generation);
         }
         if let Some(net) = net {
-            // A failed poll changes nothing: the engine may just be busy or restarting.
-            match api::containers(target.api_port) {
-                Ok(list) => state.reconcile(&desired_forwards(&list, target), &mut NatForwards(net)),
-                Err(e) => log::debug!("docker publish: engine not answering yet: {e}"),
+            let accepts = net.forward_accepts(target.api_port);
+            if pacer.due(now, accepts) {
+                pacer.polled(now, accepts);
+                // A failed poll changes nothing: the engine may just be busy or restarting.
+                match api::containers(target.api_port) {
+                    Ok(list) => state.reconcile(&desired_forwards(&list, target), &mut NatForwards(net)),
+                    Err(e) => log::debug!("docker publish: engine not answering yet: {e}"),
+                }
             }
         }
-        wait_for_next_poll(stop);
-    }
-}
-
-fn wait_for_next_poll(stop: &AtomicBool) {
-    let deadline = Instant::now() + POLL_INTERVAL;
-    while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
         thread::sleep(STOP_CHECK);
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

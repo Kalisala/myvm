@@ -157,6 +157,8 @@ pub struct UserNet {
     tx: Sender<NetMsg>,
     /// Mirror of the active forwards, kept in step with the engine's listeners.
     forwards: Arc<Mutex<Vec<PortForward>>>,
+    /// How many host connections each forward (by host port) has accepted so far.
+    accepts: AcceptCounts,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -172,12 +174,15 @@ impl UserNet {
             listeners.push((*fwd, bind_forward(fwd)?));
         }
         let (tx, rx) = mpsc::channel::<NetMsg>();
+        let accepts = AcceptCounts::default();
+        let worker_accepts = accepts.clone();
         let handle = thread::Builder::new()
             .name("myvm-net-nat".into())
-            .spawn(move || run_worker(guest_mac, rx, on_rx, listeners))?;
+            .spawn(move || run_worker(guest_mac, rx, on_rx, listeners, worker_accepts))?;
         Ok(Self {
             tx,
             forwards: Arc::new(Mutex::new(forwards)),
+            accepts,
             thread: Some(handle),
         })
     }
@@ -192,6 +197,7 @@ impl UserNet {
         NetControl {
             tx: self.tx.clone(),
             forwards: Arc::clone(&self.forwards),
+            accepts: self.accepts.clone(),
         }
     }
 }
@@ -211,9 +217,30 @@ impl Drop for UserNet {
 pub struct NetControl {
     tx: Sender<NetMsg>,
     forwards: Arc<Mutex<Vec<PortForward>>>,
+    accepts: AcceptCounts,
+}
+
+/// Connections accepted per forward, keyed by host port. Shared between the NAT thread and [`NetControl`].
+#[derive(Clone, Default)]
+struct AcceptCounts(Arc<Mutex<HashMap<u16, u64>>>);
+
+impl AcceptCounts {
+    fn add(&self, host_port: u16) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner).entry(host_port).or_insert(0) += 1;
+    }
+
+    fn get(&self, host_port: u16) -> u64 {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).get(&host_port).copied().unwrap_or(0)
+    }
 }
 
 impl NetControl {
+    /// How many host connections the forward on `host_port` has accepted since the engine started. A caller that
+    /// makes connections itself counts its own and treats the rest as someone else using the guest.
+    pub fn forward_accepts(&self, host_port: u16) -> u64 {
+        self.accepts.get(host_port)
+    }
+
     /// Bind `fwd`'s host port on the calling thread, then hand the listener to the engine.
     /// Fails if the host port is already forwarded or cannot be bound.
     pub fn add_forward(&self, fwd: PortForward) -> io::Result<()> {
@@ -377,6 +404,8 @@ struct NatEngine {
     forward_listeners: Vec<(PortForward, TcpListener)>,
     /// Next gateway-side port to try for an inbound flow (round-robin).
     next_gateway_port: u16,
+    /// Count of accepted forward connections, shared with [`NetControl::forward_accepts`].
+    accepts: AcceptCounts,
 }
 
 impl NatEngine {
@@ -413,6 +442,7 @@ impl NatEngine {
             smol_sockets: SocketSet::new(Vec::new()),
             forward_listeners,
             next_gateway_port: GATEWAY_PORT_FIRST,
+            accepts: AcceptCounts::default(),
         }
     }
 
@@ -437,7 +467,10 @@ impl NatEngine {
         for (fwd, listener) in &self.forward_listeners {
             loop {
                 match listener.accept() {
-                    Ok((stream, _peer)) => accepted.push((fwd.guest_port, stream)),
+                    Ok((stream, _peer)) => {
+                        self.accepts.add(fwd.host_port);
+                        accepted.push((fwd.guest_port, stream));
+                    }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) => {
                         log::debug!("net_nat: accept on {fwd} failed: {e}");
@@ -1037,8 +1070,10 @@ fn run_worker(
     rx: Receiver<NetMsg>,
     on_rx: FrameRxCallback,
     forward_listeners: Vec<(PortForward, TcpListener)>,
+    accepts: AcceptCounts,
 ) {
     let mut engine = NatEngine::new(guest_mac, on_rx, forward_listeners);
+    engine.accepts = accepts;
     loop {
         // Active flows keep the fast tick. Listeners alone (the engine API forward is always there)
         // only wait for a new connection, which can take a few milliseconds more to be accepted:

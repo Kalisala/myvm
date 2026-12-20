@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
 
 use super::api::ContainerSummary;
 
@@ -164,10 +165,110 @@ impl PublishState {
     }
 }
 
+/// When the publisher asks the engine for its containers. Each ask wakes dockerd and containerd in the guest for a
+/// while, which is most of what an idle desktop costs, so it asks rarely (`idle`) while nobody uses the engine. A
+/// connection to the engine API forward that is not the publisher's own means someone is (the Docker CLI, the manager
+/// panel), and for `hot_for` after the last one it asks every `hot`, so a container that was just started has its
+/// ports published within about a second.
+#[derive(Debug, Clone)]
+pub struct PollPacer {
+    idle: Duration,
+    hot: Duration,
+    hot_for: Duration,
+    last_poll: Option<Instant>,
+    hot_until: Option<Instant>,
+    /// The forward-accept count that the publisher's own connections explain.
+    baseline: u64,
+}
+
+impl PollPacer {
+    pub fn new(idle: Duration, hot: Duration, hot_for: Duration) -> Self {
+        Self { idle, hot, hot_for, last_poll: None, hot_until: None, baseline: 0 }
+    }
+
+    /// Start over, as after a new machine: ask at once and stay hot for a while, because a starting engine is busy.
+    pub fn reset(&mut self, now: Instant) {
+        self.last_poll = None;
+        self.hot_until = Some(now + self.hot_for);
+        self.baseline = 0;
+    }
+
+    /// Whether to ask now. `accepts` is the forward-accept count as of now.
+    pub fn due(&mut self, now: Instant, accepts: u64) -> bool {
+        if accepts != self.baseline {
+            self.baseline = accepts;
+            self.hot_until = Some(now + self.hot_for);
+            return true;
+        }
+        let Some(last) = self.last_poll else { return true };
+        let every = if self.hot_until.is_some_and(|until| now < until) { self.hot } else { self.idle };
+        now.saturating_duration_since(last) >= every
+    }
+
+    /// Record an ask. `accepts_before` is the count read just before it: the ask opened one connection of its own.
+    pub fn polled(&mut self, now: Instant, accepts_before: u64) {
+        self.last_poll = Some(now);
+        self.baseline = accepts_before.wrapping_add(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api;
+
+    const SEC: Duration = Duration::from_secs(1);
+
+    fn pacer() -> PollPacer {
+        PollPacer::new(10 * SEC, SEC, 30 * SEC)
+    }
+
+    #[test]
+    fn the_pacer_asks_at_once_then_rarely_while_nobody_uses_the_engine() {
+        let t0 = Instant::now();
+        let mut p = pacer();
+        assert!(p.due(t0, 0));
+        p.polled(t0, 0);
+        assert!(!p.due(t0 + 5 * SEC, 1), "the publisher's own connection is not activity");
+        assert!(!p.due(t0 + 9 * SEC, 1));
+        assert!(p.due(t0 + 10 * SEC, 1));
+    }
+
+    #[test]
+    fn a_foreign_connection_makes_the_pacer_ask_now_and_every_second_for_a_while() {
+        let t0 = Instant::now();
+        let mut p = pacer();
+        p.polled(t0, 0);
+        let t1 = t0 + 3 * SEC;
+        assert!(p.due(t1, 2), "someone else connected");
+        p.polled(t1, 2);
+        assert!(!p.due(t1 + SEC / 2, 3));
+        assert!(p.due(t1 + SEC, 3));
+        p.polled(t1 + SEC, 3);
+        assert!(p.due(t1 + 29 * SEC, 4), "still hot");
+        p.polled(t1 + 29 * SEC, 4);
+        assert!(!p.due(t1 + 32 * SEC, 5), "cooled down after the hot window");
+        assert!(p.due(t1 + 39 * SEC, 5));
+    }
+
+    #[test]
+    fn a_connection_during_the_ask_is_not_swallowed() {
+        let t0 = Instant::now();
+        let mut p = pacer();
+        p.polled(t0, 4);
+        assert!(p.due(t0 + SEC / 10, 6), "the count went past the one connection the ask explains");
+    }
+
+    #[test]
+    fn a_reset_asks_at_once_and_stays_hot() {
+        let t0 = Instant::now();
+        let mut p = pacer();
+        p.polled(t0, 0);
+        p.reset(t0 + 20 * SEC);
+        assert!(p.due(t0 + 20 * SEC, 0));
+        p.polled(t0 + 20 * SEC, 0);
+        assert!(p.due(t0 + 21 * SEC, 1), "hot after a reset");
+    }
 
     const TARGET: PublishTarget = PublishTarget { api_port: 2375, publish_addr: Ipv4Addr::LOCALHOST };
 
