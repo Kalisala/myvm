@@ -703,9 +703,13 @@ fn shm_text_zh(bytes: Option<u64>) -> String {
 pub fn loss_warning_text(l: Locale, warning: &LossWarning) -> String {
     match warning {
         LossWarning::ChangedFiles { count } => changed_files_text(l, *count),
+        LossWarning::ChangedFilesKept { count } => changed_files_kept_text(l, *count),
         LossWarning::AnonymousVolumes { paths } => anonymous_volumes_text(l, paths),
         LossWarning::ChangedFilesAndAnonymousVolumes { count, paths } => {
             format!("{} {}", changed_files_text(l, *count), anonymous_volumes_text(l, paths))
+        }
+        LossWarning::KeptFilesAndAnonymousVolumes { count, paths } => {
+            format!("{} {}", changed_files_kept_text(l, *count), anonymous_volumes_text(l, paths))
         }
     }
 }
@@ -718,6 +722,15 @@ fn changed_files_text(l: Locale, count: usize) -> String {
     }
 }
 
+/// The note when "keep my changes" is on: the changed files go into the new image, so nothing is lost.
+fn changed_files_kept_text(l: Locale, count: usize) -> String {
+    match l {
+        Locale::EnUs if count == 1 => "1 file changed inside this container is kept in a new image.".to_owned(),
+        Locale::EnUs => format!("{count} files changed inside this container are kept in a new image."),
+        Locale::ZhTw => format!("容器內有 {count} 個被變更的檔案，會保留在新的映像檔中。"),
+    }
+}
+
 fn anonymous_volumes_text(l: Locale, paths: &[String]) -> String {
     let list = paths.join(", ");
     match l {
@@ -725,6 +738,130 @@ fn anonymous_volumes_text(l: Locale, paths: &[String]) -> String {
             "The data in these anonymous volumes stays with the old container and is not attached to the new one: {list}."
         ),
         Locale::ZhTw => format!("這些匿名磁碟區的資料會留在舊容器，不會接到新容器：{list}。"),
+    }
+}
+
+// ----- the dock's own strings: the settings popover, the link notices and the gallery ----------
+
+/// The labels and notices of the dock's own screens. Each has an en-US and a zh-TW text in [`dock_label`]. The
+/// Windows manager does not show them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockLabel {
+    /// The settings button and its popover's heading.
+    Settings,
+    /// The scale heading in the popover.
+    Scale,
+    /// The theme heading in the popover.
+    Theme,
+    ThemeDark,
+    ThemeLight,
+    /// The F11 hint in the popover.
+    FullscreenHint,
+    /// A link cannot be opened: no Firefox app is running in the engine.
+    NoBrowser,
+    /// The button under the notice that opens the Run dialog on the Firefox app.
+    OpenFirefoxApp,
+    /// The engine does not answer. Shown by the gallery and by a link that needs it.
+    EngineNotAnswering,
+}
+
+impl DockLabel {
+    /// Every label, for the completeness test.
+    pub const ALL: &'static [DockLabel] = &[
+        DockLabel::Settings,
+        DockLabel::Scale,
+        DockLabel::Theme,
+        DockLabel::ThemeDark,
+        DockLabel::ThemeLight,
+        DockLabel::FullscreenHint,
+        DockLabel::NoBrowser,
+        DockLabel::OpenFirefoxApp,
+        DockLabel::EngineNotAnswering,
+    ];
+}
+
+/// The text of a [`DockLabel`] in `l`.
+pub fn dock_label(l: Locale, label: DockLabel) -> &'static str {
+    match label {
+        DockLabel::Settings => l.pick("Settings", "設定"),
+        DockLabel::Scale => l.pick("Scale", "縮放"),
+        DockLabel::Theme => l.pick("Theme", "佈景主題"),
+        DockLabel::ThemeDark => l.pick("Dark", "深色"),
+        DockLabel::ThemeLight => l.pick("Light", "淺色"),
+        DockLabel::FullscreenHint => {
+            l.pick("Press F11 to switch between fullscreen and a window.", "按 F11 可在全螢幕與視窗之間切換。")
+        }
+        DockLabel::NoBrowser => l.pick(
+            "Firefox is not running, so the link cannot be opened. Start Firefox first, then open the link again.",
+            "Firefox 未在執行，無法開啟連結。請先啟動 Firefox，再重新開啟連結。",
+        ),
+        DockLabel::OpenFirefoxApp => l.pick("Open the Firefox app", "開啟 Firefox 應用程式"),
+        DockLabel::EngineNotAnswering => {
+            l.pick("The engine is not answering. Try again in a moment.", "引擎尚未回應，請稍後再試。")
+        }
+    }
+}
+
+/// A UI scale choice as its label, such as `125%`. Digits are the same in both languages.
+pub fn scale_choice_text(percent: u32) -> String {
+    format!("{percent}%")
+}
+
+/// The notice when the dock's settings could not be written. `path` is the settings file.
+pub fn settings_save_failed_text(l: Locale, path: &str, error: &str) -> String {
+    match l {
+        Locale::EnUs => format!("Could not save the settings to {path}: {error}"),
+        Locale::ZhTw => format!("無法將設定儲存至 {path}：{error}"),
+    }
+}
+
+/// The notice when the dock's settings file exists but could not be read. The dock uses its defaults.
+pub fn settings_read_failed_text(l: Locale, path: &str, error: &str) -> String {
+    match l {
+        Locale::EnUs => format!("Could not read the settings from {path}, so the defaults are used: {error}"),
+        Locale::ZhTw => format!("無法讀取 {path} 的設定，將使用預設值：{error}"),
+    }
+}
+
+/// The notice after a link was handed to Firefox. `url` is the link as it was opened.
+pub fn opened_link_text(l: Locale, url: &str) -> String {
+    match l {
+        Locale::EnUs => format!("Opened {url} in Firefox."),
+        Locale::ZhTw => format!("已在 Firefox 開啟 {url}。"),
+    }
+}
+
+/// The notice when the exec that starts Firefox failed. `error` is the engine's text.
+pub fn link_failed_text(l: Locale, error: &str) -> String {
+    match l {
+        Locale::EnUs => format!("Could not open the link in Firefox: {error}"),
+        Locale::ZhTw => format!("無法在 Firefox 開啟連結：{error}"),
+    }
+}
+
+/// Why a link is refused, in words the user can act on.
+pub fn link_problem_text(l: Locale, problem: dockerkit::open_link::LinkProblem) -> &'static str {
+    use dockerkit::open_link::LinkProblem;
+    match problem {
+        LinkProblem::Empty => l.pick("There is no link to open.", "沒有可開啟的連結。"),
+        LinkProblem::TooLong => l.pick("The link is too long to open.", "連結太長，無法開啟。"),
+        LinkProblem::NotWebLink => {
+            l.pick("Only web links (http:// or https://) can be opened.", "只能開啟網頁連結（http:// 或 https://）。")
+        }
+        LinkProblem::HasSpace => l.pick("The link must not contain spaces.", "連結不可包含空白字元。"),
+    }
+}
+
+/// The gallery's line when the engine does not answer. Inside the dock the engine is what runs the dock, so
+/// "Docker is stopped" would be wrong there; the Windows manager keeps its own wording.
+pub fn gallery_stopped_text(l: Locale, inside_engine: bool) -> &'static str {
+    if inside_engine {
+        dock_label(l, DockLabel::EngineNotAnswering)
+    } else {
+        l.pick(
+            "Docker is stopped. Running an app starts it automatically.",
+            "Docker 目前已停止，執行容器時將會自動啟動。",
+        )
     }
 }
 
@@ -1991,7 +2128,10 @@ mod editor_text_tests {
             LossWarning::ChangedFiles { count: 1 },
             LossWarning::ChangedFiles { count: 3 },
             LossWarning::AnonymousVolumes { paths: paths.clone() },
-            LossWarning::ChangedFilesAndAnonymousVolumes { count: 2, paths },
+            LossWarning::ChangedFilesAndAnonymousVolumes { count: 2, paths: paths.clone() },
+            LossWarning::ChangedFilesKept { count: 1 },
+            LossWarning::ChangedFilesKept { count: 4 },
+            LossWarning::KeptFilesAndAnonymousVolumes { count: 2, paths },
         ];
         for warning in &warnings {
             let (en, zh) = (loss_warning_text(Locale::EnUs, warning), loss_warning_text(Locale::ZhTw, warning));
@@ -1999,6 +2139,18 @@ mod editor_text_tests {
             assert!(zh.ends_with('。'), "{zh}");
             assert_ne!(en, zh, "{warning:?}");
         }
+        assert_eq!(
+            loss_warning_text(Locale::EnUs, &LossWarning::ChangedFilesKept { count: 1 }),
+            "1 file changed inside this container is kept in a new image."
+        );
+        assert_eq!(
+            loss_warning_text(Locale::EnUs, &LossWarning::ChangedFilesKept { count: 3 }),
+            "3 files changed inside this container are kept in a new image."
+        );
+        assert!(
+            !loss_warning_text(Locale::EnUs, &LossWarning::ChangedFilesKept { count: 3 }).contains("lost"),
+            "a kept file is not described as lost"
+        );
         assert_eq!(
             loss_warning_text(Locale::EnUs, &LossWarning::ChangedFiles { count: 1 }),
             "1 file changed inside this container will be lost."
@@ -2580,5 +2732,65 @@ mod compose_text_tests {
         assert_eq!(preview_problem_text(Locale::ZhTw, &with_line), "第 12 行：bad indent");
         let no_line = ComposeProblem { line: None, text: "gone".into() };
         assert_eq!(preview_problem_text(Locale::EnUs, &no_line), "gone");
+    }
+}
+
+#[cfg(test)]
+mod dock_text_tests {
+    use super::*;
+    use dockerkit::open_link::LinkProblem;
+
+    #[test]
+    fn every_dock_label_has_a_zh_tw_text_that_differs_from_the_english() {
+        for label in DockLabel::ALL {
+            let (en, zh) = (dock_label(Locale::EnUs, *label), dock_label(Locale::ZhTw, *label));
+            assert!(!en.is_empty() && !zh.is_empty(), "{label:?}: empty text");
+            assert_ne!(en, zh, "{label:?}: the zh-TW text must differ from the en-US one");
+        }
+    }
+
+    #[test]
+    fn the_link_problems_read_in_both_languages() {
+        for problem in [LinkProblem::Empty, LinkProblem::TooLong, LinkProblem::NotWebLink, LinkProblem::HasSpace] {
+            let (en, zh) = (link_problem_text(Locale::EnUs, problem), link_problem_text(Locale::ZhTw, problem));
+            assert!(!en.is_empty() && !zh.is_empty(), "{problem:?}");
+            assert_ne!(en, zh, "{problem:?}");
+        }
+        assert!(link_problem_text(Locale::EnUs, LinkProblem::NotWebLink).contains("http://"));
+    }
+
+    #[test]
+    fn the_dock_notices_name_their_subject_in_both_languages() {
+        let url = "http://localhost:8082/";
+        assert_eq!(opened_link_text(Locale::EnUs, url), "Opened http://localhost:8082/ in Firefox.");
+        assert!(opened_link_text(Locale::ZhTw, url).contains(url));
+        assert!(link_failed_text(Locale::EnUs, "no such container").contains("no such container"));
+        assert!(link_failed_text(Locale::ZhTw, "no such container").contains("no such container"));
+        let path = "/data/settings.json";
+        assert!(settings_save_failed_text(Locale::EnUs, path, "read-only file system").contains(path));
+        assert!(settings_save_failed_text(Locale::ZhTw, path, "read-only file system").contains("read-only file system"));
+        assert!(settings_read_failed_text(Locale::EnUs, path, "denied").contains("defaults"));
+        assert!(settings_read_failed_text(Locale::ZhTw, path, "denied").contains(path));
+    }
+
+    #[test]
+    fn the_gallery_says_the_engine_is_not_answering_inside_the_dock_and_keeps_its_own_wording_elsewhere() {
+        assert_eq!(
+            gallery_stopped_text(Locale::EnUs, true),
+            "The engine is not answering. Try again in a moment."
+        );
+        assert!(!gallery_stopped_text(Locale::EnUs, true).contains("stopped"), "the dock is inside the engine");
+        assert_eq!(
+            gallery_stopped_text(Locale::EnUs, false),
+            "Docker is stopped. Running an app starts it automatically."
+        );
+        assert_ne!(gallery_stopped_text(Locale::ZhTw, true), gallery_stopped_text(Locale::ZhTw, false));
+        assert_eq!(gallery_stopped_text(Locale::EnUs, true), dock_label(Locale::EnUs, DockLabel::EngineNotAnswering));
+    }
+
+    #[test]
+    fn the_scale_labels_are_the_percentages() {
+        assert_eq!(scale_choice_text(100), "100%");
+        assert_eq!(scale_choice_text(200), "200%");
     }
 }

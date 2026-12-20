@@ -28,6 +28,16 @@ impl Theme {
     }
 }
 
+/// The dock's saved theme (`dockerkit::dock_settings`) as the shared UI's theme. The two names match one for one.
+impl From<dockerkit::dock_settings::Theme> for Theme {
+    fn from(saved: dockerkit::dock_settings::Theme) -> Self {
+        match saved {
+            dockerkit::dock_settings::Theme::Dark => Self::Dark,
+            dockerkit::dock_settings::Theme::Light => Self::Light,
+        }
+    }
+}
+
 /// Semantic colours for the active theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
@@ -68,14 +78,17 @@ pub const DARK: Palette = Palette {
     divider: Color32::from_rgb(0x2c, 0x32, 0x46),
 };
 
+/// The light palette. The four coloured texts are one step darker than the usual Tailwind tones, so each reads at 4.5:1
+/// or more on the secondary surfaces too (`faint_bg_color`, `chip_bg`); the test `the_light_palette_reads_on_every_surface`
+/// checks it.
 pub const LIGHT: Palette = Palette {
-    accent: Color32::from_rgb(0x25, 0x63, 0xeb),
+    accent: Color32::from_rgb(0x1d, 0x4e, 0xd8),
     accent_wash: Color32::from_rgba_premultiplied(0x25, 0x63, 0xeb, 0x26),
     on_accent: Color32::WHITE,
-    green: Color32::from_rgb(0x15, 0x80, 0x3d),
+    green: Color32::from_rgb(0x16, 0x65, 0x34),
     on_green: Color32::WHITE,
-    red: Color32::from_rgb(0xdc, 0x26, 0x26),
-    amber: Color32::from_rgb(0xb4, 0x53, 0x09),
+    red: Color32::from_rgb(0xb9, 0x1c, 0x1c),
+    amber: Color32::from_rgb(0x98, 0x46, 0x0b),
     text: Color32::from_rgb(0x18, 0x1e, 0x2a),
     secondary: Color32::from_rgb(0x43, 0x4e, 0x63),
     muted: Color32::from_rgb(0x5c, 0x68, 0x80),
@@ -179,12 +192,129 @@ pub fn apply(ctx: &egui::Context, theme: Theme) {
     ctx.set_visuals(visuals(theme));
 }
 
+/// The WCAG contrast ratio of two opaque colours: from 1 (no difference) to 21 (black on white). Text is legible at
+/// 4.5 or more (WCAG AA for normal text).
+pub fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    let (light, dark) = if la >= lb { (la, lb) } else { (lb, la) };
+    (light + 0.05) / (dark + 0.05)
+}
+
+/// The WCAG relative luminance of an opaque colour, from 0 (black) to 1 (white).
+fn relative_luminance(c: Color32) -> f64 {
+    let linear = |channel: u8| {
+        let s = f64::from(channel) / 255.0;
+        if s <= 0.039_28 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn luma(c: Color32) -> f32 {
         0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b())
+    }
+
+    /// The window modules: every screen the dock and the Windows manager draw. They take their colours from the
+    /// palette and never from a literal, so the two themes stay consistent.
+    const WINDOW_MODULES: &[(&str, &str)] = &[
+        ("docker_apps_ui.rs", include_str!("docker_apps_ui.rs")),
+        ("container_editor.rs", include_str!("container_editor.rs")),
+        ("file_editor.rs", include_str!("file_editor.rs")),
+        ("compose_window.rs", include_str!("compose_window.rs")),
+        ("commit_window.rs", include_str!("commit_window.rs")),
+        ("install_window.rs", include_str!("install_window.rs")),
+        ("dockerfile_window.rs", include_str!("dockerfile_window.rs")),
+        ("widgets.rs", include_str!("widgets.rs")),
+    ];
+
+    /// The names after each `Color32::` in `source`, such as `from_rgb` or `WHITE`.
+    fn color32_names(source: &str) -> Vec<String> {
+        source
+            .match_indices("Color32::")
+            .map(|(at, marker)| {
+                source[at + marker.len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_literal_scanner_sees_a_hard_coded_colour() {
+        assert_eq!(color32_names("let c = Color32::from_rgb(1, 2, 3); let w = egui::Color32::WHITE;"), ["from_rgb", "WHITE"]);
+        assert_eq!(color32_names("fill: Color32::TRANSPARENT, stroke: pal.divider"), ["TRANSPARENT"]);
+    }
+
+    #[test]
+    fn window_modules_take_their_colours_from_the_palette_only() {
+        for (file, source) in WINDOW_MODULES {
+            for name in color32_names(source) {
+                assert_eq!(
+                    name, "TRANSPARENT",
+                    "{file} uses Color32::{name}: take the colour from a theme::Palette field instead"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn contrast_ratio_matches_the_wcag_definition() {
+        assert!((contrast_ratio(Color32::BLACK, Color32::WHITE) - 21.0).abs() < 1e-9, "black on white is 21:1");
+        assert!((contrast_ratio(Color32::WHITE, Color32::WHITE) - 1.0).abs() < 1e-9, "the same colour is 1:1");
+        let mid = Color32::from_rgb(0x76, 0x76, 0x76);
+        assert!((contrast_ratio(mid, Color32::WHITE) - contrast_ratio(Color32::WHITE, mid)).abs() < 1e-12, "symmetric");
+    }
+
+    /// Every text colour of a palette reads on every surface of its theme, and the two text colours on the accent
+    /// and green buttons read on their fills.
+    fn check_palette_contrast(theme: Theme) {
+        let v = visuals(theme);
+        let p = palette_for(theme);
+        let surfaces = [("panel", v.panel_fill), ("window", v.window_fill), ("faint", v.faint_bg_color), ("extreme", v.extreme_bg_color), ("chip", p.chip_bg)];
+        let texts = [("text", p.text), ("secondary", p.secondary), ("muted", p.muted), ("accent", p.accent), ("green", p.green), ("red", p.red), ("amber", p.amber)];
+        let mut failures = Vec::new();
+        for (surface_name, surface) in surfaces {
+            for (text_name, text) in texts {
+                let ratio = contrast_ratio(text, surface);
+                if ratio < 4.5 {
+                    failures.push(format!("{text_name} on {surface_name} is {ratio:.2}:1"));
+                }
+            }
+        }
+        for (label, text, fill) in [("the text on the accent button", p.on_accent, p.accent), ("the text on the green button", p.on_green, p.green)] {
+            let ratio = contrast_ratio(text, fill);
+            if ratio < 4.5 {
+                failures.push(format!("{label} is {ratio:.2}:1"));
+            }
+        }
+        assert!(failures.is_empty(), "{theme:?} palette below 4.5:1: {failures:?}");
+    }
+
+    #[test]
+    fn the_dark_palette_reads_on_every_surface() {
+        check_palette_contrast(Theme::Dark);
+    }
+
+    #[test]
+    fn the_light_palette_reads_on_every_surface() {
+        check_palette_contrast(Theme::Light);
+    }
+
+    #[test]
+    fn the_saved_theme_names_map_to_the_shared_themes() {
+        use dockerkit::dock_settings::Theme as Saved;
+        assert_eq!(Theme::from(Saved::Dark), Theme::Dark);
+        assert_eq!(Theme::from(Saved::Light), Theme::Light);
+    }
+
+    #[test]
+    fn the_palette_for_a_theme_is_the_one_the_visuals_match() {
+        assert!(visuals(Theme::Dark).dark_mode && palette_for(Theme::Dark) == DARK);
+        assert!(!visuals(Theme::Light).dark_mode && palette_for(Theme::Light) == LIGHT);
     }
 
     #[test]

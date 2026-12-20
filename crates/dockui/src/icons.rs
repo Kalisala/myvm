@@ -14,19 +14,6 @@ use resvg::{tiny_skia, usvg};
 use crate::i18n;
 use crate::theme;
 
-/// Colors shared by the logo and the UI chrome (dark defaults; prefer `theme::palette(ui)` for
-/// theme-adaptive colors).
-#[allow(dead_code)]
-pub mod palette {
-    use eframe::egui::Color32;
-
-    pub const ACCENT: Color32 = Color32::from_rgb(0x7a, 0xa2, 0xf7);
-    pub const GREEN: Color32 = Color32::from_rgb(0x9e, 0xce, 0x6a);
-    pub const RED: Color32 = Color32::from_rgb(0xf7, 0x76, 0x8e);
-    pub const AMBER: Color32 = Color32::from_rgb(0xe0, 0xaf, 0x68);
-    pub const MUTED: Color32 = Color32::from_rgb(0x9a, 0xa5, 0xce);
-}
-
 /// One UI glyph from `assets/icons/`.
 ///
 /// The whole asset set is kept even where the UI does not use every glyph yet.
@@ -595,8 +582,8 @@ mod tests {
         let ctx = Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = icon_button(ui, Icon::Plus, "New VM", palette::ACCENT);
-                let _ = small_icon_button(ui, Icon::Refresh, "Refresh USB", palette::MUTED);
+                let _ = icon_button(ui, Icon::Plus, "New VM", theme::DARK.accent);
+                let _ = small_icon_button(ui, Icon::Refresh, "Refresh USB", theme::DARK.muted);
                 let _ = tab_button(ui, Icon::Info, "Overview", true);
                 let _ = ghost_button(ui, Icon::Refresh, 16.0, "Refresh VMs");
                 let _ = status_dot(ui, true);

@@ -17,5 +17,6 @@ pub mod host;
 pub mod i18n;
 pub mod icons;
 pub mod install_window;
+pub mod settings_popover;
 pub mod theme;
 pub mod widgets;

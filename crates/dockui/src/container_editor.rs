@@ -747,8 +747,10 @@ impl ContainerEditor {
             .color(pal.secondary),
         );
         if let Some(warning) = self.state.warning() {
+            // Red only when data would really be lost. "Kept in a new image" is a note, so it is amber.
+            let tone = if warning.data_is_lost() { pal.red } else { pal.amber };
             ui.add_space(4.0);
-            ui.colored_label(pal.red, i18n::loss_warning_text(l, &warning));
+            ui.colored_label(tone, i18n::loss_warning_text(l, &warning));
         }
         if self.state.keep_layer_changes() {
             ui.add_space(4.0);
