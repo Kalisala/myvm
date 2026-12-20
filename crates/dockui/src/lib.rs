@@ -9,6 +9,7 @@
 
 pub mod audio_popover;
 pub mod container_editor;
+pub mod desktop_popover;
 pub mod cleanup_window;
 pub mod commit_window;
 pub mod compose_window;

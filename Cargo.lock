@@ -1025,6 +1025,7 @@ version = "0.2.2"
 dependencies = [
  "dockerkit",
  "eframe",
+ "png 0.18.1",
  "resvg",
  "serde",
 ]

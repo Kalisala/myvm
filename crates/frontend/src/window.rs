@@ -6,6 +6,7 @@
 //! used before the loop exists, and it wakes the loop through the event loop proxy.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use devices::input::{KeyCode, MouseButtons};
@@ -59,6 +60,15 @@ pub enum DisplayState {
     Visible { width: u32, height: u32 },
 }
 
+/// Receives the files dropped on the window (phase 4c). Each call runs on the event loop's thread, so it must return at
+/// once: a copy belongs on another thread. Set it with [`DisplayController::set_file_drop`].
+pub trait FileDrop: Send + Sync {
+    /// One dropped file or folder. A drop of several items arrives as several calls.
+    fn dropped(&self, path: PathBuf);
+    /// Files are dragged over the window (`true`), or leave it again without a drop (`false`).
+    fn hovered(&self, _on: bool) {}
+}
+
 /// What closing the window does.
 pub enum CloseAction {
     /// Hide the window: its render thread stops and the VM keeps running. A later
@@ -89,6 +99,7 @@ pub struct DisplayController {
 struct ControllerInner {
     model: Mutex<DisplayModel>,
     waker: Mutex<Option<Box<dyn LoopWaker>>>,
+    drop_sink: Mutex<Option<Arc<dyn FileDrop>>>,
 }
 
 /// Wakes the event loop so that it re-checks the requested display state.
@@ -130,6 +141,25 @@ impl DisplayController {
         self.update(DisplayModel::quit);
     }
 
+    /// Show `notice` after the key hint in the window title, or clear it with `None`. The title is set again at once.
+    pub fn set_notice(&self, notice: Option<String>) {
+        self.update(|model| model.notice = notice);
+    }
+
+    /// The notice the title shows now.
+    pub fn notice(&self) -> Option<String> {
+        self.inner.model.lock().unwrap().notice.clone()
+    }
+
+    /// Send the files dropped on the window to `sink`. Without a sink, drops are ignored.
+    pub fn set_file_drop(&self, sink: Arc<dyn FileDrop>) {
+        *self.inner.drop_sink.lock().unwrap() = Some(sink);
+    }
+
+    fn file_drop(&self) -> Option<Arc<dyn FileDrop>> {
+        self.inner.drop_sink.lock().unwrap().clone()
+    }
+
     /// The requested window state.
     pub fn state(&self) -> DisplayState {
         self.inner.model.lock().unwrap().state
@@ -167,6 +197,8 @@ struct DisplayModel {
     /// A show was requested since the loop last opened or raised the window.
     raise: bool,
     quit_requested: bool,
+    /// The line after the key hint in the title, when there is one.
+    notice: Option<String>,
 }
 
 /// What the event loop must do to match the model.
@@ -338,7 +370,8 @@ impl VmApp {
         } else {
             " [Click to grab keyboard | F12: HUD]"
         };
-        win.set_title(&format!("{}{}", self.config.title, suffix));
+        let notice = self.controller.notice().map(|text| format!(" — {text}")).unwrap_or_default();
+        win.set_title(&format!("{}{suffix}{notice}", self.config.title));
     }
 
     fn release_all_keys(&mut self) {
@@ -488,7 +521,11 @@ impl ApplicationHandler<UserEvent> for VmApp {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::Reconcile => self.sync(event_loop),
+            UserEvent::Reconcile => {
+                self.sync(event_loop);
+                // A notice may have changed, and the title shows it.
+                self.update_title();
+            }
             UserEvent::GrabReleased => {
                 self.release_all_keys();
                 self.update_title();
@@ -536,6 +573,21 @@ impl ApplicationHandler<UserEvent> for VmApp {
                     }
                 }
                 self.update_title();
+            }
+            WindowEvent::HoveredFile(_) => {
+                if let Some(sink) = self.controller.file_drop() {
+                    sink.hovered(true);
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                if let Some(sink) = self.controller.file_drop() {
+                    sink.hovered(false);
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                if let Some(sink) = self.controller.file_drop() {
+                    sink.dropped(path);
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
@@ -818,6 +870,28 @@ mod tests {
         let other = controller.clone();
         other.show(640, 480);
         assert_eq!(controller.state(), DisplayState::Visible { width: 640, height: 480 });
+    }
+
+    #[test]
+    fn a_notice_is_kept_until_it_is_cleared_and_drops_go_to_the_sink() {
+        struct Sink(Mutex<Vec<PathBuf>>);
+        impl FileDrop for Sink {
+            fn dropped(&self, path: PathBuf) {
+                self.0.lock().unwrap().push(path);
+            }
+        }
+        let controller = DisplayController::new();
+        assert_eq!(controller.notice(), None);
+        controller.set_notice(Some("copying".to_owned()));
+        assert_eq!(controller.notice().as_deref(), Some("copying"));
+        controller.set_notice(None);
+        assert_eq!(controller.notice(), None);
+
+        assert!(controller.file_drop().is_none(), "with no sink, drops are ignored");
+        let sink = Arc::new(Sink(Mutex::new(Vec::new())));
+        controller.set_file_drop(sink.clone());
+        controller.file_drop().unwrap().dropped(PathBuf::from("C:/x.txt"));
+        assert_eq!(sink.0.lock().unwrap().as_slice(), [PathBuf::from("C:/x.txt")]);
     }
 
     #[test]

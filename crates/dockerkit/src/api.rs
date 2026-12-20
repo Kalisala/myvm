@@ -1822,18 +1822,16 @@ pub fn get_archive(port: u16, id: &str, path: &str) -> Result<Vec<u8>, String> {
 /// Unpack the tar archive `tar` into directory `dir` of container `id`, from `PUT /containers/{id}/archive?path=`.
 /// The directory must exist. Works on a stopped container. Files take the owner the archive gives them (root).
 pub fn put_archive(port: u16, id: &str, dir: &str, tar: &[u8]) -> Result<(), String> {
+    put_archive_timeout(port, id, dir, tar, CONTAINER_ACTION_TIMEOUT)
+}
+
+/// [`put_archive`] with a timeout of its own, for an archive too big for the default one (a drop of many files).
+pub fn put_archive_timeout(port: u16, id: &str, dir: &str, tar: &[u8], timeout: Duration) -> Result<(), String> {
     if !valid_container_ref(id) {
         return Err(format!("'{id}' is not a container id"));
     }
     let target = format!("/containers/{id}/archive?path={}", encode_query(dir));
-    let resp = request_full(
-        port,
-        "PUT",
-        &target,
-        &[("Content-Type", "application/x-tar")],
-        Some(tar),
-        CONTAINER_ACTION_TIMEOUT,
-    )
+    let resp = request_full(port, "PUT", &target, &[("Content-Type", "application/x-tar")], Some(tar), timeout)
     .map_err(|e| format!("PUT {target}: {e}"))?;
     if (200..300).contains(&resp.status) {
         Ok(())

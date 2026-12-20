@@ -37,6 +37,8 @@ use dockerkit::recreate::RecreateStep;
 use dockerkit::state::EngineView;
 use dockerkit::templates::{AppTemplate, OpenSpec};
 use dockerkit::image_cleanup::{Reason, RemoveFailure, RowStatus, Summary};
+use dockerkit::desktop_view_state::ViewError;
+use dockerkit::drop_copy::{CopyPlan, DropError};
 use dockerkit::ui_state::{RunStage, size_mib};
 
 /// Supported UI locales.
@@ -819,6 +821,20 @@ pub enum DockLabel {
     SoundFailed,
     /// The sound popover while the desktop's state has not been read yet.
     SoundReading,
+    /// The top bar's button that opens the Desktop popover (open windows and a picture of the desktop).
+    DesktopButton,
+    /// The heading of the window list in the Desktop popover.
+    DesktopWindows,
+    /// The list is empty: the desktop has no windows open.
+    DesktopNoWindows,
+    /// The first read of the desktop is still running.
+    DesktopLoading,
+    /// The heading of the desktop picture.
+    DesktopPicture,
+    /// The picture came back but could not be decoded.
+    DesktopPictureBad,
+    /// The small note under the popover: how often it refreshes.
+    DesktopRefreshHint,
 }
 
 impl DockLabel {
@@ -839,6 +855,13 @@ impl DockLabel {
         DockLabel::Volume,
         DockLabel::SoundReading,
         DockLabel::SoundFailed,
+        DockLabel::DesktopButton,
+        DockLabel::DesktopWindows,
+        DockLabel::DesktopNoWindows,
+        DockLabel::DesktopLoading,
+        DockLabel::DesktopPicture,
+        DockLabel::DesktopPictureBad,
+        DockLabel::DesktopRefreshHint,
     ];
 }
 
@@ -867,6 +890,15 @@ pub fn dock_label(l: Locale, label: DockLabel) -> &'static str {
         DockLabel::Volume => l.pick("Volume", "音量"),
         DockLabel::SoundReading => l.pick("Reading the desktop's sound…", "正在讀取桌面的聲音…"),
         DockLabel::SoundFailed => l.pick("The desktop sound did not respond:", "桌面聲音沒有回應："),
+        DockLabel::DesktopButton => l.pick("Desktop", "桌面"),
+        DockLabel::DesktopWindows => l.pick("Open windows", "開啟的視窗"),
+        DockLabel::DesktopNoWindows => l.pick("No windows are open.", "沒有開啟的視窗。"),
+        DockLabel::DesktopLoading => l.pick("Reading the desktop…", "正在讀取桌面…"),
+        DockLabel::DesktopPicture => l.pick("The desktop now", "目前的桌面"),
+        DockLabel::DesktopPictureBad => l.pick("The picture of the desktop could not be read.", "無法讀取桌面畫面。"),
+        DockLabel::DesktopRefreshHint => {
+            l.pick("Refreshes every 3 seconds while this is open.", "開啟時每 3 秒更新一次。")
+        }
     }
 }
 
@@ -2211,6 +2243,106 @@ pub fn delete_done_text(l: Locale, project: &str) -> String {
     }
 }
 
+// ----- the Desktop popover's errors, and the files dropped on the display window (phase 4c) --------
+
+/// The one sentence the Desktop popover shows when a read of the desktop fails.
+pub fn desktop_error_text(l: Locale, error: ViewError) -> &'static str {
+    match error {
+        ViewError::NotRunning => l.pick(
+            "The desktop is not running, so its windows cannot be read.",
+            "桌面未在執行，無法讀取其視窗。",
+        ),
+        ViewError::Unauthorized => l.pick(
+            "The desktop agent refused the token. The next read asks for it again.",
+            "桌面代理拒絕了權杖，下次讀取時會重新取得。",
+        ),
+        ViewError::Disabled => l.pick("The desktop agent is switched off.", "桌面代理已關閉。"),
+        ViewError::Timeout => l.pick("The desktop agent did not answer in time.", "桌面代理未在時限內回應。"),
+        ViewError::Other => l.pick(
+            "The desktop agent or the engine gave an answer that was not expected.",
+            "桌面代理或引擎回傳了無法辨識的內容。",
+        ),
+    }
+}
+
+/// The line the window title shows while files are dragged over it.
+pub fn drop_hint_text(l: Locale) -> &'static str {
+    l.pick("Drop to copy into the engine's inbox", "拖放即可複製到引擎的收件匣")
+}
+
+/// The line the window title shows while a drop is being copied.
+pub fn drop_progress_text(l: Locale, count: usize) -> String {
+    match l {
+        Locale::EnUs if count == 1 => "Copying 1 item to the inbox…".to_owned(),
+        Locale::EnUs => format!("Copying {count} items to the inbox…"),
+        Locale::ZhTw => format!("正在將 {count} 個項目複製到收件匣…"),
+    }
+}
+
+/// The line the window title shows when a copy ends: what was copied, and what was renamed or refused.
+pub fn drop_result_text(l: Locale, result: &Result<CopyPlan, DropError>) -> String {
+    let plan = match result {
+        Ok(plan) => plan,
+        Err(error) => return drop_error_text(l, error),
+    };
+    let s = plan.summary();
+    let size = size_mib(s.bytes);
+    let mut text = match l {
+        Locale::EnUs if s.items == 1 => {
+            format!("Copied 1 item to the inbox: {} files, {} folders, {size}.", s.files, s.folders)
+        }
+        Locale::EnUs => {
+            format!("Copied {} items to the inbox: {} files, {} folders, {size}.", s.items, s.files, s.folders)
+        }
+        Locale::ZhTw => format!("已將 {} 個項目複製到收件匣：{} 個檔案、{} 個資料夾，共 {size}。", s.items, s.files, s.folders),
+    };
+    if s.renamed > 0 {
+        text.push_str(&match l {
+            Locale::EnUs => format!(" {} renamed.", s.renamed),
+            Locale::ZhTw => format!(" 已改名 {} 個。", s.renamed),
+        });
+    }
+    if s.skipped > 0 {
+        text.push_str(&match l {
+            Locale::EnUs => format!(" {} refused: links, special files or names that cannot be used.", s.skipped),
+            Locale::ZhTw => format!(" 已略過 {} 個（連結、特殊檔案或無法使用的名稱）。", s.skipped),
+        });
+    }
+    text
+}
+
+/// The sentence for a copy that did not happen.
+pub fn drop_error_text(l: Locale, error: &DropError) -> String {
+    match error {
+        DropError::NotRunning => {
+            l.pick("The engine is not running, so nothing was copied.", "引擎未在執行，未複製任何檔案。").to_owned()
+        }
+        DropError::NoDock => l
+            .pick(
+                "The Docker desktop is off in this engine, so there is no inbox. Turn it on in the Docker settings.",
+                "此引擎未開啟 Docker 桌面，因此沒有收件匣。請在 Docker 設定中開啟。",
+            )
+            .to_owned(),
+        DropError::InboxNotFolder => l
+            .pick("/srv/myvm/inbox is a file, not a folder, so nothing was copied.", "/srv/myvm/inbox 是檔案而非資料夾，未複製任何檔案。")
+            .to_owned(),
+        DropError::NothingToCopy => l
+            .pick(
+                "Nothing was copied: every dropped item is a link, a special file or has a name that cannot be used.",
+                "未複製任何檔案：拖入的項目都是連結、特殊檔案，或名稱無法使用。",
+            )
+            .to_owned(),
+        DropError::TooLarge { limit } => match l {
+            Locale::EnUs => format!("The dropped files are more than {} in all. Nothing was copied.", size_mib(*limit)),
+            Locale::ZhTw => format!("拖入的檔案合計超過 {}，未複製任何檔案。", size_mib(*limit)),
+        },
+        DropError::Engine(text) => match l {
+            Locale::EnUs => format!("The copy failed: {text}"),
+            Locale::ZhTw => format!("複製失敗：{text}"),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3137,6 +3269,87 @@ mod dock_text_tests {
                 &cleanup_row_status_text(Locale::ZhTw, status),
                 &format!("{status:?}"),
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod desktop_and_drop_tests {
+    use super::*;
+    use dockerkit::drop_copy::{MAX_DROP_BYTES, Placed, Skipped, SkipReason};
+
+    #[test]
+    fn every_desktop_error_reads_in_both_languages_and_differs() {
+        for error in [
+            ViewError::NotRunning,
+            ViewError::Unauthorized,
+            ViewError::Disabled,
+            ViewError::Timeout,
+            ViewError::Other,
+        ] {
+            let (en, zh) = (desktop_error_text(Locale::EnUs, error), desktop_error_text(Locale::ZhTw, error));
+            assert!(!en.is_empty() && !zh.is_empty(), "{error:?}");
+            assert_ne!(en, zh, "{error:?}");
+            assert!(en.ends_with('.') && zh.ends_with('。'), "one plain sentence: {error:?}");
+        }
+    }
+
+    #[test]
+    fn every_drop_error_reads_in_both_languages_and_differs() {
+        let errors = [
+            DropError::NotRunning,
+            DropError::NoDock,
+            DropError::InboxNotFolder,
+            DropError::NothingToCopy,
+            DropError::TooLarge { limit: MAX_DROP_BYTES },
+            DropError::Engine("boom".to_owned()),
+        ];
+        for error in &errors {
+            let (en, zh) = (drop_error_text(Locale::EnUs, error), drop_error_text(Locale::ZhTw, error));
+            assert!(!en.is_empty() && !zh.is_empty(), "{error:?}");
+            assert_ne!(en, zh, "{error:?}");
+        }
+        assert!(drop_error_text(Locale::EnUs, &DropError::TooLarge { limit: MAX_DROP_BYTES }).contains("512 MB"));
+        assert!(drop_error_text(Locale::ZhTw, &DropError::Engine("boom".into())).contains("boom"));
+    }
+
+    #[test]
+    fn the_drop_result_names_its_counts_and_its_renames_and_refusals_in_both_languages() {
+        let plan = CopyPlan {
+            dirs: vec![],
+            files: vec![dockerkit::drop_copy::PlannedFile { item: 0, tar_name: "srv/myvm/inbox/a".into(), size: 1 << 20 }],
+            placed: vec![Placed { root: 0, name: "a (2).txt".into(), renamed_from: Some("a.txt".into()) }],
+            skipped: vec![Skipped { root: "l".into(), rel: String::new(), reason: SkipReason::Link }],
+            bytes: 1 << 20,
+        };
+        let en = drop_result_text(Locale::EnUs, &Ok(plan.clone()));
+        assert!(en.contains("Copied 1 item") && en.contains("1 files") && en.contains("1 MB"), "{en}");
+        assert!(en.contains("1 renamed") && en.contains("1 refused"), "{en}");
+        let zh = drop_result_text(Locale::ZhTw, &Ok(plan));
+        assert!(zh.contains("1 個項目") && zh.contains("已改名 1 個") && zh.contains("已略過 1 個"), "{zh}");
+        assert_ne!(en, zh);
+    }
+
+    #[test]
+    fn the_drop_progress_and_hint_read_in_both_languages() {
+        assert_ne!(drop_hint_text(Locale::EnUs), drop_hint_text(Locale::ZhTw));
+        assert_eq!(drop_progress_text(Locale::EnUs, 1), "Copying 1 item to the inbox…");
+        assert!(drop_progress_text(Locale::EnUs, 3).contains('3'));
+        assert!(drop_progress_text(Locale::ZhTw, 3).contains('3'));
+    }
+
+    #[test]
+    fn the_desktop_labels_are_listed_for_the_completeness_test() {
+        for label in [
+            DockLabel::DesktopButton,
+            DockLabel::DesktopWindows,
+            DockLabel::DesktopNoWindows,
+            DockLabel::DesktopLoading,
+            DockLabel::DesktopPicture,
+            DockLabel::DesktopPictureBad,
+            DockLabel::DesktopRefreshHint,
+        ] {
+            assert!(DockLabel::ALL.contains(&label), "{label:?} is not in DockLabel::ALL");
         }
     }
 }

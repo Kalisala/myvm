@@ -7,10 +7,13 @@
 //! Environment:
 //! - `MYVM_DOCKER_PORT`: the engine's API port on `127.0.0.1` (default 2375).
 //! - `MYVM_LOCALE`: `en-US` or `zh-TW` (default en-US). A language saved in the settings wins over it.
+//! - `MYVM_AGENT_PORT`: the desktop agent's port on `127.0.0.1` (default 0: the agent is off, and the Desktop popover
+//!   is not shown). The dock reads the agent's token from the engine (see `desktop_read`).
 //!
 //! The dock's own settings (UI scale, theme, language) are in `/data/settings.json` (see `dockerkit::dock_settings`).
 
 mod app;
+mod desktop_read;
 mod host;
 mod logic;
 mod sound;
@@ -28,7 +31,8 @@ use eframe::egui;
 fn main() -> ExitCode {
     let port = env::var("MYVM_DOCKER_PORT").ok();
     let locale = env::var("MYVM_LOCALE").ok();
-    let config = match logic::parse_config(port.as_deref(), locale.as_deref()) {
+    let agent_port = env::var("MYVM_AGENT_PORT").ok();
+    let config = match logic::parse_config(port.as_deref(), locale.as_deref(), agent_port.as_deref()) {
         Ok(config) => config,
         Err(error) => {
             eprintln!("myvm-dock: {error}");

@@ -35,6 +35,7 @@ use machine::pc::{StopHandle, StopReason};
 use crate::docker::publish::PublishTarget;
 #[cfg(windows)]
 use crate::docker::clipboard::ClipboardBridge;
+use crate::docker::inbox::DropBridge;
 use crate::docker::publish::DockerPublisher;
 use crate::docker::shares::SharesHost;
 
@@ -71,6 +72,9 @@ options:
   --docker-shares <vm.toml>
                         serve the Windows folders of [[docker.shares]] to the engine (read-only
                         or read-write per share) and mount them there; used by `myvm docker`
+  --docker-config <vm.toml>
+                        copy files dropped on the window into the engine's inbox, with the Docker
+                        settings read from this engine config; used by `myvm docker`
   --until <text>        stop with success when this text appears on the serial console
   --stats               print exit statistics at the end
   --debugcon <file|->   write port 0x402 output to a file, or to stderr with '-'
@@ -127,6 +131,8 @@ pub struct Options {
     pub clipboard_config: Option<PathBuf>,
     /// The engine's `vm.toml`, for the shared Windows folders (phase 5b-2). Read again every few seconds.
     pub docker_shares: Option<PathBuf>,
+    /// The engine's `vm.toml`, for the file drop onto the window (phase 4c): the API port of the engine.
+    pub docker_config: Option<PathBuf>,
 }
 
 impl Options {
@@ -205,6 +211,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut docker_publish = None;
     let mut clipboard_config = None;
     let mut docker_shares = None;
+    let mut docker_config = None;
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -264,6 +271,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--clipboard-config" => clipboard_config = Some(PathBuf::from(value()?)),
             "--docker-shares" => docker_shares = Some(PathBuf::from(value()?)),
+            "--docker-config" => docker_config = Some(PathBuf::from(value()?)),
             "--stats" => stats = true,
             "--debugcon" => debugcon = Some(value()?),
             "--until" => until = Some(value()?),
@@ -338,6 +346,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         docker_publish,
         clipboard_config,
         docker_shares,
+        docker_config,
     })
 }
 
@@ -618,6 +627,9 @@ fn boot_gui(
     let vm_controller = controller.clone();
     // The clipboard sync (phase 4b) runs while the window is visible. It stops when the thread is dropped at the end of
     // this function, after the window has closed.
+    // Files dropped on the window are copied into the engine's inbox (phase 4c). The bridge lasts as long as the window
+    // thread does, like the clipboard sync below.
+    let _drop = opts.docker_config.as_ref().map(|config| DropBridge::start(config.clone(), controller.clone()));
     let _clipboard = match &opts.clipboard_config {
         Some(config) => match ClipboardBridge::start(config.clone(), controller.clone()) {
             Ok(bridge) => Some(bridge),
@@ -1304,6 +1316,14 @@ mod tests {
         assert!(parse(&args(&["--firmware", "fw", "--forward", "x:y"])).unwrap_err().contains("--forward"));
         let conflict = parse(&args(&["--firmware", "fw", "--no-net", "--forward", "80:80"])).unwrap_err();
         assert!(conflict.contains("--no-net"), "{conflict}");
+    }
+
+    #[test]
+    fn parses_docker_config_and_keeps_it_optional() {
+        let o = parse(&args(&["--firmware", "fw", "--docker-config", "C:/vms/d/vm.toml"])).unwrap();
+        assert_eq!(o.docker_config, Some(PathBuf::from("C:/vms/d/vm.toml")));
+        assert_eq!(parse(&args(&["--firmware", "fw"])).unwrap().docker_config, None);
+        assert!(parse(&args(&["--firmware", "fw", "--docker-config"])).is_err(), "the flag needs a path");
     }
 
     #[test]

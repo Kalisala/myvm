@@ -649,6 +649,11 @@ pub fn build_boot_args(entry: &VmEntry, gui: bool) -> Vec<String> {
         args.push("--docker-shares".to_owned());
         args.push(entry.config_path.display().to_string());
     }
+    // The file drop onto the window (phase 4c) reads the engine's API port from the same config.
+    if def.docker.is_some() {
+        args.push("--docker-config".to_owned());
+        args.push(entry.config_path.display().to_string());
+    }
     if let Some(docker) = &def.docker
         && docker.auto_publish
     {
@@ -950,6 +955,12 @@ mod tests {
         def.docker = Some(DockerSettings { desktop: true, ..DockerSettings::default() });
         let mut entry = VmEntry { dir: PathBuf::from("vm"), config_path: PathBuf::from("vm/vm.toml"), def };
         assert_eq!(config_arg(&build_boot_args(&entry, true)).as_deref(), Some("vm/vm.toml"));
+        // The file drop (phase 4c) reads the API port from the same config, whether or not the agent is on.
+        let drop_arg = |args: &[String]| args.windows(2).find(|w| w[0] == "--docker-config").map(|w| w[1].clone());
+        assert_eq!(drop_arg(&build_boot_args(&entry, true)).as_deref(), Some("vm/vm.toml"));
+        entry.def.docker = None;
+        assert_eq!(drop_arg(&build_boot_args(&entry, true)), None, "no docker settings, no file drop");
+        entry.def.docker = Some(DockerSettings { desktop: true, ..DockerSettings::default() });
 
         // The sync is read from the file, so the switch in the manager needs no reboot: the arg does not depend on it.
         entry.def.docker = Some(DockerSettings { clipboard_sync: false, ..DockerSettings::default() });

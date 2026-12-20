@@ -40,12 +40,26 @@ pub struct Config {
     pub port: u16,
     /// The language of the UI at start.
     pub locale: Locale,
+    /// The desktop agent's port on `127.0.0.1`, for the Desktop popover. 0 means the agent is off, and the popover is
+    /// not shown.
+    pub agent_port: u16,
 }
 
-/// Build the settings from the two environment values (`None` when unset). The values are passed in
-/// so the tests need no environment. An unset or blank value takes the default: port 2375, en-US.
-pub fn parse_config(port: Option<&str>, locale: Option<&str>) -> Result<Config, String> {
-    Ok(Config { port: parse_port(port)?, locale: parse_locale(locale)? })
+/// Build the settings from the environment values (`None` when unset). The values are passed in so the tests need no
+/// environment. An unset or blank value takes the default: port 2375, en-US, and the agent off (0).
+pub fn parse_config(port: Option<&str>, locale: Option<&str>, agent_port: Option<&str>) -> Result<Config, String> {
+    Ok(Config { port: parse_port(port)?, locale: parse_locale(locale)?, agent_port: parse_agent_port(agent_port)? })
+}
+
+/// The desktop agent's port from `MYVM_AGENT_PORT`. Unset or blank means 0, the agent is off. Otherwise it is a TCP port.
+fn parse_agent_port(text: Option<&str>) -> Result<u16, String> {
+    match non_blank(text) {
+        None => Ok(0),
+        Some(text) => match text.parse::<u16>() {
+            Ok(port) => Ok(port),
+            Err(_) => Err(format!("MYVM_AGENT_PORT must be a TCP port from 0 to 65535, not '{text}'")),
+        },
+    }
 }
 
 fn non_blank(text: Option<&str>) -> Option<&str> {
@@ -232,35 +246,35 @@ mod tests {
 
     #[test]
     fn port_defaults_to_the_engine_port_when_unset_or_blank() {
-        assert_eq!(parse_config(None, None).unwrap().port, DEFAULT_API_PORT);
-        assert_eq!(parse_config(Some(""), None).unwrap().port, DEFAULT_API_PORT);
-        assert_eq!(parse_config(Some("   "), None).unwrap().port, DEFAULT_API_PORT);
+        assert_eq!(parse_config(None, None, None).unwrap().port, DEFAULT_API_PORT);
+        assert_eq!(parse_config(Some(""), None, None).unwrap().port, DEFAULT_API_PORT);
+        assert_eq!(parse_config(Some("   "), None, None).unwrap().port, DEFAULT_API_PORT);
     }
 
     #[test]
     fn port_reads_a_valid_number_with_surrounding_space() {
-        assert_eq!(parse_config(Some(" 2376 "), None).unwrap().port, 2376);
+        assert_eq!(parse_config(Some(" 2376 "), None, None).unwrap().port, 2376);
     }
 
     #[test]
     fn port_rejects_zero_out_of_range_and_text() {
         for bad in ["0", "65536", "-1", "abc", "2375x"] {
-            let err = parse_config(Some(bad), None).unwrap_err();
+            let err = parse_config(Some(bad), None, None).unwrap_err();
             assert!(err.contains("MYVM_DOCKER_PORT"), "{bad}: {err}");
         }
     }
 
     #[test]
     fn locale_defaults_to_en_us_and_accepts_both_tags_in_any_case() {
-        assert_eq!(parse_config(None, None).unwrap().locale, Locale::EnUs);
-        assert_eq!(parse_config(None, Some("en-US")).unwrap().locale, Locale::EnUs);
-        assert_eq!(parse_config(None, Some("zh-TW")).unwrap().locale, Locale::ZhTw);
-        assert_eq!(parse_config(None, Some("ZH-tw")).unwrap().locale, Locale::ZhTw);
+        assert_eq!(parse_config(None, None, None).unwrap().locale, Locale::EnUs);
+        assert_eq!(parse_config(None, Some("en-US"), None).unwrap().locale, Locale::EnUs);
+        assert_eq!(parse_config(None, Some("zh-TW"), None).unwrap().locale, Locale::ZhTw);
+        assert_eq!(parse_config(None, Some("ZH-tw"), None).unwrap().locale, Locale::ZhTw);
     }
 
     #[test]
     fn locale_rejects_other_languages() {
-        let err = parse_config(None, Some("fr-FR")).unwrap_err();
+        let err = parse_config(None, Some("fr-FR"), None).unwrap_err();
         assert!(err.contains("MYVM_LOCALE") && err.contains("fr-FR"), "{err}");
     }
 
@@ -473,4 +487,13 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn the_agent_port_is_off_unless_it_is_given() {
+        assert_eq!(parse_config(None, None, None).unwrap().agent_port, 0, "unset: the agent is off");
+        assert_eq!(parse_config(None, None, Some(" ")).unwrap().agent_port, 0, "blank: off");
+        assert_eq!(parse_config(None, None, Some("7410")).unwrap().agent_port, 7410);
+        assert_eq!(parse_config(None, None, Some("0")).unwrap().agent_port, 0);
+        assert!(parse_config(None, None, Some("seven")).unwrap_err().contains("MYVM_AGENT_PORT"));
+    }
 }
