@@ -118,6 +118,10 @@ pub struct DockerSettings {
     /// terminal on the desktop, when the desktop is on).
     #[serde(default = "default_terminal")]
     pub terminal: String,
+    /// The host port that reaches the desktop agent (`myvm-agent`, guest port 7410). 0 turns the agent off. The
+    /// forward is on 127.0.0.1 only, like the API port (doc section 3.8, phase 4a).
+    #[serde(default = "default_agent_port")]
+    pub agent_port: u16,
 }
 
 fn default_docker_api_port() -> u16 {
@@ -138,6 +142,11 @@ pub const TERMINAL_FOOT: &str = "foot";
 fn default_terminal() -> String {
     TERMINAL_CONSOLE.to_owned()
 }
+/// The desktop agent's port, on the host and in the guest. It is the agent's `DEFAULT_PORT` (myvm-agent).
+pub const DEFAULT_AGENT_PORT: u16 = 7410;
+fn default_agent_port() -> u16 {
+    DEFAULT_AGENT_PORT
+}
 
 impl Default for DockerSettings {
     fn default() -> Self {
@@ -151,6 +160,7 @@ impl Default for DockerSettings {
             xkb_variant: String::new(),
             ime: false,
             terminal: default_terminal(),
+            agent_port: default_agent_port(),
         }
     }
 }
@@ -572,6 +582,13 @@ mod tests {
         assert_eq!(settings.xkb_variant, "");
         assert!(!settings.ime);
         assert_eq!(settings.terminal, "console");
+        // The agent port was added in phase 4a. A [docker] table written before it defaults to 7410 (on), and
+        // 0 turns the agent off, so the forward is never added for an engine that does not want it.
+        assert_eq!(settings.agent_port, 7410, "an old [docker] table gets the agent's port");
+        assert_eq!(DockerSettings::default().agent_port, DEFAULT_AGENT_PORT);
+        let agent_off: VmDefinition =
+            toml::from_str("name = \"d\"\nfirmware = \"fw\"\n[docker]\nagent_port = 0\n").unwrap();
+        assert_eq!(agent_off.docker.unwrap().agent_port, 0);
         let new_keys: VmDefinition = toml::from_str(
             "name = \"d\"\nfirmware = \"fw\"\n[docker]\nxkb_layout = \"de\"\nxkb_variant = \"nodeadkeys\"\nime = true\nterminal = \"foot\"\n",
         )
@@ -597,6 +614,7 @@ mod tests {
             xkb_variant: String::new(),
             ime: true,
             terminal: "foot".to_owned(),
+            agent_port: 0,
         });
         def.disk = Some(PathBuf::from("disk.qcow2"));
         def.usb_disks = vec![PathBuf::from("seed.img")];

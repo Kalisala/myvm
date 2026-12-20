@@ -1,6 +1,7 @@
 //! Portable Docker Engine code for MyVM: the engine's HTTP API, the curated app catalogue and the
 //! Docker Hub client. Nothing here touches Windows, so a Linux binary can reuse it.
 
+pub mod agent;
 pub mod api;
 pub mod appimage;
 pub mod commit_flow;

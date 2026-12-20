@@ -4,3 +4,4 @@
 **/*.Dockerfile text eol=lf
 **/Dockerfile.build text eol=lf
 apps/myvm/assets/desktop/labwc/*.xml text eol=lf
+**/Dockerfile.agent-build text eol=lf

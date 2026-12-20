@@ -2391,6 +2391,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "myvm-agent"
+version = "0.2.2"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "myvm-dock"
 version = "0.2.2"
 dependencies = [

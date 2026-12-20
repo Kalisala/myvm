@@ -626,6 +626,15 @@ pub fn build_boot_args(entry: &VmEntry, gui: bool) -> Vec<String> {
         args.push("--forward".to_owned());
         args.push(fwd.clone());
     }
+    // The desktop agent's forward (phase 4a). It is derived from the setting at each boot, so an engine made before
+    // the agent existed gets it too, and a forward the user already wrote for the same port is not doubled.
+    if let Some(docker) = &def.docker
+        && docker.agent_port != 0
+        && !def.forwards.iter().any(|f| f.ends_with(&format!(":{0}:{0}", docker.agent_port)))
+    {
+        args.push("--forward".to_owned());
+        args.push(dockerkit::agent::agent_forward_spec(docker.agent_port));
+    }
     if let Some(docker) = &def.docker
         && docker.auto_publish
     {
@@ -891,6 +900,29 @@ mod tests {
 
         entry.def.docker = None;
         assert!(!build_boot_args(&entry, false).iter().any(|a| a == "--docker-publish"));
+    }
+
+    #[test]
+    fn boot_args_forward_the_agent_port_on_loopback_unless_it_is_off_or_already_forwarded() {
+        use machine::vm_config::{DockerSettings, GuestPreset, VmDefinition};
+        let forward = |args: &[String]| args.windows(2).any(|w| w[0] == "--forward" && w[1] == "tcp:127.0.0.1:7410:7410");
+
+        let mut def = VmDefinition::for_preset("docker", GuestPreset::Linux, PathBuf::from("fw"));
+        def.docker = Some(DockerSettings::default());
+        let mut entry = VmEntry { dir: PathBuf::from("vm"), config_path: PathBuf::from("vm/vm.toml"), def };
+        assert!(forward(&build_boot_args(&entry, false)), "the default port is forwarded");
+
+        entry.def.docker = Some(DockerSettings { agent_port: 0, ..DockerSettings::default() });
+        assert!(!forward(&build_boot_args(&entry, false)), "agent_port 0 turns the forward off");
+
+        entry.def.docker = Some(DockerSettings::default());
+        entry.def.forwards = vec!["tcp:127.0.0.1:7410:7410".into()];
+        let count = build_boot_args(&entry, false).iter().filter(|a| a.as_str() == "tcp:127.0.0.1:7410:7410").count();
+        assert_eq!(count, 1, "a forward the user wrote for the same port is not doubled");
+
+        entry.def.forwards.clear();
+        entry.def.docker = None;
+        assert!(!forward(&build_boot_args(&entry, false)), "no docker settings, no agent forward");
     }
 
     #[test]

@@ -8,7 +8,10 @@
 //! and tested without a VM. The functions that talk to the engine are thin wrappers around them.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -64,6 +67,16 @@ const DOCK_RULE_SH: &str = include_str!("../../assets/desktop/dock-rule.sh");
 const RC_XML: &str = include_str!("../../assets/desktop/labwc/rc.xml");
 const MENU_XML: &str = include_str!("../../assets/desktop/labwc/menu.xml");
 
+/// The desktop agent's binary (`myvm-agent`, phase 4a). It is built by `scripts/build-agent.ps1` into the desktop
+/// assets folder (git-ignored), and an installation ships it next to `myvm.exe`. It is optional: without it the
+/// image has no agent and the desktop works as before.
+const AGENT_BINARY: &str = "myvm-agent";
+/// The folder of the agent binary in a development checkout, relative to the repository root.
+const AGENT_DEV_DIR: [&str; 4] = ["apps", "myvm", "assets", "desktop"];
+/// The folder of the build context that holds the agent. It is always in the context (possibly empty), so the
+/// Dockerfile's `COPY agent/` never depends on the binary being there.
+const AGENT_CONTEXT_DIR: &str = "agent";
+
 /// The desktop's settings that decide its image and its container: what [`ensure_desktop`] compares with the
 /// running container, and what [`desktop_spec`] puts in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,11 +114,43 @@ fn keyboard_label(layout: &str, variant: &str) -> String {
     if variant.is_empty() { layout.to_owned() } else { format!("{layout}/{variant}") }
 }
 
-/// The desktop image tag: `myvm/desktop:` and a hash of its files and of the Chinese input choice. The
-/// choice is part of the hash because it changes the image's packages, even though the files do not change.
+/// The desktop image's agent binary, read once per process. `None` when there is none: the image is then built
+/// without the agent. Looked up next to the executable first (an installation), then in the checkout's assets.
+pub fn agent_binary() -> Option<&'static [u8]> {
+    static AGENT: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            let path = find_agent_binary(exe.parent()?, |candidate| candidate.is_file())?;
+            fs::read(path).ok()
+        })
+        .as_deref()
+}
+
+/// Where the agent binary is, for an executable in `exe_dir`, with the file check passed in so the search is
+/// tested without a file system. The installed file wins over the checkout's.
+pub fn find_agent_binary(exe_dir: &Path, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let installed = exe_dir.join(AGENT_BINARY);
+    if exists(&installed) {
+        return Some(installed);
+    }
+    exe_dir
+        .ancestors()
+        .map(|dir| AGENT_DEV_DIR.iter().fold(dir.to_path_buf(), |path, part| path.join(part)).join(AGENT_BINARY))
+        .find(|candidate| exists(candidate))
+}
+
+/// The desktop image tag: `myvm/desktop:` and a hash of its files, of the Chinese input choice and of the agent
+/// binary when there is one. The choice is part of the hash because it changes the image's packages, even though
+/// the files do not change. The agent is part of it so a new agent build gives a new image.
 pub fn desktop_image_tag(ime: bool) -> String {
+    desktop_image_tag_with(ime, agent_binary())
+}
+
+/// [`desktop_image_tag`] for an agent binary given as bytes (`None` for no agent). Tested without the file system.
+pub fn desktop_image_tag_with(ime: bool, agent: Option<&[u8]>) -> String {
     let choice: &[u8] = if ime { b"ime:1" } else { b"ime:0" };
-    let parts: [&[u8]; 7] = [
+    let mut parts: Vec<&[u8]> = vec![
         DOCKERFILE.as_bytes(),
         ENTRY_SH.as_bytes(),
         POLLER_SH.as_bytes(),
@@ -114,6 +159,9 @@ pub fn desktop_image_tag(ime: bool) -> String {
         MENU_XML.as_bytes(),
         choice,
     ];
+    if let Some(agent) = agent {
+        parts.push(agent);
+    }
     format!("{DESKTOP_REPO}:{}", asset_hash(&parts))
 }
 
@@ -135,8 +183,10 @@ pub fn desktop_build_args(ime: bool) -> [(&'static str, &'static str); 1] {
 }
 
 /// The build context of the desktop image as a tar archive: the Dockerfile, the scripts it copies into the
-/// image, and the labwc configuration.
-pub fn desktop_context_tar() -> Result<Vec<u8>, String> {
+/// image, the labwc configuration, and the agent's folder. The folder holds `myvm-agent` when `agent` is given,
+/// and is empty otherwise: the Dockerfile copies the folder either way, so an image without the agent is built
+/// from the same Dockerfile.
+pub fn desktop_context_tar(agent: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let mut tar = TarBuilder::new();
     tar.add_file("Dockerfile", 0o644, DOCKERFILE.as_bytes())?;
     tar.add_file("entry.sh", 0o755, ENTRY_SH.as_bytes())?;
@@ -144,6 +194,10 @@ pub fn desktop_context_tar() -> Result<Vec<u8>, String> {
     tar.add_file("dock-rule.sh", 0o755, DOCK_RULE_SH.as_bytes())?;
     tar.add_file("rc.xml", 0o644, RC_XML.as_bytes())?;
     tar.add_file("menu.xml", 0o644, MENU_XML.as_bytes())?;
+    tar.add_dir(AGENT_CONTEXT_DIR, 0o755)?;
+    if let Some(binary) = agent {
+        tar.add_file(&format!("{AGENT_CONTEXT_DIR}/{AGENT_BINARY}"), 0o755, binary)?;
+    }
     Ok(tar.finish())
 }
 
@@ -259,7 +313,13 @@ pub fn ensure_desktop(port: u16, setup: &DesktopSetup, progress: &mut dyn FnMut(
         progress(DockerProgress::Info(
             "building the desktop image (the first time takes a few minutes)…".to_owned(),
         ));
-        let context = desktop_context_tar()?;
+        // The agent is optional: without its binary the image is built without it, and this line says so once per build.
+        if agent_binary().is_none() {
+            progress(DockerProgress::Log(format!(
+                "warning: no {AGENT_BINARY} binary was found (scripts/build-agent.ps1 builds it), so the desktop has no agent"
+            )));
+        }
+        let context = desktop_context_tar(agent_binary())?;
         let args = desktop_build_args(setup.ime);
         api::build_image_with_args(port, &tag, &args, &context, &mut |line| progress(DockerProgress::Log(line)))
             .map_err(|e| format!("build the desktop image: {e}"))?;
@@ -460,9 +520,9 @@ mod tests {
 
     #[test]
     fn context_tar_holds_the_assets_with_their_modes() {
-        let entries = read_back(&desktop_context_tar().unwrap());
+        let entries = read_back(&desktop_context_tar(None).unwrap());
         let names: Vec<&str> = entries.iter().map(|(name, _, _)| name.as_str()).collect();
-        assert_eq!(names, ["Dockerfile", "entry.sh", "poller.sh", "dock-rule.sh", "rc.xml", "menu.xml"]);
+        assert_eq!(names, ["Dockerfile", "entry.sh", "poller.sh", "dock-rule.sh", "rc.xml", "menu.xml", "agent/"]);
         assert_eq!(entries[0].1, 0o644);
         assert_eq!(entries[1].1, 0o755);
         assert_eq!(entries[3].1, 0o755, "the rule script runs as a file");
@@ -472,6 +532,50 @@ mod tests {
         assert_eq!(entries[2].2, POLLER_SH.as_bytes());
         assert_eq!(entries[4].2, RC_XML.as_bytes());
         assert_eq!(entries[5].2, MENU_XML.as_bytes());
+    }
+
+    #[test]
+    fn the_agent_is_in_the_context_only_when_there_is_a_binary() {
+        let with = read_back(&desktop_context_tar(Some(b"\x7fELF agent")).unwrap());
+        let agent: Vec<&(String, u32, Vec<u8>)> = with.iter().filter(|(n, _, _)| n.ends_with("myvm-agent")).collect();
+        assert_eq!(agent.len(), 1, "{with:?}");
+        assert_eq!(agent[0].0, "agent/myvm-agent");
+        assert_eq!(agent[0].1, 0o755, "the agent runs as a file");
+        assert_eq!(agent[0].2, b"\x7fELF agent");
+        assert!(with.iter().any(|(n, _, _)| n == "agent/"), "the folder is there for the COPY");
+
+        let without = read_back(&desktop_context_tar(None).unwrap());
+        assert!(without.iter().all(|(n, _, _)| !n.contains("myvm-agent")));
+        assert!(without.iter().any(|(n, _, _)| n == "agent/"), "the folder is there even without the binary");
+    }
+
+    #[test]
+    fn the_dockerfile_copies_the_agent_folder_and_the_entrypoint_starts_the_agent_when_it_exists() {
+        assert!(DOCKERFILE.contains("COPY agent/ /usr/local/bin/"), "the image gets /usr/local/bin/myvm-agent");
+        assert!(ENTRY_SH.contains("/usr/local/bin/myvm-agent") && ENTRY_SH.contains("agent.token"));
+        assert!(ENTRY_SH.contains("agent.log"), "the agent logs to the runtime folder");
+    }
+
+    #[test]
+    fn a_changed_agent_gives_a_new_image_tag_and_no_agent_keeps_the_old_one() {
+        let none = desktop_image_tag_with(false, None);
+        assert_eq!(none, desktop_image_tag_with(false, None), "stable without the agent");
+        let one = desktop_image_tag_with(false, Some(b"agent build 1"));
+        let two = desktop_image_tag_with(false, Some(b"agent build 2"));
+        assert_ne!(none, one, "adding the agent is a new image");
+        assert_ne!(one, two, "a new agent build is a new image");
+        assert_ne!(one, desktop_image_tag_with(true, Some(b"agent build 1")), "the input choice still counts");
+    }
+
+    #[test]
+    fn the_agent_binary_is_looked_up_next_to_the_exe_before_the_checkout() {
+        let exe_dir = Path::new("install");
+        let installed = exe_dir.join("myvm-agent");
+        assert_eq!(find_agent_binary(exe_dir, |p| p == installed), Some(installed.clone()));
+        let checkout = Path::new("repo").join("apps").join("myvm").join("assets").join("desktop").join("myvm-agent");
+        let found = find_agent_binary(Path::new("repo/target/release"), |p| p == checkout);
+        assert_eq!(found, Some(checkout));
+        assert_eq!(find_agent_binary(exe_dir, |_| false), None, "no binary, no agent");
     }
 
     #[test]
