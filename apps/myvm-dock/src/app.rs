@@ -1,6 +1,6 @@
-//! The dock's window: a top bar (title, engine status, language switch), the containers table, the images
-//! section and the apps gallery. The table, the gallery and the images are the shared `dockui` UI; this
-//! module feeds them the engine's state and carries out the requests they record.
+//! The dock's window: a top bar (title, engine status, settings and language), the containers table, the images
+//! section and the apps gallery. The table, the gallery and the images are the shared `dockui` UI; this module feeds
+//! them the engine's state and carries out the requests they record.
 //!
 //! **Engine polling.** A background thread reads the engine every [`POLL_INTERVAL`] (2 s) and keeps the
 //! latest [`Snapshot`] in a shared slot. It asks egui to repaint only when the snapshot differs from the
@@ -8,8 +8,11 @@
 //! the poller early through a channel. Nothing else repaints on a timer: egui repaints on input, the
 //! shared UI's own tasks ask for a repaint when they finish, and an idle dock costs about nothing. The
 //! interval stays 2 s whether or not the window has focus.
+//!
+//! **Settings.** The UI scale, the theme and the language are read from the dock's settings file at start and saved
+//! on each change (`dockerkit::dock_settings`). A save that fails is shown once as a notice.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -18,10 +21,13 @@ use eframe::egui::{self, Align2, RichText};
 
 use dockerkit::api::{self, ContainerAction};
 use dockerkit::common::DEFAULT_VM_NAME;
+use dockerkit::dock_settings::{self, DockSettings};
+use dockerkit::open_link::{self, OpenPlan};
 use dockerkit::state;
 use dockui::docker_apps_ui::{AppsRequest, AppsUi};
-use dockui::i18n::{self, Locale};
+use dockui::i18n::{self, DockLabel, Locale};
 use dockui::icons::{self, Icon};
+use dockui::settings_popover::{self, SettingsChange};
 use dockui::theme;
 use dockui::widgets::notice_line;
 
@@ -49,6 +55,21 @@ struct PendingRemove {
     delete_data: bool,
 }
 
+/// The line under the top bar: an outcome, and optionally a button that takes the next step.
+#[derive(Clone)]
+struct Notice {
+    ok: bool,
+    text: String,
+    action: Option<NoticeAction>,
+}
+
+/// The step a notice's button takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoticeAction {
+    /// Open the Run window on the Firefox quick app, so the user can start Firefox.
+    OpenFirefoxApp,
+}
+
 /// The app state, owned by the window and drawn every time egui repaints.
 pub struct DockApp {
     config: Config,
@@ -59,24 +80,39 @@ pub struct DockApp {
     wake: mpsc::Sender<()>,
     jobs: Vec<Job>,
     pending_remove: Option<PendingRemove>,
-    notice: Option<(bool, String)>,
+    notice: Option<Notice>,
+    /// The dock's settings: the UI scale, the theme and the language.
+    settings: DockSettings,
+    /// The settings file, in the dock's data volume.
+    settings_path: PathBuf,
 }
 
 impl DockApp {
-    /// Start the poller and build the UI. `cache_file` is the Docker Hub catalogue cache.
-    pub fn new(ctx: egui::Context, config: Config, cache_file: PathBuf) -> Self {
+    /// Start the poller and build the UI. `cache_file` is the Docker Hub catalogue cache. `settings_path` is the
+    /// dock's settings file: it is read here, and the theme and the language it holds are applied before the first frame.
+    pub fn new(ctx: egui::Context, config: Config, cache_file: PathBuf, settings_path: PathBuf) -> Self {
         let shared: Shared = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
         let (wake, wake_rx) = mpsc::channel();
-        spawn_poller(ctx, config.port, Arc::clone(&shared), wake_rx);
+        spawn_poller(ctx.clone(), config.port, Arc::clone(&shared), wake_rx);
+        let (settings, read_problem) = load_settings(&settings_path);
+        let locale = logic::start_locale(settings.language.as_deref(), config.locale);
+        theme::apply(&ctx, theme::Theme::from(settings.theme));
+        let notice = read_problem.map(|error| Notice {
+            ok: false,
+            text: i18n::settings_read_failed_text(locale, &settings_path.display().to_string(), &error),
+            action: None,
+        });
         Self {
             config,
-            locale: config.locale,
-            apps: AppsUi::with_cache_path(cache_file),
+            locale,
+            apps: AppsUi::for_dock(cache_file),
             shared,
             wake,
             jobs: Vec::new(),
             pending_remove: None,
-            notice: None,
+            notice,
+            settings,
+            settings_path,
         }
     }
 
@@ -87,6 +123,7 @@ impl DockApp {
             Action::AskRemove { id, name, volumes } => {
                 self.pending_remove = Some(PendingRemove { id, name, volumes, delete_data: false });
             }
+            Action::OpenLink { url } => self.open_link(ctx, url),
             Action::Dispatch(request) => {
                 // `dispatch` hands back only container requests, which `route` never sends here, so this
                 // recursion ends after one step.
@@ -94,6 +131,48 @@ impl DockApp {
                     self.handle(ctx, rest);
                 }
             }
+        }
+    }
+
+    /// Show a plain notice, with no button.
+    fn notify(&mut self, ok: bool, text: String) {
+        self.notice = Some(Notice { ok, text, action: None });
+    }
+
+    /// Open a web link in Firefox, the desktop app in the engine. The plan comes from the last reading of the engine's
+    /// containers (`dockerkit::open_link`). Opening runs on a job, and its outcome becomes the notice. With no Firefox
+    /// app running, the notice says so and offers to open the Firefox app.
+    fn open_link(&mut self, ctx: &egui::Context, url: String) {
+        let l = self.locale;
+        let port = self.config.port;
+        let snapshot = self.shared.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let plan = match (snapshot.engine_state(), &snapshot.containers) {
+            (EngineState::Reachable, Some(Ok(list))) => open_link::plan_open(&url, list),
+            _ => {
+                let text = i18n::dock_label(l, DockLabel::EngineNotAnswering).to_owned();
+                self.notify(false, text);
+                return;
+            }
+        };
+        match plan {
+            OpenPlan::Run { container, argv } => {
+                self.notice = None;
+                let opened = url.clone();
+                // No container row is busy for this: the job's container id is empty and matches none.
+                self.spawn_job(ctx, String::new(), move || {
+                    api::exec_start_detached(port, &container, &argv, &[])
+                        .map(|_| i18n::opened_link_text(l, &opened))
+                        .map_err(|error| i18n::link_failed_text(l, &error))
+                });
+            }
+            OpenPlan::NoBrowser => {
+                self.notice = Some(Notice {
+                    ok: false,
+                    text: i18n::dock_label(l, DockLabel::NoBrowser).to_owned(),
+                    action: Some(NoticeAction::OpenFirefoxApp),
+                });
+            }
+            OpenPlan::Refused(problem) => self.notify(false, i18n::link_problem_text(l, problem).to_owned()),
         }
     }
 
@@ -137,7 +216,7 @@ impl DockApp {
         });
         match spawned {
             Ok(_) => self.jobs.push(Job { container, rx }),
-            Err(e) => self.notice = Some((false, format!("cannot start a background task: {e}"))),
+            Err(e) => self.notify(false, format!("cannot start a background task: {e}")),
         }
     }
 
@@ -159,11 +238,41 @@ impl DockApp {
             }
         });
         for result in finished {
-            self.notice = Some(match result {
-                Ok(message) => (true, message),
-                Err(error) => (false, error),
-            });
+            match result {
+                Ok(message) => self.notify(true, message),
+                Err(error) => self.notify(false, error),
+            }
         }
+    }
+
+    /// Write the settings to the data volume. A failure becomes a notice, which stays until the next notice replaces it;
+    /// the next change saves again.
+    fn save_settings(&mut self) {
+        let text = self.settings.to_text();
+        if let Err(error) = dock_settings::write_atomic(&self.settings_path, &text) {
+            let path = self.settings_path.display().to_string();
+            let message = i18n::settings_save_failed_text(self.locale, &path, &error.to_string());
+            self.notify(false, message);
+        }
+    }
+
+    /// Apply a choice from the settings popover and save it. A theme is applied to the window at once; the scale is
+    /// applied on the next frame (see `update`).
+    fn change_setting(&mut self, ctx: &egui::Context, change: SettingsChange) {
+        if !settings_popover::apply_change(&mut self.settings, change) {
+            return;
+        }
+        if let SettingsChange::Theme(_) = change {
+            theme::apply(ctx, theme::Theme::from(self.settings.theme));
+        }
+        self.save_settings();
+    }
+
+    /// Switch the language, and remember the choice.
+    fn switch_language(&mut self) {
+        self.locale = self.locale.toggle();
+        self.settings.language = Some(self.locale.code().to_owned());
+        self.save_settings();
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui, state: EngineState) {
@@ -183,7 +292,11 @@ impl DockApp {
                     .on_hover_text(tip)
                     .clicked()
                 {
-                    self.locale = self.locale.toggle();
+                    self.switch_language();
+                }
+                // The settings sit beside the language button, to its left.
+                if let Some(change) = settings_popover::show(ui, l, &self.settings) {
+                    self.change_setting(ui.ctx(), change);
                 }
             });
         });
@@ -204,14 +317,35 @@ impl DockApp {
         });
     }
 
+    /// The notice line, and its button when it has one.
+    fn notice_row(&mut self, ui: &mut egui::Ui) {
+        let Some(notice) = self.notice.clone() else { return };
+        notice_line(ui, notice.ok, &notice.text);
+        if let Some(action) = notice.action {
+            let label = match action {
+                NoticeAction::OpenFirefoxApp => i18n::dock_label(self.locale, DockLabel::OpenFirefoxApp),
+            };
+            if ui.button(label).clicked() {
+                self.run_notice_action(action);
+            }
+        }
+        ui.add_space(6.0);
+    }
+
+    fn run_notice_action(&mut self, action: NoticeAction) {
+        match action {
+            NoticeAction::OpenFirefoxApp => {
+                self.apps.open_quick_app(open_link::BROWSER_APP);
+                self.notice = None;
+            }
+        }
+    }
+
     fn body(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, requests: &mut Vec<AppsRequest>) {
         let pal = theme::palette(ui);
         let l = self.locale;
         let state = snapshot.engine_state();
-        if let Some((ok, text)) = self.notice.clone() {
-            notice_line(ui, ok, &text);
-            ui.add_space(6.0);
-        }
+        self.notice_row(ui);
         match state {
             EngineState::Checking => {
                 ui.label(RichText::new(logic::status_text(l, state)).color(pal.secondary));
@@ -306,6 +440,16 @@ impl DockApp {
     }
 }
 
+/// Read the dock's settings file. A missing file means the defaults. A file that cannot be read gives the defaults and
+/// the error text, which the window shows once.
+fn load_settings(path: &Path) -> (DockSettings, Option<String>) {
+    match dock_settings::read_file(path) {
+        Ok(Some(text)) => (DockSettings::load(&text), None),
+        Ok(None) => (DockSettings::default(), None),
+        Err(error) => (DockSettings::default(), Some(error.to_string())),
+    }
+}
+
 /// Start the poller. It reads the engine, publishes the snapshot when it changed, and waits for the next
 /// tick or a wake-up. It stops when the app is dropped, which disconnects `wake`.
 fn spawn_poller(ctx: egui::Context, port: u16, shared: Shared, wake: mpsc::Receiver<()>) {
@@ -337,6 +481,17 @@ fn poll(port: u16) -> Snapshot {
 impl eframe::App for DockApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         i18n::set_locale(ctx, self.locale);
+        // The UI scale is the host's own ratio times the chosen percent. It is set every frame, and the call does
+        // nothing when the value is already in place.
+        if let Some(native) = ctx.native_pixels_per_point() {
+            ctx.set_pixels_per_point(dock_settings::pixels_per_point(native, self.settings.ui_scale_percent));
+        }
+        // F11 switches between fullscreen and a window. The state is read from the window, so a change made by the
+        // compositor is followed.
+        if ctx.input(|input| input.key_pressed(egui::Key::F11)) {
+            let fullscreen = ctx.input(|input| input.viewport().fullscreen).unwrap_or(false);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+        }
         self.poll_jobs();
         let snapshot: Arc<Snapshot> = self.shared.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let state = snapshot.engine_state();

@@ -91,23 +91,38 @@ pub struct KeepLayers {
 pub enum LossWarning {
     /// Files changed inside the container's own filesystem are lost (`count` of them).
     ChangedFiles { count: usize },
+    /// Files changed inside the container are kept: "keep my changes" commits the container to a new image first.
+    /// Nothing is lost, so the UI shows this as a note, not a warning.
+    ChangedFilesKept { count: usize },
     /// Anonymous volumes stay with the old container and are not attached to the new one. `paths` are their mount points.
     AnonymousVolumes { paths: Vec<String> },
-    /// Both at once.
+    /// Changed files are lost, and anonymous volumes are left behind, at once.
     ChangedFilesAndAnonymousVolumes { count: usize, paths: Vec<String> },
+    /// Changed files are kept in the new image, but anonymous volumes are left behind.
+    KeptFilesAndAnonymousVolumes { count: usize, paths: Vec<String> },
+}
+
+impl LossWarning {
+    /// Whether the warning is about data that would really be lost (shown in red). A warning that only says the
+    /// changed files are kept in the new image is shown in amber. Anonymous volumes are never kept, so they stay red.
+    pub fn data_is_lost(&self) -> bool {
+        !matches!(self, Self::ChangedFilesKept { .. })
+    }
 }
 
 /// The warning for a recreate, or `None` when nothing the user made is lost. Named volumes and bind mounts
-/// are kept by a recreate, so they never warrant one.
-pub fn loss_warning(changes: Option<usize>, kept_anonymous: &[String]) -> Option<LossWarning> {
+/// are kept by a recreate, so they never warrant one. `files_kept` is set when "keep my changes" is on and its commit
+/// is expected to succeed: the changed files then go into the new image, and the warning is only a note.
+pub fn loss_warning(changes: Option<usize>, kept_anonymous: &[String], files_kept: bool) -> Option<LossWarning> {
     let count = changes.unwrap_or(0);
-    match (count > 0, kept_anonymous.is_empty()) {
-        (false, true) => None,
-        (true, true) => Some(LossWarning::ChangedFiles { count }),
-        (false, false) => Some(LossWarning::AnonymousVolumes { paths: kept_anonymous.to_vec() }),
-        (true, false) => {
-            Some(LossWarning::ChangedFilesAndAnonymousVolumes { count, paths: kept_anonymous.to_vec() })
-        }
+    let paths = kept_anonymous.to_vec();
+    match (count > 0, kept_anonymous.is_empty(), files_kept) {
+        (false, true, _) => None,
+        (true, true, false) => Some(LossWarning::ChangedFiles { count }),
+        (true, true, true) => Some(LossWarning::ChangedFilesKept { count }),
+        (false, false, _) => Some(LossWarning::AnonymousVolumes { paths }),
+        (true, false, false) => Some(LossWarning::ChangedFilesAndAnonymousVolumes { count, paths }),
+        (true, false, true) => Some(LossWarning::KeptFilesAndAnonymousVolumes { count, paths }),
     }
 }
 
@@ -408,9 +423,12 @@ impl EditorState {
         names
     }
 
-    /// The loss warning for the confirm step.
+    /// The loss warning for the confirm step. With "keep my changes" on and a commit that is expected to succeed, the
+    /// changed files are kept in the new image, so the warning is the note of [`LossWarning::ChangedFilesKept`]. With a
+    /// commit problem the apply cannot start, so the warning keeps its red meaning.
     pub fn warning(&self) -> Option<LossWarning> {
-        loss_warning(self.changes, &self.form.kept_anonymous)
+        let files_kept = self.keep_layer_changes && self.commit_problems().is_empty();
+        loss_warning(self.changes, &self.form.kept_anonymous, files_kept)
     }
 
     /// The entrypoint as the user typed it. It can differ from the form while the text has an error.
@@ -1099,15 +1117,72 @@ mod tests {
     #[test]
     fn loss_warning_covers_every_combination() {
         let anon = vec!["/cache".to_owned()];
-        assert_eq!(loss_warning(None, &[]), None);
-        assert_eq!(loss_warning(Some(0), &[]), None);
-        assert_eq!(loss_warning(None, &anon), Some(LossWarning::AnonymousVolumes { paths: anon.clone() }));
-        assert_eq!(loss_warning(Some(4), &[]), Some(LossWarning::ChangedFiles { count: 4 }));
+        assert_eq!(loss_warning(None, &[], false), None);
+        assert_eq!(loss_warning(Some(0), &[], true), None, "nothing changed, nothing to keep or lose");
+        assert_eq!(loss_warning(None, &anon, false), Some(LossWarning::AnonymousVolumes { paths: anon.clone() }));
+        assert_eq!(loss_warning(Some(4), &[], false), Some(LossWarning::ChangedFiles { count: 4 }));
+        assert_eq!(loss_warning(Some(4), &[], true), Some(LossWarning::ChangedFilesKept { count: 4 }));
         assert_eq!(
-            loss_warning(Some(4), &anon),
+            loss_warning(Some(4), &anon, false),
             Some(LossWarning::ChangedFilesAndAnonymousVolumes { count: 4, paths: anon.clone() })
         );
-        assert_eq!(loss_warning(Some(0), &anon), Some(LossWarning::AnonymousVolumes { paths: anon }));
+        assert_eq!(
+            loss_warning(Some(4), &anon, true),
+            Some(LossWarning::KeptFilesAndAnonymousVolumes { count: 4, paths: anon.clone() })
+        );
+        assert_eq!(loss_warning(Some(0), &anon, true), Some(LossWarning::AnonymousVolumes { paths: anon }));
+    }
+
+    #[test]
+    fn only_the_kept_note_is_not_data_loss() {
+        let anon = vec!["/cache".to_owned()];
+        assert!(!LossWarning::ChangedFilesKept { count: 2 }.data_is_lost(), "amber: the files go into the image");
+        assert!(LossWarning::ChangedFiles { count: 2 }.data_is_lost());
+        assert!(LossWarning::AnonymousVolumes { paths: anon.clone() }.data_is_lost());
+        assert!(LossWarning::ChangedFilesAndAnonymousVolumes { count: 2, paths: anon.clone() }.data_is_lost());
+        assert!(LossWarning::KeptFilesAndAnonymousVolumes { count: 2, paths: anon }.data_is_lost(), "the volumes are left behind");
+    }
+
+    #[test]
+    fn keeping_the_changes_turns_the_files_warning_into_a_note() {
+        let mut state = editing();
+        assert_eq!(state.warning(), Some(LossWarning::ChangedFiles { count: 3 }), "red while the files would be lost");
+        assert!(state.propose_commit_form(1_000), "the form opens for editing");
+        assert!(state.set_keep_layer_changes(true));
+        assert_eq!(state.warning(), Some(LossWarning::ChangedFilesKept { count: 3 }), "amber once they are kept");
+        assert!(!state.warning().is_some_and(|w| w.data_is_lost()));
+        assert!(state.set_keep_layer_changes(false));
+        assert_eq!(state.warning(), Some(LossWarning::ChangedFiles { count: 3 }), "red again when the keep is off");
+    }
+
+    #[test]
+    fn a_kept_commit_with_a_problem_keeps_the_red_warning() {
+        let mut state = editing();
+        assert!(state.propose_commit_form(1_000));
+        assert!(state.set_keep_layer_changes(true));
+        let mut form = state.commit_form().clone();
+        form.repo.clear();
+        assert!(state.set_commit_form(form));
+        assert!(!state.commit_problems().is_empty(), "an empty repository blocks the commit");
+        assert_eq!(
+            state.warning(),
+            Some(LossWarning::ChangedFiles { count: 3 }),
+            "the apply cannot start, so nothing is kept yet and the warning stays red"
+        );
+    }
+
+    #[test]
+    fn a_kept_commit_with_anonymous_volumes_still_shows_the_volumes_in_red() {
+        let mut data = data();
+        data.form.kept_anonymous = vec!["/var/lib/cache".to_owned()];
+        let mut state = EditorState::new(OWN, "web", false);
+        state.loaded(Ok(data));
+        assert!(state.propose_commit_form(1_000));
+        assert!(state.set_keep_layer_changes(true));
+        assert_eq!(
+            state.warning(),
+            Some(LossWarning::KeptFilesAndAnonymousVolumes { count: 3, paths: vec!["/var/lib/cache".to_owned()] })
+        );
     }
 
     #[test]

@@ -298,6 +298,9 @@ pub struct AppsUi {
     dockerfile: Option<DockerfileWindow>,
     /// The Compose window, at most one.
     compose: Option<ComposeWindow>,
+    /// Set in the dock, which runs inside the engine: the gallery then says the engine is not answering, not that
+    /// Docker is stopped (see `i18n::gallery_stopped_text`). The Windows manager leaves it off.
+    inside_engine: bool,
 }
 
 fn category_icon(category: &str) -> Icon {
@@ -713,8 +716,23 @@ impl AppsUi {
         Self { hub_cache_path: Some(hub_cache_path), hub_cache, ..Self::default() }
     }
 
+    /// [`with_cache_path`](Self::with_cache_path) for the dock, which runs inside the engine: the gallery's wording
+    /// follows (see `inside_engine`).
+    pub fn for_dock(hub_cache_path: PathBuf) -> Self {
+        Self { inside_engine: true, ..Self::with_cache_path(hub_cache_path) }
+    }
+
     pub fn open_window(&mut self) {
         self.window_open = true;
+    }
+
+    /// Open the Run window on the quick app `template_id`: the Quick Apps tab, filtered to that app, so the user sees
+    /// its card and its Run button. Unknown ids just open the window.
+    pub fn open_quick_app(&mut self, template_id: &str) {
+        self.window_open = true;
+        self.tab = Tab::Apps;
+        self.app_category = None;
+        self.app_filter = templates::find(template_id).map(|t| t.title.to_owned()).unwrap_or_default();
     }
 
     pub fn defer(&mut self, request: AppsRequest) {
@@ -1294,14 +1312,7 @@ impl AppsUi {
                 );
             });
         } else if !ready {
-            ui.label(
-                RichText::new(l.pick(
-                    "Docker is stopped. Running an app starts it automatically.",
-                    "Docker 目前已停止，執行容器時將會自動啟動。",
-                ))
-                .small()
-                .color(pal.muted),
-            );
+            ui.label(RichText::new(i18n::gallery_stopped_text(l, self.inside_engine)).small().color(pal.muted));
         }
 
         if let Some((ok, text)) = self.notice.clone() {
@@ -2279,6 +2290,24 @@ mod tests {
     use crate::i18n::{self, Locale};
     use crate::theme::{self, Theme};
     use eframe::egui;
+
+    #[test]
+    fn the_dock_says_the_engine_is_not_answering_and_the_manager_keeps_its_own_wording() {
+        let path = std::path::PathBuf::from("/nonexistent/docker-hub-cache.json");
+        assert!(AppsUi::for_dock(path.clone()).inside_engine);
+        assert!(!AppsUi::with_cache_path(path).inside_engine, "the Windows manager does not run inside the engine");
+    }
+
+    #[test]
+    fn open_quick_app_opens_the_run_window_on_that_app_only() {
+        let mut apps = AppsUi::with_cache_path(std::path::PathBuf::from("/nonexistent/docker-hub-cache.json"));
+        apps.open_quick_app("firefox");
+        assert!(apps.window_open);
+        assert!(apps.tab == Tab::Apps, "the Quick Apps tab is the one shown");
+        assert_eq!(apps.app_filter, "Firefox", "the filter is the app's title, so its card is the one shown");
+        apps.open_quick_app("no-such-app");
+        assert_eq!(apps.app_filter, "", "an unknown id just opens the window");
+    }
 
     #[test]
     fn template_filter_matches_english_and_zh_tw_terms() {

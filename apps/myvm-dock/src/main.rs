@@ -6,20 +6,22 @@
 //!
 //! Environment:
 //! - `MYVM_DOCKER_PORT`: the engine's API port on `127.0.0.1` (default 2375).
-//! - `MYVM_LOCALE`: `en-US` or `zh-TW` (default en-US).
+//! - `MYVM_LOCALE`: `en-US` or `zh-TW` (default en-US). A language saved in the settings wins over it.
+//!
+//! The dock's own settings (UI scale, theme, language) are in `/data/settings.json` (see `dockerkit::dock_settings`).
 
 mod app;
 mod host;
 mod logic;
 
 use std::env;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use dockerkit::dock_settings::SETTINGS_PATH;
 use dockui::host::HostActions;
-use dockui::icons;
 use dockui::i18n;
-use dockui::theme::{self, Theme};
 use eframe::egui;
 
 fn main() -> ExitCode {
@@ -49,21 +51,19 @@ fn main() -> ExitCode {
         viewport: egui::ViewportBuilder::default()
             // The Wayland app id: the desktop's labwc window rule (apps/myvm/assets/desktop/dock-rule.sh) matches it
             // to place the window at the center of the screen.
-            .with_app_id("myvm-dock")
-            .with_title("MyVM Docker")
+            .with_app_id(logic::APP_ID)
+            .with_title(logic::WINDOW_TITLE)
             .with_inner_size([1000.0, 700.0])
             .with_min_inner_size([640.0, 420.0])
-            .with_icon(Arc::new(icons::app_icon_data(64))),
+            .with_icon(Arc::new(logic::window_icon())),
         ..Default::default()
     };
     let result = eframe::run_native(
-        "MyVM Docker",
+        logic::WINDOW_TITLE,
         options,
         Box::new(move |cc| {
             i18n::install_cjk_fonts(&cc.egui_ctx);
-            theme::apply(&cc.egui_ctx, Theme::default());
-            i18n::set_locale(&cc.egui_ctx, config.locale);
-            Ok(Box::new(app::DockApp::new(cc.egui_ctx.clone(), config, cache_file)))
+            Ok(Box::new(app::DockApp::new(cc.egui_ctx.clone(), config, cache_file, PathBuf::from(SETTINGS_PATH))))
         }),
     );
     match result {

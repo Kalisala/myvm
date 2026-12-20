@@ -45,6 +45,11 @@ const SHM_BYTES: u64 = 256 << 20;
 pub const RESTART_RETRIES: u32 = 5;
 /// The restart policy name the dock must have (`HostConfig.RestartPolicy.Name` in the inspect result).
 const RESTART_POLICY_NAME: &str = "on-failure";
+/// The dock's own data volume. Its settings file (`dockerkit::dock_settings::SETTINGS_PATH`) lives in it, so the UI scale,
+/// theme and language survive a recreate of the dock. A named volume is kept by a recreate.
+pub const DATA_VOLUME: &str = "myvm-dock-data";
+/// Where the data volume is mounted inside the dock. It is the folder of `SETTINGS_PATH`.
+pub const DATA_DIR: &str = "/data";
 
 /// The dock image's Dockerfile, embedded at build time.
 const DOCKERFILE: &str = include_str!("../../assets/dock/Dockerfile");
@@ -110,16 +115,19 @@ pub fn dock_context_tar(binary: &[u8]) -> Result<Vec<u8>, String> {
 /// port for its client, host networking, no privileges, and a restart on failure only (see [`RESTART_RETRIES`]).
 /// It does not take `apply_desktop_access`: that would raise the shared memory to 1 GiB and label the dock as a
 /// desktop app. The engine's `/srv/myvm` folder is bind-mounted read-write at the same path, so config files
-/// exported there are on the engine's filesystem and survive a dock restart.
+/// exported there are on the engine's filesystem and survive a dock restart. The dock's own data volume
+/// (`myvm-dock-data`) is mounted at `/data`, where the dock keeps its settings.
 pub fn dock_spec(image: &str) -> ContainerSpec {
     let access = desktop_access(false);
     let mut env = access.env;
     env.push(format!("MYVM_DOCKER_PORT={GUEST_API_PORT}"));
+    let mut volumes = access.volumes;
+    volumes.push((DATA_VOLUME.to_owned(), DATA_DIR.to_owned()));
     ContainerSpec {
         name: DOCK_CONTAINER.to_owned(),
         image: image.to_owned(),
         env,
-        volumes: access.volumes,
+        volumes,
         binds: vec![(SRV_MYVM.to_owned(), SRV_MYVM.to_owned())],
         network_mode: Some("host".to_owned()),
         shm_size: Some(SHM_BYTES),
@@ -154,18 +162,25 @@ pub fn find_dock_binary(exe_dir: &Path, exists: impl Fn(&Path) -> bool) -> Optio
 }
 
 /// Why a dock container with this inspect JSON does not match [`dock_spec`], or `None` when it does. A dock
-/// without the `/srv/myvm` bind mount, or with another restart policy, was made by an older build. A change to
-/// the spec alone does not recreate a running container, so [`ensure_dock`] recreates it.
+/// without the `/srv/myvm` bind mount or the `myvm-dock-data` volume at `/data`, or with another restart policy,
+/// was made by an older build. A change to the spec alone does not recreate a running container, so [`ensure_dock`]
+/// recreates it.
 pub fn dock_spec_mismatch(inspect: &Value) -> Option<&'static str> {
-    let has_srv = inspect.get("Mounts").and_then(Value::as_array).is_some_and(|mounts| {
-        mounts.iter().any(|mount| {
-            mount.get("Type").and_then(Value::as_str) == Some("bind")
-                && mount.get("Source").and_then(Value::as_str) == Some(SRV_MYVM)
-                && mount.get("Destination").and_then(Value::as_str) == Some(SRV_MYVM)
+    let mounts = inspect.get("Mounts").and_then(Value::as_array);
+    let has_mount = |kind: &str, name_key: &str, name: &str, destination: &str| {
+        mounts.is_some_and(|mounts| {
+            mounts.iter().any(|mount| {
+                mount.get("Type").and_then(Value::as_str) == Some(kind)
+                    && mount.get(name_key).and_then(Value::as_str) == Some(name)
+                    && mount.get("Destination").and_then(Value::as_str) == Some(destination)
+            })
         })
-    });
-    if !has_srv {
+    };
+    if !has_mount("bind", "Source", SRV_MYVM, SRV_MYVM) {
         return Some("does not mount /srv/myvm");
+    }
+    if !has_mount("volume", "Name", DATA_VOLUME, DATA_DIR) {
+        return Some("does not mount the dock's data volume");
     }
     let policy = inspect.pointer("/HostConfig/RestartPolicy/Name").and_then(Value::as_str);
     if policy != Some(RESTART_POLICY_NAME) {
@@ -375,7 +390,14 @@ mod tests {
         assert_eq!(spec.image, "myvm/dock:abc123");
         assert!(!spec.privileged);
         assert_eq!(spec.network_mode.as_deref(), Some("host"));
-        assert_eq!(spec.volumes, vec![("myvm-desktop-run".to_owned(), "/tmp/myvm-desktop".to_owned())]);
+        assert_eq!(
+            spec.volumes,
+            vec![
+                ("myvm-desktop-run".to_owned(), "/tmp/myvm-desktop".to_owned()),
+                ("myvm-dock-data".to_owned(), "/data".to_owned()),
+            ],
+            "the desktop runtime volume, then the dock's own data volume for its settings"
+        );
         assert_eq!(spec.binds, vec![("/srv/myvm".to_owned(), "/srv/myvm".to_owned())], "the engine's config folder, read-write");
         assert!(spec.binds_ro.is_empty());
         assert_eq!(spec.shm_size, Some(256 << 20));
@@ -414,6 +436,7 @@ mod tests {
             body["HostConfig"]["Mounts"],
             serde_json::json!([
                 {"Type": "volume", "Source": "myvm-desktop-run", "Target": "/tmp/myvm-desktop"},
+                {"Type": "volume", "Source": "myvm-dock-data", "Target": "/data"},
                 {"Type": "bind", "Source": "/srv/myvm", "Target": "/srv/myvm", "BindOptions": {"CreateMountpoint": true}},
             ])
         );
@@ -499,10 +522,41 @@ mod tests {
         assert_eq!(body["Labels"]["io.myvm.dock.image"], serde_json::json!(tag));
     }
 
-    /// An inspect answer for the dock, with or without its `/srv/myvm` bind, and with the given restart policy.
+    /// An inspect answer for the dock, with or without its `/srv/myvm` bind, and with the given restart policy. The
+    /// data volume is always there; [`dock_inspect_without_data`] leaves it out.
     fn dock_inspect_with(with_srv: bool, policy: &str) -> String {
-        let srv = if with_srv { r#"{"Type":"bind","Source":"/srv/myvm","Destination":"/srv/myvm","RW":true}"# } else { "" };
-        format!(r#"{{"Id":"d1","Mounts":[{srv}],"HostConfig":{{"RestartPolicy":{{"Name":"{policy}","MaximumRetryCount":5}}}}}}"#)
+        let mut mounts = Vec::new();
+        if with_srv {
+            mounts.push(r#"{"Type":"bind","Source":"/srv/myvm","Destination":"/srv/myvm","RW":true}"#);
+        }
+        mounts.push(r#"{"Type":"volume","Name":"myvm-dock-data","Destination":"/data","RW":true}"#);
+        let mounts = mounts.join(",");
+        format!(r#"{{"Id":"d1","Mounts":[{mounts}],"HostConfig":{{"RestartPolicy":{{"Name":"{policy}","MaximumRetryCount":5}}}}}}"#)
+    }
+
+    /// An inspect answer for a dock that has the `/srv/myvm` bind and the current restart policy, but no data volume.
+    fn dock_inspect_without_data() -> String {
+        r#"{"Id":"d1","Mounts":[{"Type":"bind","Source":"/srv/myvm","Destination":"/srv/myvm","RW":true}],"HostConfig":{"RestartPolicy":{"Name":"on-failure","MaximumRetryCount":5}}}"#.to_owned()
+    }
+
+    #[test]
+    fn a_dock_without_the_data_volume_needs_recreating() {
+        let current = serde_json::from_str::<Value>(&dock_inspect(true)).unwrap();
+        assert_eq!(dock_spec_mismatch(&current), None, "the current shape has both mounts");
+        let no_data = serde_json::from_str::<Value>(&dock_inspect_without_data()).unwrap();
+        assert!(dock_needs_recreate(&no_data));
+        assert_eq!(dock_spec_mismatch(&no_data), Some("does not mount the dock's data volume"));
+        // A bind at /data is not the data volume, and a volume at another path is not it either.
+        let bind_at_data = serde_json::json!({"Mounts": [
+            {"Type": "bind", "Source": "/srv/myvm", "Destination": "/srv/myvm"},
+            {"Type": "bind", "Source": "/tmp", "Destination": "/data"},
+        ]});
+        assert!(dock_needs_recreate(&bind_at_data));
+        let other_volume = serde_json::json!({"Mounts": [
+            {"Type": "bind", "Source": "/srv/myvm", "Destination": "/srv/myvm"},
+            {"Type": "volume", "Name": "other", "Destination": "/data"},
+        ]});
+        assert!(dock_needs_recreate(&other_volume), "only myvm-dock-data counts");
     }
 
     /// An inspect answer for a dock with the `/srv/myvm` bind and the current restart policy.

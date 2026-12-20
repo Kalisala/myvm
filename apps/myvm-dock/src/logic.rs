@@ -6,8 +6,32 @@ use std::path::PathBuf;
 
 use dockerkit::api::{ContainerAction, ContainerSummary};
 use dockerkit::common::DEFAULT_API_PORT;
+use dockerkit::ui_state::OpenAction;
 use dockui::docker_apps_ui::AppsRequest;
 use dockui::i18n::Locale;
+use dockui::icons;
+use eframe::egui::IconData;
+
+/// The Wayland app id of the dock's window. The desktop's window rule (`apps/myvm/assets/desktop/dock-rule.sh`)
+/// matches it to place the window, so it must not change.
+pub const APP_ID: &str = "myvm-dock";
+/// The window title.
+pub const WINDOW_TITLE: &str = "MyVM Docker";
+
+/// The window icon: the MyVM logo at 64 pixels, from `dockui::icons::app_icon_data`.
+pub fn window_icon() -> IconData {
+    icons::app_icon_data(64)
+}
+
+/// The language the dock starts in: the one saved in its settings when that is a known tag, else the one from its
+/// environment (`from_env`).
+pub fn start_locale(saved: Option<&str>, from_env: Locale) -> Locale {
+    match saved {
+        Some(tag) if tag.eq_ignore_ascii_case("en-US") => Locale::EnUs,
+        Some(tag) if tag.eq_ignore_ascii_case("zh-TW") => Locale::ZhTw,
+        _ => from_env,
+    }
+}
 
 /// The settings the dock reads from its environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,15 +121,19 @@ pub enum Action {
     Container { id: String, name: String, action: ContainerAction },
     /// Remove a container after the user confirms, and offer to delete its saved data.
     AskRemove { id: String, name: String, volumes: Vec<String> },
+    /// Open a web link in Firefox, the desktop app that runs in the engine (see `dockerkit::open_link`).
+    OpenLink { url: String },
     /// Anything else: the shared UI carries it out.
     Dispatch(AppsRequest),
 }
 
-/// Sort a request from the shared UI into the dock's own actions and the shared UI's.
+/// Sort a request from the shared UI into the dock's own actions and the shared UI's. A browser link, from an
+/// "Open" button or a published port, goes to Firefox: the dock has no browser of its own.
 pub fn route(request: AppsRequest) -> Action {
     match request {
         AppsRequest::ContainerAction { id, name, action } => Action::Container { id, name, action },
         AppsRequest::AskRemove { id, name, volumes } => Action::AskRemove { id, name, volumes },
+        AppsRequest::OpenUrl(url) | AppsRequest::Open { action: OpenAction::Browser(url), .. } => Action::OpenLink { url },
         other => Action::Dispatch(other),
     }
 }
@@ -296,15 +324,58 @@ mod tests {
             Action::Dispatch(AppsRequest::Terminal { name }) => assert_eq!(name, "web"),
             _ => panic!("a terminal goes to the shared UI"),
         }
-        match route(AppsRequest::OpenUrl("http://127.0.0.1:8080/".to_owned())) {
-            Action::Dispatch(AppsRequest::OpenUrl(url)) => assert_eq!(url, "http://127.0.0.1:8080/"),
-            _ => panic!("a link goes to the shared UI"),
-        }
         match route(AppsRequest::OpenCompose) {
             Action::Dispatch(AppsRequest::OpenCompose) => {}
             _ => panic!("the Compose window is opened by the shared UI"),
         }
+        match route(AppsRequest::Open { name: "web".to_owned(), action: OpenAction::Shell(None) }) {
+            Action::Dispatch(AppsRequest::Open { name, .. }) => assert_eq!(name, "web"),
+            _ => panic!("a shell is opened by the shared UI"),
+        }
     }
+
+    #[test]
+    fn a_web_link_goes_to_firefox_from_both_buttons_and_published_ports() {
+        match route(AppsRequest::OpenUrl("http://127.0.0.1:8080/".to_owned())) {
+            Action::OpenLink { url } => assert_eq!(url, "http://127.0.0.1:8080/"),
+            _ => panic!("a published port's link goes to Firefox"),
+        }
+        let open = AppsRequest::Open {
+            name: "web".to_owned(),
+            action: OpenAction::Browser("http://localhost:8080/".to_owned()),
+        };
+        match route(open) {
+            Action::OpenLink { url } => assert_eq!(url, "http://localhost:8080/"),
+            _ => panic!("an Open button on a web container goes to Firefox"),
+        }
+        // Copying an address does not open a browser, so it stays with the shared UI.
+        let copy = AppsRequest::Open { name: "redis".to_owned(), action: OpenAction::Copy("redis://localhost:6379".to_owned()) };
+        assert!(matches!(route(copy), Action::Dispatch(AppsRequest::Open { .. })));
+    }
+
+    #[test]
+    fn the_window_keeps_the_app_id_the_desktop_rule_matches_and_its_title() {
+        assert_eq!(APP_ID, "myvm-dock");
+        assert_eq!(WINDOW_TITLE, "MyVM Docker");
+        let rule = include_str!("../../myvm/assets/desktop/dock-rule.sh");
+        assert!(rule.contains(&format!("identifier=\\\"{APP_ID}\\\"")), "dock-rule.sh must match the dock's app id");
+    }
+
+    #[test]
+    fn the_window_icon_is_the_logo_at_64_pixels() {
+        let icon = window_icon();
+        assert_eq!((icon.width, icon.height), (64, 64));
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+    }
+
+    #[test]
+    fn the_start_language_is_the_saved_one_when_it_is_known() {
+        assert_eq!(start_locale(Some("zh-TW"), Locale::EnUs), Locale::ZhTw);
+        assert_eq!(start_locale(Some("EN-us"), Locale::ZhTw), Locale::EnUs);
+        assert_eq!(start_locale(Some("fr-FR"), Locale::ZhTw), Locale::ZhTw, "an unknown tag falls back to the environment");
+        assert_eq!(start_locale(None, Locale::ZhTw), Locale::ZhTw);
+    }
+
 
     #[test]
     fn done_messages_follow_the_action_and_the_language() {
