@@ -139,6 +139,11 @@ pub struct AppTemplate {
     pub gui: Option<GuiSpec>,
 }
 
+/// A variable fixed to a value, never asked about.
+const FIXED_DBUS_ADDRESS: EnvVar =
+    EnvVar { name: "DBUS_SESSION_BUS_ADDRESS", default: "unix:path=/tmp/myvm-bus", prompt: None, secret: false, random: false };
+const FIXED_DBUS_REMOTE: EnvVar = EnvVar { name: "MOZ_DBUS_REMOTE", default: "1", prompt: None, secret: false, random: false };
+
 const PASSWORD_PROMPT: EnvVar =
     EnvVar { name: "", default: "", prompt: Some("Password"), secret: true, random: true };
 
@@ -152,15 +157,21 @@ pub const CATALOGUE: &[AppTemplate] = &[
         category: "Desktop",
         image: "alpine:3.25",
         ports: &[],
-        env: &[],
-        cmd: None,
+        // DBus lets a second `firefox <link>` (the dock's "Open") reach this window. Wayland Firefox has no other way
+        // to be told, and without it the second one says "already running, but not responding".
+        env: &[FIXED_DBUS_ADDRESS, FIXED_DBUS_REMOTE],
+        cmd: Some(&[
+            "sh",
+            "-c",
+            "rm -f /tmp/myvm-bus; dbus-daemon --session --address=\"$DBUS_SESSION_BUS_ADDRESS\" --fork --nopidfile; exec firefox",
+        ]),
         volumes: &[("profile", "/home/app")],
         binds: &[],
         open: OpenSpec::Desktop { cmd: &["firefox"] },
         tty: false,
         open_stdin: false,
         approx_download_mb: 110,
-        gui: Some(GuiSpec { packages: &["firefox", "font-noto-cjk"], x11: false }),
+        gui: Some(GuiSpec { packages: &["firefox", "dbus", "font-noto-cjk"], x11: false }),
         connection_hint: None,
     },
     AppTemplate {

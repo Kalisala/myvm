@@ -268,7 +268,7 @@ mod tests {
     use std::sync::Mutex;
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
-    const WINDOWS: &str = "foot\tfoot\nFirefox\tfirefox\n";
+    const WINDOWS: &str = "foot,foot\nFirefox,firefox\n";
     const OUTPUTS: &str = "Virtual-1 \"x\"\n  Modes:\n    1280x800 px, 60.000 Hz\n    1600x1000 px, 60.000 Hz (current)\n";
 
     fn app_with(host: FakeHost) -> (App, Arc<FakeHost>) {

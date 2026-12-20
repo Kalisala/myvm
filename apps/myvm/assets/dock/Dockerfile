@@ -16,7 +16,8 @@ RUN apk add --no-cache \
         wayland-libs-client wayland-libs-egl wayland-libs-cursor libgcc \
         font-dejavu font-noto-cjk xkeyboard-config libx11 libxcursor libxi libxrandr \
         docker-cli docker-cli-compose \
- && (id -u app >/dev/null 2>&1 || adduser -D -u 1000 app)
+ && (id -u app >/dev/null 2>&1 || adduser -D -u 1000 app) \
+ && mkdir -p /data && chown app:app /data
 
 COPY myvm-dock /usr/local/bin/myvm-dock
 

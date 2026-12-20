@@ -20,13 +20,13 @@ pub struct Window {
     pub title: String,
 }
 
-/// Parse `lswt -c ta` output: one window per line, the title then the app-id, separated by a tab. The app-id is the
-/// last field, so a title that contains a tab still parses. A line without a tab is not a window and is skipped.
+/// Parse `lswt -c ta` output: one window per line, the title then the app-id, separated by a comma (lswt's fixed delimiter). The app-id is the
+/// last field, so a title that contains a comma still parses. A line without a comma is not a window and is skipped.
 pub fn parse_lswt(text: &str) -> Vec<Window> {
     text.lines()
         .filter(|line| !line.trim().is_empty())
         .filter_map(|line| {
-            let (title, app_id) = line.rsplit_once('\t')?;
+            let (title, app_id) = line.rsplit_once(',')?;
             Some(Window { app_id: app_id.trim().to_owned(), title: title.trim_end().to_owned() })
         })
         .collect()
@@ -181,10 +181,10 @@ fn integer_field(value: &Value, name: &str) -> Result<u64, String> {
 mod tests {
     use super::*;
 
-    const LSWT: &str = "foot\tfoot\n\
-        Mozilla Firefox\tfirefox\n\
+    const LSWT: &str = "foot,foot\n\
+        Mozilla Firefox,firefox\n\
         \n\
-        vim\tTitle with a\ttab\n\
+        vim,Title with a,tab\n\
         not a window line\n";
 
     #[test]
@@ -195,7 +195,7 @@ mod tests {
             vec![
                 Window { app_id: "foot".into(), title: "foot".into() },
                 Window { app_id: "firefox".into(), title: "Mozilla Firefox".into() },
-                Window { app_id: "tab".into(), title: "vim\tTitle with a".into() },
+                Window { app_id: "tab".into(), title: "vim,Title with a".into() },
             ]
         );
         assert!(parse_lswt("").is_empty());

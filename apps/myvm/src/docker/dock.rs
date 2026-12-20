@@ -256,7 +256,23 @@ fn ensure_dock_with(
     progress(DockerProgress::Info("starting the dock…".to_owned()));
     api::create_container(port, &dock_spec(&tag))?;
     api::container_action(port, DOCK_CONTAINER, ContainerAction::Start)?;
+    fix_data_owner(port, progress);
     Ok(DockStatus::Running)
+}
+
+/// A data volume made before the image had `/data` is owned by root, and the dock runs as `app`, so it could not
+/// save its settings. Make `app` the owner, as root, once the container runs. It is cheap and harmless when the
+/// owner is right already. A failure is logged and ignored: the dock then shows its own "could not save" line.
+fn fix_data_owner(port: u16, progress: &mut dyn FnMut(DockerProgress)) {
+    let cmd = ["chown".to_owned(), "app:app".to_owned(), DATA_DIR.to_owned()];
+    match api::exec_capture_as(port, DOCK_CONTAINER, &cmd, Some("root"), std::time::Duration::from_secs(10)) {
+        Ok(out) if out.exit_code == 0 => {}
+        Ok(out) => progress(DockerProgress::Log(format!(
+            "could not give the dock its data folder: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))),
+        Err(e) => progress(DockerProgress::Log(format!("could not give the dock its data folder: {e}"))),
+    }
 }
 
 /// Remove the dock container, stopping it first if needed. Its image stays, so the next start is quick.

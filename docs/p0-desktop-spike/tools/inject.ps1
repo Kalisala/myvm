@@ -35,6 +35,7 @@ switch ($Action) {
   'type'  { foreach ($ch in $Text.ToCharArray()) { $k = "$ch".ToLower(); if ($sc.ContainsKey($k)) { Key ([int][char]$k.ToUpper()) $sc[$k] } } }
   'enter' { Key 0x0D 0x1C }
   'f12'   { Key 0x7B 0x58 }
+  'f11'   { Key 0x7A 0x57 }
   'ctrlspace' {
     [void][I]::PostMessage($script:hwnd, $WM_KEYDOWN, [IntPtr]0x11, [IntPtr](1 -bor (0x1D -shl 16))); Start-Sleep -Milliseconds 30
     Key 0x20 0x39
