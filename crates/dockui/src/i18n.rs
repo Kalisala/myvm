@@ -294,6 +294,26 @@ pub fn desktop_x11_saved(l: Locale) -> &'static str {
     )
 }
 
+/// The checkbox that shares the clipboard between Windows and the desktop, and its tooltip. The tooltip carries the
+/// privacy point: text copied on Windows, passwords included, is readable by the apps in the desktop.
+pub fn desktop_clipboard_label(l: Locale) -> &'static str {
+    l.pick("Share the clipboard with Windows", "與 Windows 共用剪貼簿")
+}
+
+pub fn desktop_clipboard_tooltip(l: Locale) -> &'static str {
+    l.pick(
+        "Copies text both ways while the desktop window is open. Text copied on Windows, passwords included, appears in the desktop's clipboard, and the apps in the desktop can read it. Turn it off for sensitive work. `myvm docker agent clipboard off` also stops the desktop side.",
+        "桌面視窗開啟時，文字會在 Windows 與桌面之間互相複製。在 Windows 複製的文字（包括密碼）會出現在桌面的剪貼簿中，桌面上的應用程式可以讀取。處理敏感資料時請關閉。`myvm docker agent clipboard off` 也會關閉桌面端。",
+    )
+}
+
+pub fn desktop_clipboard_saved(l: Locale) -> &'static str {
+    l.pick(
+        "Saved. It applies within a few seconds while the desktop window is open.",
+        "已儲存。桌面視窗開啟時，數秒內生效。",
+    )
+}
+
 /// The Desktop card's keyboard dropdown label, and the name of each layout it offers.
 pub fn desktop_keyboard_label(l: Locale) -> &'static str {
     l.pick("Keyboard", "鍵盤")

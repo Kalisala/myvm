@@ -7,15 +7,24 @@
 //! - `clipboard get`, `clipboard set <text>`: the desktop's clipboard text.
 //! - `launch <argv...>`: start a program on the desktop (argv, no shell).
 //! - `mode <width> <height>`: set the desktop output's size.
+//! - `clipboard on|off`: turn the desktop's clipboard on or off at the agent. It writes or removes the flag file
+//!   `/run/myvm/clipboard.off` in the desktop container with `docker exec`, so it works without the agent's token.
+//!   The flag is not kept in `vm.toml`: the `clipboard_sync` setting there is the manager's switch, and this one
+//!   reaches the desktop side only. A desktop restart that recreates the container clears the flag.
 //!
 //! The parsing is pure and tested here; the calls go through `dockerkit::agent`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use dockerkit::agent::{self, AgentClient, AgentError};
 use dockerkit::api;
+use dockerkit::clipboard_sync::CLIPBOARD_OFF_FLAG;
+use dockerkit::terminal::DESKTOP_CONTAINER;
 
+
+use machine::vm_config::VmEntry;
 
 use super::{DEFAULT_VM_NAME, docker_settings, load_entry};
 use crate::ipc;
@@ -23,6 +32,8 @@ use crate::ipc;
 /// The smallest and largest output size `mode` accepts (the agent checks the same bounds).
 const MODE_MIN: u32 = 320;
 const MODE_MAX: u32 = 8192;
+/// How long the flag command may take in the desktop container.
+const FLAG_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What `myvm docker agent` does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +43,8 @@ pub enum AgentCommand {
     Windows,
     ClipboardGet,
     ClipboardSet(String),
+    /// `clipboard on` (true) or `clipboard off` (false): the flag file the agent checks.
+    ClipboardFlag(bool),
     Launch(Vec<String>),
     Mode { width: u32, height: u32 },
 }
@@ -85,7 +98,9 @@ fn parse_command(words: &[String]) -> Result<AgentCommand, String> {
             }
             Ok(AgentCommand::ClipboardSet(text.join(" ")))
         }
-        ("clipboard", _) => Err("clipboard takes get, or set followed by the text".into()),
+        ("clipboard", [action]) if action == "on" => Ok(AgentCommand::ClipboardFlag(true)),
+        ("clipboard", [action]) if action == "off" => Ok(AgentCommand::ClipboardFlag(false)),
+        ("clipboard", _) => Err("clipboard takes get, set followed by the text, on, or off".into()),
         ("launch", []) => Err("launch needs a program, for example: myvm docker agent launch foot".into()),
         ("launch", argv) => Ok(AgentCommand::Launch(argv.to_vec())),
         ("mode", [w, h]) => {
@@ -123,10 +138,23 @@ pub fn agent_cmd(args: &[String]) -> ExitCode {
 fn run_agent(opts: &AgentOpts) -> Result<(), String> {
     let entry = load_entry(&opts.engine)?;
     let settings = docker_settings(&entry)?;
+    let api_port = settings.api_port;
+    // The flag is a file in the desktop container, so it needs the engine and the desktop, not the agent or its token.
+    if let AgentCommand::ClipboardFlag(on) = opts.command {
+        require_running(&entry, api_port)?;
+        return set_clipboard_flag(api_port, on);
+    }
     if settings.agent_port == 0 {
         return Err("the desktop agent is off for this engine (agent_port = 0 in vm.toml)".to_owned());
     }
-    let api_port = settings.api_port;
+    require_running(&entry, api_port)?;
+    let token = agent::fetch_token(api_port).map_err(|e| e.to_string())?;
+    let client = AgentClient::new(settings.agent_port, token);
+    run_command(&client, &opts.command).map_err(|e| e.to_string())
+}
+
+/// The engine must be running and answering its API.
+fn require_running(entry: &VmEntry, api_port: u16) -> Result<(), String> {
     let running = ipc::query_status(&entry.run_state_path()).is_some();
     if !running || !api::ping(api_port) {
         return Err(format!(
@@ -134,9 +162,33 @@ fn run_agent(opts: &AgentOpts) -> Result<(), String> {
             entry.def.name
         ));
     }
-    let token = agent::fetch_token(api_port).map_err(|e| e.to_string())?;
-    let client = AgentClient::new(settings.agent_port, token);
-    run_command(&client, &opts.command).map_err(|e| e.to_string())
+    Ok(())
+}
+
+/// The command that sets the agent's clipboard flag in the desktop container: `on` removes the flag file, `off`
+/// creates it. Both are plain shell tools that the desktop image has.
+pub fn clipboard_flag_command(on: bool) -> Vec<String> {
+    if on {
+        vec!["rm".to_owned(), "-f".to_owned(), CLIPBOARD_OFF_FLAG.to_owned()]
+    } else {
+        vec!["sh".to_owned(), "-c".to_owned(), format!("mkdir -p /run/myvm && touch {CLIPBOARD_OFF_FLAG}")]
+    }
+}
+
+/// Write or remove the clipboard flag through `docker exec` in the desktop container.
+fn set_clipboard_flag(api_port: u16, on: bool) -> Result<(), String> {
+    let failed = |why: String| format!("could not change the desktop's clipboard flag: {why}");
+    let out = api::exec_capture(api_port, DESKTOP_CONTAINER, &clipboard_flag_command(on), FLAG_TIMEOUT)
+        .map_err(failed)?;
+    if out.exit_code != 0 {
+        return Err(failed(String::from_utf8_lossy(&out.stderr).trim().to_owned()));
+    }
+    if on {
+        println!("the desktop's clipboard is on: the agent answers clipboard calls again");
+    } else {
+        println!("the desktop's clipboard is off: the agent refuses clipboard calls until it is turned on");
+    }
+    Ok(())
 }
 
 /// One command against a connected agent, with its output printed.
@@ -178,6 +230,10 @@ fn run_command(client: &AgentClient, command: &AgentCommand) -> Result<(), Agent
         AgentCommand::Mode { width, height } => {
             client.set_mode(*width, *height)?;
             println!("desktop mode set to {width}x{height}");
+        }
+        // Handled in `run_agent` without a client, because the flag is a file in the desktop container.
+        AgentCommand::ClipboardFlag(_) => {
+            return Err(AgentError::Invalid("the clipboard flag is set without the agent".to_owned()));
         }
     }
     Ok(())
@@ -250,6 +306,20 @@ mod tests {
         assert!(parse_agent_args(&args("screenshot shot.jpg")).unwrap_err().contains(".png"));
         assert!(parse_agent_args(&args("screenshot")).unwrap_err().contains("one file name"));
         assert!(parse_agent_args(&args("screenshot A.PNG")).is_ok(), "the extension is not case-sensitive");
+    }
+
+    #[test]
+    fn clipboard_on_and_off_parse_and_build_the_flag_command() {
+        assert_eq!(parse_agent_args(&args("clipboard on")).unwrap().command, AgentCommand::ClipboardFlag(true));
+        assert_eq!(parse_agent_args(&args("clipboard off")).unwrap().command, AgentCommand::ClipboardFlag(false));
+        assert!(parse_agent_args(&args("clipboard maybe")).unwrap_err().contains("on, or off"));
+        assert_eq!(
+            clipboard_flag_command(true),
+            vec!["rm".to_owned(), "-f".to_owned(), "/run/myvm/clipboard.off".to_owned()]
+        );
+        let off = clipboard_flag_command(false);
+        assert_eq!(off[0], "sh");
+        assert!(off[2].contains("touch /run/myvm/clipboard.off") && off[2].contains("mkdir -p /run/myvm"), "{off:?}");
     }
 
     #[test]

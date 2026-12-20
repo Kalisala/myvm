@@ -17,6 +17,7 @@ pub use dockerkit::common::{
 };
 pub use dockerkit::{api, desktop_ui_state, hub, tar, templates};
 pub mod agent;
+pub mod clipboard;
 pub mod desktop;
 pub mod dock;
 pub mod keyboard;
@@ -780,6 +781,12 @@ pub(crate) fn set_desktop(entry: &VmEntry, on: bool) -> Result<(), String> {
 /// next time the desktop container is created (`ensure_desktop` recreates it when the setting changed).
 pub(crate) fn set_desktop_x11(entry: &VmEntry, on: bool) -> Result<(), String> {
     save_docker_settings(entry, |settings| settings.desktop_x11 = on)
+}
+
+/// Save `clipboard_sync` in the engine's `[docker]` settings, keeping everything else. The clipboard bridge in the VM
+/// process reads it again within a few seconds, so no restart is needed.
+pub(crate) fn set_desktop_clipboard(entry: &VmEntry, on: bool) -> Result<(), String> {
+    save_docker_settings(entry, |settings| settings.clipboard_sync = on)
 }
 
 /// Save the desktop's keyboard layout (`auto` or an xkb name). It takes effect the next time the desktop starts,

@@ -635,6 +635,14 @@ pub fn build_boot_args(entry: &VmEntry, gui: bool) -> Vec<String> {
         args.push("--forward".to_owned());
         args.push(dockerkit::agent::agent_forward_spec(docker.agent_port));
     }
+    // The clipboard sync (phase 4b) reads its settings from the engine config itself, so a change in the manager takes
+    // effect within seconds, without a reboot. Only the agent's forward above needs one.
+    if let Some(docker) = &def.docker
+        && docker.agent_port != 0
+    {
+        args.push("--clipboard-config".to_owned());
+        args.push(entry.config_path.display().to_string());
+    }
     if let Some(docker) = &def.docker
         && docker.auto_publish
     {
@@ -923,6 +931,29 @@ mod tests {
         entry.def.forwards.clear();
         entry.def.docker = None;
         assert!(!forward(&build_boot_args(&entry, false)), "no docker settings, no agent forward");
+    }
+
+    #[test]
+    fn boot_args_pass_the_engine_config_to_the_clipboard_sync_unless_the_agent_is_off() {
+        use machine::vm_config::{DockerSettings, GuestPreset, VmDefinition};
+        let config_arg = |args: &[String]| {
+            args.windows(2).find(|w| w[0] == "--clipboard-config").map(|w| w[1].clone())
+        };
+
+        let mut def = VmDefinition::for_preset("docker", GuestPreset::Linux, PathBuf::from("fw"));
+        def.docker = Some(DockerSettings { desktop: true, ..DockerSettings::default() });
+        let mut entry = VmEntry { dir: PathBuf::from("vm"), config_path: PathBuf::from("vm/vm.toml"), def };
+        assert_eq!(config_arg(&build_boot_args(&entry, true)).as_deref(), Some("vm/vm.toml"));
+
+        // The sync is read from the file, so the switch in the manager needs no reboot: the arg does not depend on it.
+        entry.def.docker = Some(DockerSettings { clipboard_sync: false, ..DockerSettings::default() });
+        assert!(config_arg(&build_boot_args(&entry, true)).is_some(), "a clipboard setting change is read from the file");
+
+        entry.def.docker = Some(DockerSettings { agent_port: 0, ..DockerSettings::default() });
+        assert_eq!(config_arg(&build_boot_args(&entry, true)), None, "no agent, no clipboard sync");
+
+        entry.def.docker = None;
+        assert_eq!(config_arg(&build_boot_args(&entry, true)), None, "no docker settings, no clipboard sync");
     }
 
     #[test]
