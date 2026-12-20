@@ -30,6 +30,7 @@ pub mod pkgmgr;
 pub mod publish;
 pub mod recreate;
 pub mod run;
+pub mod shares;
 pub mod state;
 pub mod templates;
 pub mod tar;

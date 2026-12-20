@@ -132,6 +132,29 @@ pub struct DockerSettings {
     /// the apps in the desktop can read it. `myvm docker agent clipboard off` stops the guest side too.
     #[serde(default = "default_true")]
     pub clipboard_sync: bool,
+    /// Windows folders the containers can bind-mount, as `[[docker.shares]]` (doc section 23, phase 5b-2). Kept last:
+    /// an array of tables follows every plain value in the `[docker]` table. The checks are in `dockerkit::shares`.
+    #[serde(default)]
+    pub shares: Vec<ShareConfig>,
+}
+
+/// One Windows folder shared with the engine: a `[[docker.shares]]` entry in `vm.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareConfig {
+    /// Letters, digits, `-` and `_`, up to 32 characters. The folder appears in the engine as `/mnt/host/<name>`.
+    pub name: String,
+    /// The Windows folder: absolute, with a drive letter, and it must exist.
+    pub path: String,
+    /// Mount it read-only. The share server refuses writes too, so this is not only a mount flag.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub read_only: bool,
+    /// Allow a drive root such as `C:\`. Off by default: a root gives the containers the whole drive.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_root: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_docker_api_port() -> u16 {
@@ -173,6 +196,7 @@ impl Default for DockerSettings {
             terminal: default_terminal(),
             agent_port: default_agent_port(),
             clipboard_sync: true,
+            shares: Vec::new(),
         }
     }
 }
@@ -536,6 +560,34 @@ mod tests {
     }
 
     #[test]
+    fn docker_shares_parse_as_array_of_tables_with_safe_defaults() {
+        // An old [docker] table has no shares, so nothing is served.
+        let old: VmDefinition = toml::from_str("name = \"d\"\nfirmware = \"fw\"\n[docker]\napi_port = 2375\n").unwrap();
+        assert!(old.docker.unwrap().shares.is_empty());
+        let def: VmDefinition = toml::from_str(
+            "name = \"d\"\nfirmware = \"fw\"\n[docker]\n[[docker.shares]]\nname = \"docs\"\npath = 'C:\\Users\\me\\Docs'\n\
+             [[docker.shares]]\nname = \"ro\"\npath = 'D:\\data'\nread_only = true\n",
+        )
+        .unwrap();
+        let shares = def.docker.unwrap().shares;
+        assert_eq!(shares.len(), 2);
+        assert_eq!(shares[0], ShareConfig { name: "docs".into(), path: r"C:\Users\me\Docs".into(), read_only: false, allow_root: false });
+        assert!(shares[1].read_only && !shares[1].allow_root);
+    }
+
+    #[test]
+    fn docker_shares_serialize_without_default_flags_and_keep_the_table_last() {
+        let mut settings = DockerSettings::default();
+        settings.shares.push(ShareConfig { name: "docs".into(), path: r"C:\Docs".into(), read_only: false, allow_root: false });
+        let mut def = VmDefinition::for_preset("d", GuestPreset::Linux, PathBuf::from("fw"));
+        def.docker = Some(settings);
+        let text = toml::to_string(&def).unwrap();
+        assert!(text.contains("[[docker.shares]]"), "{text}");
+        assert!(!text.contains("read_only") && !text.contains("allow_root"), "defaults are not written: {text}");
+        assert_eq!(toml::from_str::<VmDefinition>(&text).unwrap(), def);
+    }
+
+    #[test]
     fn forwards_default_empty_parse_and_require_nic() {
         let mut def = VmDefinition::for_preset("web", GuestPreset::Linux, PathBuf::from("fw"));
         assert!(def.forwards.is_empty());
@@ -640,6 +692,10 @@ mod tests {
             terminal: "foot".to_owned(),
             agent_port: 0,
             clipboard_sync: false,
+            shares: vec![
+                ShareConfig { name: "docs".to_owned(), path: r"C:\Users\me\Documents".to_owned(), read_only: true, allow_root: false },
+                ShareConfig { name: "media".to_owned(), path: r"D:\".to_owned(), read_only: false, allow_root: true },
+            ],
         });
         def.disk = Some(PathBuf::from("disk.qcow2"));
         def.usb_disks = vec![PathBuf::from("seed.img")];

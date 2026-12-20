@@ -1227,6 +1227,9 @@ pub struct ContainerSpec {
     pub privileged: bool,
     /// Network mode, such as `host`. `None` keeps the engine's default bridge network.
     pub network_mode: Option<String>,
+    /// PID namespace mode, `host` to see the engine VM's processes (the shares helper needs PID 1). `None` keeps a
+    /// private namespace.
+    pub pid_mode: Option<String>,
     /// Size of `/dev/shm` in bytes. `None` keeps the engine's default (64 MiB).
     pub shm_size: Option<u64>,
     pub restart_unless_stopped: bool,
@@ -1299,6 +1302,9 @@ pub fn create_body(spec: &ContainerSpec) -> serde_json::Value {
     }
     if let Some(mode) = &spec.network_mode {
         host_config["NetworkMode"] = json!(mode);
+    }
+    if let Some(mode) = &spec.pid_mode {
+        host_config["PidMode"] = json!(mode);
     }
     if let Some(bytes) = spec.shm_size {
         host_config["ShmSize"] = json!(bytes);
@@ -3068,6 +3074,14 @@ pub mod tests {
         assert_eq!(volume_labels(port, "kept").unwrap().unwrap()["io.myvm.secret"], "s3");
         assert_eq!(volume_labels(port, "plain").unwrap(), Some(BTreeMap::new()));
         assert_eq!(volume_labels(port, "none").unwrap(), None);
+    }
+
+    #[test]
+    fn create_body_sets_pid_mode_only_when_asked() {
+        let host_pid = ContainerSpec { name: "h".into(), image: "alpine:3.25".into(), pid_mode: Some("host".into()), ..Default::default() };
+        assert_eq!(create_body(&host_pid)["HostConfig"]["PidMode"], "host");
+        let private = ContainerSpec { name: "p".into(), image: "alpine:3.25".into(), ..Default::default() };
+        assert!(create_body(&private)["HostConfig"].get("PidMode").is_none(), "no PidMode key by default");
     }
 
     #[test]

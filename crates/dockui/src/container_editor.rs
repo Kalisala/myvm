@@ -10,6 +10,7 @@ use dockerkit::commit_flow::{CommitField, CommitForm};
 use dockerkit::edit::{DiffItem, FormField, PortRow, RestartChoice, VolumeKind, VolumeRow, is_config_bind};
 use dockerkit::editor_state::{self, ApplyJob, ApplyRun, EditorState, Failure, LoadedData, Phase};
 use dockerkit::recreate::{RecreateError, RecreateOutcome, RecreateStep};
+use dockerkit::shares;
 
 use crate::docker_apps_ui::{AppsRequest, Task, accent_button};
 use crate::i18n::{self, Locale};
@@ -101,8 +102,11 @@ impl ContainerEditor {
     /// An editor for the container `id`, loading it now. `desktop` opens it on "Recreate with desktop".
     pub fn start(ctx: &egui::Context, port: u16, id: String, name: &str, desktop: bool) -> Self {
         let load = spawn_load(ctx, port, &id);
+        let mut state = EditorState::new(&id, name, desktop);
+        // The Windows folders the engine mounts, offered as bind sources. Only the dock has them; elsewhere the list is empty.
+        state.set_share_folders(shares::load_dock_shares());
         Self {
-            state: EditorState::new(&id, name, desktop),
+            state,
             id,
             port,
             load: Some(load),
@@ -701,6 +705,27 @@ impl ContainerEditor {
                 });
             }
             VolumeKind::Bind => {
+                // The Windows folders the engine has mounted (doc section 23): picking one fills in its guest path.
+                let shares = self.state.share_folders().to_vec();
+                if !shares.is_empty() {
+                    let picked = l.pick("Windows folder…", "Windows 資料夾…");
+                    egui::ComboBox::from_id_salt(("myvm-editor-vol-share", self.id.as_str(), index))
+                        .selected_text(picked)
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for share in &shares {
+                                let guest = share.guest_path();
+                                let text = if share.read_only {
+                                    format!("{guest} ({})", l.pick("read-only", "唯讀"))
+                                } else {
+                                    guest.clone()
+                                };
+                                if ui.selectable_label(row.source == guest, text).clicked() && row.source != guest {
+                                    self.state.set_volume(index, VolumeRow { source: guest, ..row.clone() });
+                                }
+                            }
+                        });
+                }
                 let mut path = row.source.clone();
                 let hint = l.pick("/absolute/host/path", "/主機/絕對路徑");
                 if ui.add(TextEdit::singleline(&mut path).desired_width(270.0).hint_text(hint)).changed() {

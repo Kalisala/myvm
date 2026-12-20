@@ -9,6 +9,9 @@ devices.workspace = true
 dockerkit.workspace = true
 dockui.workspace = true
 frontend.workspace = true
+# Shared Windows folders (phase 5b-2): the 9P server, and the random token it is started with.
+p9 = { path = "../../crates/p9" }
+getrandom = "0.3"
 hv.workspace = true
 machine.workspace = true
 storage.workspace = true

@@ -36,6 +36,7 @@ use crate::docker::publish::PublishTarget;
 #[cfg(windows)]
 use crate::docker::clipboard::ClipboardBridge;
 use crate::docker::publish::DockerPublisher;
+use crate::docker::shares::SharesHost;
 
 pub const USAGE: &str = "usage: myvm boot --firmware <dir> [options]
 
@@ -67,6 +68,9 @@ options:
   --clipboard-config <vm.toml>
                         share the clipboard with the desktop while the window is open, with the
                         settings read from this engine config; used by `myvm docker`
+  --docker-shares <vm.toml>
+                        serve the Windows folders of [[docker.shares]] to the engine (read-only
+                        or read-write per share) and mount them there; used by `myvm docker`
   --until <text>        stop with success when this text appears on the serial console
   --stats               print exit statistics at the end
   --debugcon <file|->   write port 0x402 output to a file, or to stderr with '-'
@@ -121,6 +125,8 @@ pub struct Options {
     pub docker_publish: Option<PublishTarget>,
     /// The engine's `vm.toml`, for the clipboard sync (phase 4b). Read again every few seconds.
     pub clipboard_config: Option<PathBuf>,
+    /// The engine's `vm.toml`, for the shared Windows folders (phase 5b-2). Read again every few seconds.
+    pub docker_shares: Option<PathBuf>,
 }
 
 impl Options {
@@ -198,6 +204,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut no_timeout = false;
     let mut docker_publish = None;
     let mut clipboard_config = None;
+    let mut docker_shares = None;
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -256,6 +263,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 docker_publish = Some(PublishTarget::parse(&raw).map_err(|e| format!("--docker-publish: {e}"))?);
             }
             "--clipboard-config" => clipboard_config = Some(PathBuf::from(value()?)),
+            "--docker-shares" => docker_shares = Some(PathBuf::from(value()?)),
             "--stats" => stats = true,
             "--debugcon" => debugcon = Some(value()?),
             "--until" => until = Some(value()?),
@@ -329,6 +337,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         no_timeout,
         docker_publish,
         clipboard_config,
+        docker_shares,
     })
 }
 
@@ -532,6 +541,19 @@ fn boot(opts: &Options) -> ExitCode {
             Err(e) => {
                 eprintln!("--docker-publish: cannot start the publisher: {e}");
                 return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    // Serves the shared Windows folders and mounts them in the engine (phase 5b-2). Dropping it at the end of this
+    // function stops its thread and the share servers.
+    let _shares = match &opts.docker_shares {
+        Some(config) => match SharesHost::start(config.clone()) {
+            Ok(host) => Some(host),
+            Err(e) => {
+                eprintln!("--docker-shares: shared folders are off: {e}");
+                None
             }
         },
         None => None,
@@ -1289,6 +1311,10 @@ mod tests {
         let o = parse(&args(&["--firmware", "fw", "--clipboard-config", "C:/vms/d/vm.toml"])).unwrap();
         assert_eq!(o.clipboard_config, Some(PathBuf::from("C:/vms/d/vm.toml")));
         assert_eq!(parse(&args(&["--firmware", "fw"])).unwrap().clipboard_config, None);
+        let shares = parse(&args(&["--firmware", "fw", "--docker-shares", "C:/vms/d/vm.toml"])).unwrap();
+        assert_eq!(shares.docker_shares, Some(PathBuf::from("C:/vms/d/vm.toml")));
+        assert_eq!(parse(&args(&["--firmware", "fw"])).unwrap().docker_shares, None);
+        assert!(parse(&args(&["--firmware", "fw", "--docker-shares"])).is_err(), "the flag needs a path");
         assert!(parse(&args(&["--firmware", "fw", "--clipboard-config"])).is_err(), "the flag needs a path");
     }
 

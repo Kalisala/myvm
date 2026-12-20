@@ -24,6 +24,7 @@ pub mod keyboard;
 pub mod prune;
 pub mod publish;
 pub mod run;
+pub mod shares;
 pub mod shell;
 pub mod state;
 
@@ -55,7 +56,8 @@ pub const USAGE: &str = "usage:
                      [--name <container>] [--engine docker]
   myvm docker shell <container> [--cmd <program>] [--name docker]
   myvm docker desktop enable|disable|status|open|term <container>|layout <xkb|auto> [--name docker]
-  myvm docker agent status|windows|screenshot <file.png>|clipboard get|clipboard set <text>|launch <argv...>|mode <w> <h> [--name docker]";
+  myvm docker agent status|windows|screenshot <file.png>|clipboard get|clipboard set <text>|launch <argv...>|mode <w> <h> [--name docker]
+  myvm docker share add <name> <windows-folder> [--ro] [--allow-root] | list | remove <name>  [--name docker]";
 
 /// Alpine cloud image the engine VM is built from (x86_64, tiny, qcow2).
 const ALPINE_VERSION: &str = "3.25.1";
@@ -135,6 +137,7 @@ pub fn docker_cmd(args: &[String]) -> ExitCode {
         "apps" => return run::apps_cmd(rest),
         "desktop" => return desktop_cmd(rest),
         "agent" => return agent::agent_cmd(rest),
+        "share" => return shares::share_cmd(rest),
         "start" | "stop" | "status" | "env" => {
             let name = match parse_name(rest) {
                 Ok(name) => name,
