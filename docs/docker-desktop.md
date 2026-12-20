@@ -1465,3 +1465,9 @@ Measured after a fresh engine boot and a rebuilt desktop image: Master `[100%] [
 peak is **1.0** with a full-volume noise stream (0.0018 at 12 % stream volume), 1e-9 when nothing plays. That is evidence
 that samples leave the VM and reach the Windows mixer; whether they are audible depends on the PC's output device and
 volume, which cannot be heard from here.
+
+**File drop onto the window (4c), attempted from the host side:** a WinForms drag source script moved the cursor over the
+display window (`SetCursorPos` works) and called `DoDragDrop` with a file-drop list. `mouse_event` presses never reached
+a test window in this sandbox, and `DoDragDrop` without a real button press never returns, so no drop was delivered.
+The copy path behind the drop (`copy-in`, collision names, folders) is verified; the `WindowEvent::DroppedFile` wiring
+is winit's own OLE drop target and is not exercised by this session.
