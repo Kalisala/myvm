@@ -423,7 +423,7 @@ manager, and drag-and-drop file copy through the archive endpoint.
 
 | Where | Change |
 |---|---|
-| `[docker]` in vm.toml | `desktop`, `desktop_size`, `x11`, `audio`, `agent_port` (all defaulted, old files still load) |
+| `[docker]` in vm.toml | `desktop`, `desktop_size`, `x11`, `audio`, `agent_port`, `clipboard_sync` (all defaulted, old files still load) |
 | IPC (`ipc.rs`) | `ShowDisplay`, `HideDisplay`; `Status.display` |
 | CLI | `myvm docker desktop enable\|disable\|open\|status\|term <container>`, `myvm docker run --desktop <image>`, `myvm run --gui-on-demand` |
 | Container labels | `io.myvm.open=desktop:<json>`, `io.myvm.desktop=1` |

@@ -475,6 +475,11 @@ impl DockerPanel {
         self.engine.as_ref().and_then(|e| e.def.docker.as_ref()).is_some_and(|d| d.desktop_x11)
     }
 
+    /// The clipboard sync setting. The default is on, as it is in `[docker]` when the key is missing.
+    fn desktop_clipboard(&self) -> bool {
+        self.docker_settings().is_none_or(|d| d.clipboard_sync)
+    }
+
     /// The engine's `[docker]` settings, as last loaded.
     fn docker_settings(&self) -> Option<DockerSettings> {
         self.engine.as_ref().and_then(|e| e.def.docker.clone())
@@ -956,6 +961,21 @@ impl DockerPanel {
         }
     }
 
+    /// Save the clipboard sync checkbox. The VM process picks it up within a few seconds, while the window is open.
+    fn set_desktop_clipboard(&mut self, l: Locale, on: bool) {
+        self.desktop_notice = None;
+        let Some(engine) = self.engine.as_mut() else { return };
+        match docker::set_desktop_clipboard(engine, on) {
+            Ok(()) => {
+                if let Some(settings) = engine.def.docker.as_mut() {
+                    settings.clipboard_sync = on;
+                }
+                self.desktop_notice = Some((true, i18n::desktop_clipboard_saved(l).to_owned()));
+            }
+            Err(e) => self.desktop_notice = Some((false, e)),
+        }
+    }
+
     fn set_autostart(&mut self, enabled: bool, l: Locale) {
         self.start_docker_on_open = enabled;
         // Reload before saving so theme/locale updated by the manager are preserved.
@@ -1328,6 +1348,7 @@ impl DockerPanel {
         let ram_mib = self.engine_ram_mib();
         let mut turn_on = desktop_on;
         let mut x11 = self.desktop_x11();
+        let mut clipboard = self.desktop_clipboard();
         let before_layout = self.desktop_layout();
         let mut layout = before_layout.clone();
         let mut ime = self.desktop_ime_on();
@@ -1336,7 +1357,7 @@ impl DockerPanel {
         let mut open_clicked = false;
         let mut ram_clicked = false;
 
-        let (turn_changed, x11_changed, ime_changed) = egui::Frame::group(ui.style())
+        let (turn_changed, x11_changed, clipboard_changed, ime_changed) = egui::Frame::group(ui.style())
             .show(ui, |ui| {
                 icons::section_header(ui, Icon::Monitor, i18n::desktop_card_title(l));
                 let status_color = match model.status {
@@ -1380,6 +1401,10 @@ impl DockerPanel {
                         .checkbox(&mut x11, i18n::desktop_x11_label(l))
                         .on_hover_text(i18n::desktop_x11_tooltip(l))
                         .changed();
+                    let clipboard_changed = ui
+                        .checkbox(&mut clipboard, i18n::desktop_clipboard_label(l))
+                        .on_hover_text(i18n::desktop_clipboard_tooltip(l))
+                        .changed();
                     ui.horizontal(|ui| {
                         ui.label(i18n::desktop_keyboard_label(l));
                         egui::ComboBox::from_id_salt("myvm-desktop-keyboard")
@@ -1408,7 +1433,7 @@ impl DockerPanel {
                                 }
                             });
                     });
-                    (turn, x11_changed, ime_changed)
+                    (turn, x11_changed, clipboard_changed, ime_changed)
                 })
                 .inner
             })
@@ -1422,6 +1447,9 @@ impl DockerPanel {
         }
         if x11_changed {
             self.set_desktop_x11(l, x11);
+        }
+        if clipboard_changed {
+            self.set_desktop_clipboard(l, clipboard);
         }
         if layout != before_layout {
             self.set_desktop_layout(l, layout);

@@ -122,6 +122,11 @@ pub struct DockerSettings {
     /// forward is on 127.0.0.1 only, like the API port (doc section 3.8, phase 4a).
     #[serde(default = "default_agent_port")]
     pub agent_port: u16,
+    /// Share text between the Windows clipboard and the desktop's while the desktop window is open (doc section
+    /// 3.8, phase 4b). Text copied on Windows, passwords included, then appears in the desktop's clipboard, where
+    /// the apps in the desktop can read it. `myvm docker agent clipboard off` stops the guest side too.
+    #[serde(default = "default_true")]
+    pub clipboard_sync: bool,
 }
 
 fn default_docker_api_port() -> u16 {
@@ -161,6 +166,7 @@ impl Default for DockerSettings {
             ime: false,
             terminal: default_terminal(),
             agent_port: default_agent_port(),
+            clipboard_sync: true,
         }
     }
 }
@@ -589,6 +595,13 @@ mod tests {
         let agent_off: VmDefinition =
             toml::from_str("name = \"d\"\nfirmware = \"fw\"\n[docker]\nagent_port = 0\n").unwrap();
         assert_eq!(agent_off.docker.unwrap().agent_port, 0);
+        // The clipboard setting was added in phase 4b. A [docker] table written before it shares the clipboard, and
+        // `clipboard_sync = false` turns it off.
+        assert!(settings.clipboard_sync, "an old [docker] table shares the clipboard");
+        assert!(DockerSettings::default().clipboard_sync);
+        let clipboard_off: VmDefinition =
+            toml::from_str("name = \"d\"\nfirmware = \"fw\"\n[docker]\nclipboard_sync = false\n").unwrap();
+        assert!(!clipboard_off.docker.unwrap().clipboard_sync);
         let new_keys: VmDefinition = toml::from_str(
             "name = \"d\"\nfirmware = \"fw\"\n[docker]\nxkb_layout = \"de\"\nxkb_variant = \"nodeadkeys\"\nime = true\nterminal = \"foot\"\n",
         )
@@ -615,6 +628,7 @@ mod tests {
             ime: true,
             terminal: "foot".to_owned(),
             agent_port: 0,
+            clipboard_sync: false,
         });
         def.disk = Some(PathBuf::from("disk.qcow2"));
         def.usb_disks = vec![PathBuf::from("seed.img")];

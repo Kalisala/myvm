@@ -34,6 +34,7 @@ use machine::pc::{StopHandle, StopReason};
 
 use crate::docker::publish::PublishTarget;
 #[cfg(windows)]
+use crate::docker::clipboard::ClipboardBridge;
 use crate::docker::publish::DockerPublisher;
 
 pub const USAGE: &str = "usage: myvm boot --firmware <dir> [options]
@@ -63,6 +64,9 @@ options:
   --docker-publish <api-port>[,<addr>]
                         publish the TCP ports of Docker containers reachable through the API forward
                         on the host, on <addr> (default 127.0.0.1); used by `myvm docker`
+  --clipboard-config <vm.toml>
+                        share the clipboard with the desktop while the window is open, with the
+                        settings read from this engine config; used by `myvm docker`
   --until <text>        stop with success when this text appears on the serial console
   --stats               print exit statistics at the end
   --debugcon <file|->   write port 0x402 output to a file, or to stderr with '-'
@@ -115,6 +119,8 @@ pub struct Options {
     pub no_timeout: bool,
     /// Publish container TCP ports from the Docker API behind this host port.
     pub docker_publish: Option<PublishTarget>,
+    /// The engine's `vm.toml`, for the clipboard sync (phase 4b). Read again every few seconds.
+    pub clipboard_config: Option<PathBuf>,
 }
 
 impl Options {
@@ -191,6 +197,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut vm_name = None;
     let mut no_timeout = false;
     let mut docker_publish = None;
+    let mut clipboard_config = None;
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -248,6 +255,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 let raw = value()?;
                 docker_publish = Some(PublishTarget::parse(&raw).map_err(|e| format!("--docker-publish: {e}"))?);
             }
+            "--clipboard-config" => clipboard_config = Some(PathBuf::from(value()?)),
             "--stats" => stats = true,
             "--debugcon" => debugcon = Some(value()?),
             "--until" => until = Some(value()?),
@@ -320,6 +328,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         vm_name,
         no_timeout,
         docker_publish,
+        clipboard_config,
     })
 }
 
@@ -585,6 +594,18 @@ fn boot_gui(
         ipc.attach_display(controller.clone());
     }
     let vm_controller = controller.clone();
+    // The clipboard sync (phase 4b) runs while the window is visible. It stops when the thread is dropped at the end of
+    // this function, after the window has closed.
+    let _clipboard = match &opts.clipboard_config {
+        Some(config) => match ClipboardBridge::start(config.clone(), controller.clone()) {
+            Ok(bridge) => Some(bridge),
+            Err(e) => {
+                eprintln!("--clipboard-config: clipboard sync is off: {e}");
+                None
+            }
+        },
+        None => None,
+    };
 
     let vm_thread = std::thread::Builder::new()
         .name("myvm-vm".into())
@@ -1261,6 +1282,14 @@ mod tests {
         assert!(parse(&args(&["--firmware", "fw", "--forward", "x:y"])).unwrap_err().contains("--forward"));
         let conflict = parse(&args(&["--firmware", "fw", "--no-net", "--forward", "80:80"])).unwrap_err();
         assert!(conflict.contains("--no-net"), "{conflict}");
+    }
+
+    #[test]
+    fn parses_clipboard_config_and_keeps_it_optional() {
+        let o = parse(&args(&["--firmware", "fw", "--clipboard-config", "C:/vms/d/vm.toml"])).unwrap();
+        assert_eq!(o.clipboard_config, Some(PathBuf::from("C:/vms/d/vm.toml")));
+        assert_eq!(parse(&args(&["--firmware", "fw"])).unwrap().clipboard_config, None);
+        assert!(parse(&args(&["--firmware", "fw", "--clipboard-config"])).is_err(), "the flag needs a path");
     }
 
     #[test]

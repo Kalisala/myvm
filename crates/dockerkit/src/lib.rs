@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod api;
 pub mod appimage;
+pub mod clipboard_sync;
 pub mod commit_flow;
 pub mod commit_window_state;
 pub mod common;
