@@ -7,6 +7,7 @@
 //! platform actions the UI needs, opening a URL and opening a terminal, come from the host through
 //! [`host`].
 
+pub mod audio_popover;
 pub mod container_editor;
 pub mod cleanup_window;
 pub mod commit_window;

@@ -171,7 +171,7 @@ pub const CATALOGUE: &[AppTemplate] = &[
         tty: false,
         open_stdin: false,
         approx_download_mb: 110,
-        gui: Some(GuiSpec { packages: &["firefox", "dbus", "font-noto-cjk"], x11: false }),
+        gui: Some(GuiSpec { packages: &["firefox", "dbus", "font-noto-cjk", "libpulse"], x11: false }),
         connection_hint: None,
     },
     AppTemplate {
@@ -694,6 +694,7 @@ pub fn spec_from_template(t: &AppTemplate, inputs: &BTreeMap<String, String>, ta
         },
         binds: t.binds.iter().map(|(host, target)| ((*host).to_owned(), (*target).to_owned())).collect(),
         binds_ro: Vec::new(),
+        devices: Vec::new(),
         privileged: false,
         // A browser on the desktop opens links such as http://localhost:8080/ from the dock. Published ports live
         // on the engine VM, so the browser shares its network: "localhost" is then the machine the port is on.
@@ -845,6 +846,7 @@ pub fn custom_spec(image: &str, info: &ImageInfo, taken: &Taken) -> AppLaunch {
         volume_labels: BTreeMap::new(),
         binds: Vec::new(),
         binds_ro: Vec::new(),
+        devices: Vec::new(),
         privileged: false,
         network_mode: None,
         shm_size: None,
@@ -1144,6 +1146,7 @@ mod tests {
                 "XDG_RUNTIME_DIR=/tmp/myvm-desktop/wl".to_owned(),
                 "WAYLAND_DISPLAY=wayland-0".to_owned(),
                 "MOZ_ENABLE_WAYLAND=1".to_owned(),
+                "PULSE_SERVER=unix:/tmp/myvm-desktop/pulse/native".to_owned(),
             ]
         );
         assert_eq!(
@@ -1215,6 +1218,14 @@ mod tests {
         let none = taken_resources(port).unwrap();
         assert_eq!(none.desktop_image, None);
         assert!(!none.desktop_ime);
+    }
+
+    #[test]
+    fn the_browsers_and_players_that_play_sound_have_libpulse() {
+        // Firefox links PipeWire and not libpulse, so it needs libpulse to use the desktop's PulseAudio socket.
+        // Chromium and VLC already depend on libpulse in Alpine 3.25 (checked in the package index), so they are not listed.
+        let firefox = CATALOGUE.iter().find(|t| t.id == "firefox").and_then(|t| t.gui).expect("firefox is a GUI app");
+        assert!(firefox.packages.contains(&"libpulse"), "{:?}", firefox.packages);
     }
 
     #[test]

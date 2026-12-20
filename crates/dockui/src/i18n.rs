@@ -399,6 +399,30 @@ pub fn desktop_layout_saved(l: Locale) -> &'static str {
     )
 }
 
+/// The desktop's sound checkbox, in the card.
+pub fn desktop_audio_label(l: Locale) -> &'static str {
+    l.pick("Sound through the Windows speakers", "透過 Windows 喇叭播放聲音")
+}
+
+pub fn desktop_audio_tooltip(l: Locale) -> &'static str {
+    l.pick(
+        "Apps on the desktop play sound. The engine's VM turns on its audio device the next time the engine starts.",
+        "桌面上的應用程式會播放聲音。引擎的虛擬機下次啟動時會開啟音效裝置。",
+    )
+}
+
+pub fn desktop_audio_saved(l: Locale) -> &'static str {
+    l.pick("Saved. The desktop uses it the next time it starts.", "已儲存。下次桌面啟動時使用。")
+}
+
+/// The notice when sound is turned on for a VM that boots without audio: only the next engine start has the device.
+pub fn desktop_audio_restart(l: Locale) -> &'static str {
+    l.pick(
+        "Saved. Sound starts after the engine restarts (myvm docker stop, then myvm docker start).",
+        "已儲存。引擎重新啟動後才會有聲音（請執行 myvm docker stop，再執行 myvm docker start）。",
+    )
+}
+
 pub fn desktop_ime_saved(l: Locale) -> &'static str {
     l.pick(
         "Saved. The desktop uses it the next time it starts.",
@@ -784,6 +808,17 @@ pub enum DockLabel {
     OpenFirefoxApp,
     /// The engine does not answer. Shown by the gallery and by a link that needs it.
     EngineNotAnswering,
+    /// The sound button's tooltip and the popover's heading (phase 5a).
+    Sound,
+    /// The mute switch, when the sound is on, and the same switch when it is muted.
+    Mute,
+    Unmute,
+    /// The volume heading in the sound popover.
+    Volume,
+    /// The notice before a sound read or change error: the desktop did not answer.
+    SoundFailed,
+    /// The sound popover while the desktop's state has not been read yet.
+    SoundReading,
 }
 
 impl DockLabel {
@@ -798,6 +833,12 @@ impl DockLabel {
         DockLabel::NoBrowser,
         DockLabel::OpenFirefoxApp,
         DockLabel::EngineNotAnswering,
+        DockLabel::Sound,
+        DockLabel::Mute,
+        DockLabel::Unmute,
+        DockLabel::Volume,
+        DockLabel::SoundReading,
+        DockLabel::SoundFailed,
     ];
 }
 
@@ -820,6 +861,12 @@ pub fn dock_label(l: Locale, label: DockLabel) -> &'static str {
         DockLabel::EngineNotAnswering => {
             l.pick("The engine is not answering. Try again in a moment.", "引擎尚未回應，請稍後再試。")
         }
+        DockLabel::Sound => l.pick("Sound", "聲音"),
+        DockLabel::Mute => l.pick("Mute", "靜音"),
+        DockLabel::Unmute => l.pick("Unmute", "取消靜音"),
+        DockLabel::Volume => l.pick("Volume", "音量"),
+        DockLabel::SoundReading => l.pick("Reading the desktop's sound…", "正在讀取桌面的聲音…"),
+        DockLabel::SoundFailed => l.pick("The desktop sound did not respond:", "桌面聲音沒有回應："),
     }
 }
 

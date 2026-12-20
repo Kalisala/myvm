@@ -494,6 +494,16 @@ impl DockerPanel {
         self.docker_settings().is_some_and(|d| d.ime)
     }
 
+    /// The desktop's sound setting (`[docker] audio`).
+    fn desktop_audio_on(&self) -> bool {
+        self.docker_settings().is_some_and(|d| d.audio)
+    }
+
+    /// Whether the engine's VM has its audio device, as its `vm.toml` says. The next boot reads it.
+    fn engine_sound(&self) -> bool {
+        self.engine.as_ref().is_some_and(|e| e.def.audio)
+    }
+
     fn desktop_terminal(&self) -> String {
         self.docker_settings().map_or_else(|| TERMINAL_CONSOLE.to_owned(), |d| d.terminal)
     }
@@ -851,8 +861,9 @@ impl DockerPanel {
             ToggleStep::SaveAndEnsure => {
                 let Some(port) = self.api_port() else { return };
                 let Some(settings) = self.docker_settings() else { return };
+                let vm_audio = self.engine_sound();
                 self.spawn(ctx, JobKind::Desktop(DesktopTask::Enable), move |progress| {
-                    desktop::ensure_desktop(port, &DesktopSetup::from_settings(&settings), progress)?;
+                    desktop::ensure_desktop(port, &DesktopSetup::from_settings(&settings, vm_audio), progress)?;
                     // The dock is a bonus: without its binary or image the desktop is still ready.
                     if let Err(e) = crate::docker::dock::ensure_dock(port, settings.ime, progress) {
                         progress(DockerProgress::Log(format!("warning: the dock did not start: {e}")));
@@ -905,8 +916,9 @@ impl DockerPanel {
         if let (true, true, Some(port), Some(settings)) =
             (self.desktop_on(), self.engine_ready(), self.api_port(), self.docker_settings())
         {
+            let vm_audio = self.engine_sound();
             self.spawn(ctx, JobKind::Desktop(DesktopTask::Enable), move |progress| {
-                desktop::ensure_desktop(port, &DesktopSetup::from_settings(&settings), progress)?;
+                desktop::ensure_desktop(port, &DesktopSetup::from_settings(&settings, vm_audio), progress)?;
                 if let Err(e) = crate::docker::dock::ensure_dock(port, settings.ime, progress) {
                     progress(DockerProgress::Log(format!("warning: the dock did not start: {e}")));
                 }
@@ -947,6 +959,42 @@ impl DockerPanel {
     }
 
     /// Save the X11 checkbox. The container picks it up the next time the desktop starts.
+    /// Save the sound checkbox. A running desktop is brought up to date now (it is recreated only if its device changed, so
+    /// turning sound off takes effect at once). Turning it on needs the engine's next boot when its VM has no audio yet, and
+    /// the notice says so.
+    fn set_desktop_audio(&mut self, ctx: &egui::Context, on: bool) {
+        let l = i18n::locale_ctx(ctx);
+        self.desktop_notice = None;
+        let saved = match self.engine.as_mut() {
+            Some(engine) => docker::set_desktop_audio(engine, on).map(|()| {
+                if let Some(settings) = engine.def.docker.as_mut() {
+                    settings.audio = on;
+                }
+            }),
+            None => return,
+        };
+        if let Err(e) = saved {
+            self.desktop_notice = Some((false, e));
+            return;
+        }
+        // Sound on, while the engine's VM was booted without audio: only its next boot has the device.
+        if on && self.desktop_on() && !self.engine_sound() {
+            self.desktop_notice = Some((true, i18n::desktop_audio_restart(l).to_owned()));
+            return;
+        }
+        if let (true, true, Some(port), Some(settings)) =
+            (self.desktop_on(), self.engine_ready(), self.api_port(), self.docker_settings())
+        {
+            let vm_audio = self.engine_sound();
+            self.spawn(ctx, JobKind::Desktop(DesktopTask::Enable), move |progress| {
+                desktop::ensure_desktop(port, &DesktopSetup::from_settings(&settings, vm_audio), progress)?;
+                Ok(i18n::desktop_on_and_ready(l).to_owned())
+            });
+            return;
+        }
+        self.desktop_notice = Some((true, i18n::desktop_audio_saved(l).to_owned()));
+    }
+
     fn set_desktop_x11(&mut self, l: Locale, on: bool) {
         self.desktop_notice = None;
         let Some(engine) = self.engine.as_mut() else { return };
@@ -1352,12 +1400,13 @@ impl DockerPanel {
         let before_layout = self.desktop_layout();
         let mut layout = before_layout.clone();
         let mut ime = self.desktop_ime_on();
+        let mut audio = self.desktop_audio_on();
         let before_terminal = self.desktop_terminal();
         let mut terminal = before_terminal.clone();
         let mut open_clicked = false;
         let mut ram_clicked = false;
 
-        let (turn_changed, x11_changed, clipboard_changed, ime_changed) = egui::Frame::group(ui.style())
+        let (turn_changed, x11_changed, clipboard_changed, ime_changed, audio_changed) = egui::Frame::group(ui.style())
             .show(ui, |ui| {
                 icons::section_header(ui, Icon::Monitor, i18n::desktop_card_title(l));
                 let status_color = match model.status {
@@ -1419,6 +1468,10 @@ impl DockerPanel {
                         .checkbox(&mut ime, i18n::desktop_ime_label(l, desktop::IME_ADDON_MB))
                         .on_hover_text(i18n::desktop_ime_tooltip(l))
                         .changed();
+                    let audio_changed = ui
+                        .checkbox(&mut audio, i18n::desktop_audio_label(l))
+                        .on_hover_text(i18n::desktop_audio_tooltip(l))
+                        .changed();
                     ui.horizontal(|ui| {
                         ui.label(i18n::desktop_terminal_label(l));
                         egui::ComboBox::from_id_salt("myvm-desktop-terminal")
@@ -1433,7 +1486,7 @@ impl DockerPanel {
                                 }
                             });
                     });
-                    (turn, x11_changed, clipboard_changed, ime_changed)
+                    (turn, x11_changed, clipboard_changed, ime_changed, audio_changed)
                 })
                 .inner
             })
@@ -1456,6 +1509,9 @@ impl DockerPanel {
         }
         if ime_changed {
             self.set_desktop_ime(ctx, ime);
+        }
+        if audio_changed {
+            self.set_desktop_audio(ctx, audio);
         }
         if terminal != before_terminal {
             self.set_desktop_terminal(l, terminal);

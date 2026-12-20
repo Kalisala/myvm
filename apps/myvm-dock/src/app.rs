@@ -20,10 +20,12 @@ use std::time::Duration;
 use eframe::egui::{self, Align2, RichText};
 
 use dockerkit::api::{self, ContainerAction};
+use dockerkit::audio::{AudioChange, SinkState};
 use dockerkit::common::DEFAULT_VM_NAME;
 use dockerkit::dock_settings::{self, DockSettings};
 use dockerkit::open_link::{self, OpenPlan};
 use dockerkit::state;
+use dockui::audio_popover;
 use dockui::docker_apps_ui::{AppsRequest, AppsUi};
 use dockui::i18n::{self, DockLabel, Locale};
 use dockui::icons::{self, Icon};
@@ -32,6 +34,7 @@ use dockui::theme;
 use dockui::widgets::notice_line;
 
 use crate::logic::{self, Action, Config, EngineState, Snapshot};
+use crate::sound::{self, SoundEvent};
 
 /// How often the poller reads the engine.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -85,6 +88,14 @@ pub struct DockApp {
     settings: DockSettings,
     /// The settings file, in the dock's data volume.
     settings_path: PathBuf,
+    /// The sound button (phase 5a). `sound_available` is `None` until the start-up check answers, and the button shows
+    /// only when it is `Some(true)`. `sound_state` is the last state read from the desktop, and `sound_draft` the volume
+    /// the slider is moved to, until the next state arrives.
+    sound_events: mpsc::Receiver<SoundEvent>,
+    sound_sender: mpsc::Sender<SoundEvent>,
+    sound_available: Option<bool>,
+    sound_state: Option<SinkState>,
+    sound_draft: Option<u8>,
 }
 
 impl DockApp {
@@ -102,6 +113,10 @@ impl DockApp {
             text: i18n::settings_read_failed_text(locale, &settings_path.display().to_string(), &error),
             action: None,
         });
+        // The sound check runs once, in the background: the desktop may still be starting its sound server.
+        let (sound_sender, sound_events) = mpsc::channel();
+        let repaint = ctx.clone();
+        sound::spawn_check(config.port, sound_sender.clone(), move || repaint.request_repaint());
         Self {
             config,
             locale,
@@ -113,7 +128,40 @@ impl DockApp {
             notice,
             settings,
             settings_path,
+            sound_events,
+            sound_sender,
+            sound_available: None,
+            sound_state: None,
+            sound_draft: None,
         }
+    }
+
+    /// Collect the sound events: the start-up check, and the states read after a change. A failed read or change is a
+    /// notice, and it ends the slider's drag.
+    fn poll_sound(&mut self) {
+        let l = self.locale;
+        while let Ok(event) = self.sound_events.try_recv() {
+            match event {
+                SoundEvent::Available(available) => self.sound_available = Some(available),
+                SoundEvent::State(Ok(state)) => {
+                    self.sound_state = Some(state);
+                    self.sound_draft = None;
+                }
+                SoundEvent::State(Err(error)) => {
+                    self.sound_draft = None;
+                    self.notify(false, format!("{} {error}", i18n::dock_label(l, DockLabel::SoundFailed)));
+                }
+            }
+        }
+    }
+
+    /// Make a sound change in the desktop on a thread, and read the state back. The result arrives as a sound event.
+    fn sound_change(&mut self, ctx: &egui::Context, change: AudioChange) {
+        let port = self.config.port;
+        let repaint = ctx.clone();
+        sound::spawn_state_job(move || sound::apply(port, change), self.sound_sender.clone(), move || {
+            repaint.request_repaint()
+        });
     }
 
     /// Carry out a request from the shared UI: the dock's own actions, or the shared UI's dispatch.
@@ -297,6 +345,12 @@ impl DockApp {
                 // The settings sit beside the language button, to its left.
                 if let Some(change) = settings_popover::show(ui, l, &self.settings) {
                     self.change_setting(ui.ctx(), change);
+                }
+                // The sound button sits to the left of the settings, and shows only when the desktop has sound.
+                if self.sound_available == Some(true)
+                    && let Some(change) = audio_popover::show(ui, l, self.sound_state, &mut self.sound_draft)
+                {
+                    self.sound_change(ui.ctx(), change);
                 }
             });
         });
@@ -493,6 +547,7 @@ impl eframe::App for DockApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
         }
         self.poll_jobs();
+        self.poll_sound();
         let snapshot: Arc<Snapshot> = self.shared.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let state = snapshot.engine_state();
         let reachable = state == EngineState::Reachable;

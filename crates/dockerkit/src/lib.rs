@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod api;
+pub mod audio;
 pub mod appimage;
 pub mod clipboard_sync;
 pub mod commit_flow;

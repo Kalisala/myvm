@@ -21,6 +21,15 @@ pub const APP_SHM_BYTES: u64 = 1 << 30;
 /// Label on the desktop container: `1` when its Chinese input add-on (fcitx5) is installed. App containers
 /// read it from the desktop container to decide whether to get the input method's variables.
 pub const LABEL_DESKTOP_IME: &str = "io.myvm.desktop.ime";
+/// Label on the desktop container: `1` when it has the sound device (`/dev/snd`) and runs PulseAudio (phase 5a).
+pub const LABEL_DESKTOP_AUDIO: &str = "io.myvm.desktop.audio";
+/// The PulseAudio socket as the desktop container sees it: in its runtime directory, next to the Wayland socket.
+pub const DESKTOP_PULSE_SOCKET: &str = "/run/myvm/pulse/native";
+/// The same socket inside an app container, where the runtime volume is mounted at [`APP_RUN_DIR`].
+pub const APP_PULSE_SOCKET: &str = "/tmp/myvm-desktop/pulse/native";
+/// The environment entry that points libpulse (Firefox, Chromium, VLC) at the desktop's sound server. With no sound
+/// server the socket is absent, so libpulse fails at once and the app falls back, as it does without this entry.
+pub const APP_PULSE_ENV: &str = "PULSE_SERVER=unix:/tmp/myvm-desktop/pulse/native";
 
 /// What a GUI container needs to draw on the desktop (doc section 3.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +57,7 @@ pub fn desktop_access_with(x11: bool, ime: bool) -> DesktopAccess {
         format!("XDG_RUNTIME_DIR={APP_XDG_RUNTIME_DIR}"),
         "WAYLAND_DISPLAY=wayland-0".to_owned(),
         "MOZ_ENABLE_WAYLAND=1".to_owned(),
+        APP_PULSE_ENV.to_owned(),
     ];
     if x11 {
         volumes.push((X11_VOLUME.to_owned(), X11_DIR.to_owned()));
@@ -101,7 +111,12 @@ mod tests {
         assert_eq!(wayland.volumes, vec![("myvm-desktop-run".to_owned(), "/tmp/myvm-desktop".to_owned())]);
         assert_eq!(
             wayland.env,
-            ["XDG_RUNTIME_DIR=/tmp/myvm-desktop/wl", "WAYLAND_DISPLAY=wayland-0", "MOZ_ENABLE_WAYLAND=1"]
+            [
+                "XDG_RUNTIME_DIR=/tmp/myvm-desktop/wl",
+                "WAYLAND_DISPLAY=wayland-0",
+                "MOZ_ENABLE_WAYLAND=1",
+                "PULSE_SERVER=unix:/tmp/myvm-desktop/pulse/native",
+            ]
         );
         assert_eq!(wayland.shm_size, 1 << 30);
 
@@ -110,6 +125,15 @@ mod tests {
         assert_eq!(x11.volumes[1], ("myvm-desktop-x11".to_owned(), "/tmp/.X11-unix".to_owned()));
         assert!(x11.env.contains(&"DISPLAY=:0".to_owned()));
         assert!(!wayland.env.iter().any(|e| e.starts_with("DISPLAY=")));
+    }
+
+    #[test]
+    fn the_pulse_socket_is_in_the_shared_runtime_volume_for_both_sides() {
+        // The desktop's socket and the app's env point at the same file in the one volume, so no mount is added for sound.
+        assert_eq!(APP_PULSE_ENV, format!("PULSE_SERVER=unix:{APP_PULSE_SOCKET}"));
+        assert_eq!(APP_PULSE_SOCKET, format!("{APP_RUN_DIR}/pulse/native"));
+        assert_eq!(DESKTOP_PULSE_SOCKET, "/run/myvm/pulse/native");
+        assert_eq!(desktop_access(false).volumes.len(), 1, "sound adds no mount");
     }
 
     #[test]

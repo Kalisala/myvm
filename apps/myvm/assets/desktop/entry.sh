@@ -66,6 +66,25 @@ chmod 1777 /tmp/.X11-unix 2>/dev/null; chmod 666 /tmp/.X11-unix/X0 2>/dev/null
 # The marker the host waits for: clients may connect only once the socket is world-writable, and a client
 # that starts between the bind and the chmod fails with "Could not find wayland compositor".
 touch $XDG_RUNTIME_DIR/ready
+# Sound (phase 5a): PulseAudio in system mode, started only when this container has /dev/snd (the host passes it when
+# the engine VM has its HDA audio device and the desktop's sound is on). The one socket is in the runtime volume, so an
+# app reaches it at /tmp/myvm-desktop/pulse/native. Anonymous access is allowed because only the containers on this PC
+# can reach the socket, as with the Wayland socket. A failure is logged, and the desktop is ready either way.
+if [ -e /dev/snd ]; then
+  mkdir -p /run/myvm/pulse && chmod 0755 /run/myvm/pulse
+  rm -f /run/myvm/pulse/native
+  cat > /etc/pulse/myvm.pa <<'PULSE_PA'
+load-module module-alsa-sink
+load-module module-native-protocol-unix socket=/run/myvm/pulse/native auth-anonymous=1
+load-module module-always-sink
+PULSE_PA
+  pulseaudio --system --daemonize=no --disallow-exit --exit-idle-time=-1 -n -F /etc/pulse/myvm.pa >>/run/myvm/pulse.log 2>&1 &
+  # The socket is made world-writable once it exists. This waits in the background, so the agent and the poller do not wait for it.
+  (
+    for i in $(seq 1 50); do [ -S /run/myvm/pulse/native ] && break; sleep 0.1; done
+    if [ -S /run/myvm/pulse/native ]; then chmod 0666 /run/myvm/pulse/native; else echo "pulseaudio did not start; see /run/myvm/pulse.log"; fi
+  ) &
+fi
 # The desktop agent (phase 4a): the host's control channel, started once labwc is up and only when the image has its
 # binary. The token is written first, mode 600, and the host reads it with an exec. The agent restarts a few times if
 # it exits, so a failed start (a port clash, say) does not leave the desktop without one. Its output goes to agent.log.

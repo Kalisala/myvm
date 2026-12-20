@@ -13,6 +13,7 @@
 mod app;
 mod host;
 mod logic;
+mod sound;
 
 use std::env;
 use std::path::PathBuf;
