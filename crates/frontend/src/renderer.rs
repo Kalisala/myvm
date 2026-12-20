@@ -812,7 +812,7 @@ fn render_loop(
             }
         } else {
             // Pace polling at ~2 ms while input or frames are active (~8 ms
-            // when quiet, ~16 ms after 2 s idle) using a high-resolution waitable timer on
+            // when quiet, ~50 ms after 2 s idle) using a high-resolution waitable timer on
             // Windows so sleeps do not quantize to the 15.6 ms OS system tick.
             let since_present = now.duration_since(last_present);
             let recent_input = input
@@ -823,9 +823,11 @@ fn render_loop(
             } else if since_present < Duration::from_secs(2) {
                 Duration::from_millis(8)
             } else {
-                // Nothing has been drawn for 2 s: the first frame after this waits at most one
-                // more tick, and the idle cost halves.
-                Duration::from_millis(16)
+                // Nothing has been drawn for 2 s. Input wakes the loop at once (`notify`), so only a frame
+                // the guest starts by itself (a notification, a video) waits for the next tick. Every tick
+                // asks the hypervisor for the dirty-page bitmap, about 150 us each: 16 ms ticks were 1 % of a
+                // core on an idle desktop.
+                Duration::from_millis(50)
             };
             #[cfg(windows)]
             {

@@ -1441,3 +1441,13 @@ to `TimeWait`, which the host-side shutdown check did not list, so the FIN was o
 10 s TIME-WAIT ended. `TimeWait` and `Closing` now count as "the guest has closed". After the fix: socket script 0.04 s in
 all three modes, `docker exec myvm-nginx true` 0.37 s (was 10.5 s), `docker run --rm alpine echo hi` 0.62 s (was 10.6 s).
 (It predates this stretch: 9387ce4 showed the same 10.3 s.)
+
+### 22.12 The renderer asks the hypervisor less often when the screen is still
+
+Per-thread CPU with the window open showed the render thread at about 1 % of a core, mostly the dirty-page query it makes
+on every poll (about 150 µs). After 2 s without a frame it polled every 16 ms; it now polls every 50 ms. Input still
+wakes it at once, so only a frame that the guest starts by itself waits for the next tick (50 ms at most). A click on the
+dock's Settings button was drawn within a second in a live check. Measured, window visible: 4.0–5.3 % (four 30 s windows,
+mean 4.9 %), against 5.8–6.2 % before. With the window hidden it is 3.0–3.8 %. Both are now at or under the 5 % budget.
+(An earlier test of the same change, made while the NAT worker was still ticking at 2 ms, showed no gain: the NAT thread's
+cost hid it.)
