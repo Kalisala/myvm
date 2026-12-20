@@ -1268,3 +1268,18 @@ Results and the live-check list: `docs/phase5b2-results.md`. The design in short
 Dropping a file on the display window (4c, winit `DroppedFile`) was not driven (no drop injection); its copy path is the
 verified `copy-in`. Hearing the sound on the speakers; Firefox playing through the socket. Each `docs/phaseXX-results.md`
 has the live-check list for these.
+
+### 22.2 Idle host CPU after the polling changes (2026-12-20, measured)
+
+Host `myvm.exe` CPU, 30 s windows, nothing being done: **14.8 %** of one core with the display window visible, **9.9 %**
+with it hidden (budget in the plan: 5 %). The 10 ms NAT tick and 16 ms idle renderer poll did not move the total (it was
+about 12 % before), so the cost is the guest: it takes about 270-370 local timer interrupts a second with the desktop on.
+Findings, so the next person does not repeat them:
+- Guest kernel is Alpine `virt` 7.3.9 with `NO_HZ_FULL`, `HZ=1000`, clock event device `lapic-deadline`, clocksource `tsc`.
+- Stopping the dock container takes the rate from about 370 to 173 a second, yet the dock process itself shows only about
+  4 context switches a second. Stopping nginx too gives 134. So the interrupts are not the dock's own threads; the
+  likely source is a visible Wayland client making labwc and the Bochs display keep a frame or vblank timer.
+- PulseAudio's `module-suspend-on-idle` (sink goes SUSPENDED) made no measurable difference (377 against 273 a second,
+  inside the noise); `rcu_preempt` wakes 20-60 times a second.
+- Next experiment, not done: with a window open, check whether labwc commits frames continuously (`WAYLAND_DEBUG=1` on the
+  dock, or `wlr` frame logging), and try `nohz=on`/`rcu_nocbs` on the guest command line.
