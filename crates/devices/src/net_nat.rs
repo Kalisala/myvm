@@ -61,6 +61,12 @@ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKER_TICK: Duration = Duration::from_millis(2);
 /// Poll interval while nothing but port-forward listeners is open.
 const LISTENER_TICK: Duration = Duration::from_millis(10);
+/// Poll interval while flows are open but nothing has moved for [`FLOW_QUIET_AFTER`]. An established connection that is
+/// only keeping itself open (a keep-alive, a DNS answer waiting out its 60 s) used to hold the worker at
+/// [`WORKER_TICK`], a few hundred wake-ups a second for nothing. Data that arrives after a quiet spell waits at most
+/// this long, and the fast tick is back for as long as it keeps coming.
+const QUIET_FLOW_TICK: Duration = Duration::from_millis(10);
+const FLOW_QUIET_AFTER: Duration = Duration::from_millis(200);
 const UPSTREAM_DNS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53);
 /// Gateway-side ports used for host-initiated (inbound) flows come from this range.
 const GATEWAY_PORT_FIRST: u16 = 49_152;
@@ -406,6 +412,8 @@ struct NatEngine {
     next_gateway_port: u16,
     /// Count of accepted forward connections, shared with [`NetControl::forward_accepts`].
     accepts: AcceptCounts,
+    /// Bumped whenever bytes or connections move; the worker loop uses it to tell a quiet spell from a busy one.
+    moved: u64,
 }
 
 impl NatEngine {
@@ -443,6 +451,7 @@ impl NatEngine {
             forward_listeners,
             next_gateway_port: GATEWAY_PORT_FIRST,
             accepts: AcceptCounts::default(),
+            moved: 0,
         }
     }
 
@@ -469,6 +478,7 @@ impl NatEngine {
                 match listener.accept() {
                     Ok((stream, _peer)) => {
                         self.accepts.add(fwd.host_port);
+                        self.moved += 1;
                         accepted.push((fwd.guest_port, stream));
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -887,6 +897,7 @@ impl NatEngine {
 
         // 1. Drain completed async host TCP connects.
         while let Ok(res) = self.connect_rx.try_recv() {
+            self.moved += 1;
             match res {
                 TcpConnectResult::Connected { key, syn_ip_packet, stream } => {
                     self.tcp_connecting.remove(&key);
@@ -931,6 +942,7 @@ impl NatEngine {
         let mut to_remove = Vec::new();
         let mut scratch = [0u8; 16_384];
         let now_inst = Instant::now();
+        let mut moved = 0u64;
         for (&key, flow) in &mut self.tcp_flows {
             let sock = self.smol_sockets.get_mut::<SmolTcpSocket>(flow.handle);
 
@@ -957,6 +969,7 @@ impl NatEngine {
                     Ok(0) => break,
                     Ok(n) => {
                         flow.pending_to_host.drain(..n);
+                        moved += 1;
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => {
@@ -982,6 +995,7 @@ impl NatEngine {
                     }
                     Ok(n) => {
                         flow.pending_to_guest.extend(&scratch[..n]);
+                        moved += 1;
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                     Err(_) => {
@@ -1008,6 +1022,7 @@ impl NatEngine {
                 to_remove.push((key, flow.handle));
             }
         }
+        self.moved += moved;
         for (key, handle) in to_remove {
             self.tcp_flows.remove(&key);
             self.smol_sockets.remove(handle);
@@ -1026,6 +1041,7 @@ impl NatEngine {
                 match flow.socket.recv_from(&mut scratch) {
                     Ok((n, _from)) => {
                         flow.last_active = now_inst;
+                        self.moved += 1;
                         udp_replies.push((key, scratch[..n].to_vec()));
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -1074,6 +1090,8 @@ fn run_worker(
 ) {
     let mut engine = NatEngine::new(guest_mac, on_rx, forward_listeners);
     engine.accepts = accepts;
+    let mut last_activity = Instant::now();
+    let mut seen_moved = 0u64;
     loop {
         // Active flows keep the fast tick. Listeners alone (the engine API forward is always there)
         // only wait for a new connection, which can take a few milliseconds more to be accepted:
@@ -1082,7 +1100,7 @@ fn run_worker(
             || !engine.udp_flows.is_empty()
             || !engine.tcp_connecting.is_empty();
         let timeout = if busy {
-            WORKER_TICK
+            if last_activity.elapsed() >= FLOW_QUIET_AFTER { QUIET_FLOW_TICK } else { WORKER_TICK }
         } else if engine.forward_listeners.is_empty() {
             Duration::from_millis(20)
         } else {
@@ -1090,6 +1108,7 @@ fn run_worker(
         };
         match rx.recv_timeout(timeout) {
             Ok(msg) => {
+                last_activity = Instant::now();
                 if !engine.handle_msg(msg) {
                     return;
                 }
@@ -1103,6 +1122,10 @@ fn run_worker(
             Err(RecvTimeoutError::Timeout) => {}
         }
         engine.poll_io();
+        if engine.moved != seen_moved {
+            seen_moved = engine.moved;
+            last_activity = Instant::now();
+        }
     }
 }
 

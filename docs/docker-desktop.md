@@ -1401,3 +1401,18 @@ window adds are on the host: the render thread's 16 ms poll and the hypervisor d
 to 50 ms made no difference I could measure, so it stays at 16 ms. A change that wakes the renderer from the display
 device would need a notification when the guest writes to VRAM, and the hypervisor only offers dirty bitmaps, so it
 is not planned.
+
+### 22.10 The NAT worker no longer ticks at 2 ms for idle flows
+
+Per-thread CPU of `myvm.exe` (threads identified by writing `GetCurrentThreadId` from each named thread, temporary code)
+showed that with the window open the biggest single thread was the NAT worker (about 3 % of a core), ahead of the
+renderer (0.5 %). It ticked every 2 ms whenever any TCP or UDP flow existed, and a flow can exist without traffic: a
+DNS answer waits out a 60 s idle timeout, and the clipboard bridge opens a connection to the agent every second while the
+window is open. The worker now counts bytes and connections that moved and, after 200 ms with nothing moving, ticks at
+10 ms instead of 2 ms; the fast tick is back as soon as data flows (guest frame, host read or write, accept, connect).
+
+Measured (host `myvm.exe`, 30 s windows): window visible 9.0 % before, 6.6–7.6 % after; window hidden 5.3 % (5.1–5.4).
+Throughput is unchanged (20 MB download in a container in 0.9 s). Tried and not kept: a 100 ms listener tick, which saves
+only about 0.4 point and would add up to 100 ms to every first connection.
+
+With this the idle desktop with the window hidden is at the 5 % budget (5.1–5.4 %), and 7 % with the window open.
