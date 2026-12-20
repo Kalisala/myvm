@@ -1433,6 +1433,11 @@ Follow-up to 22.10: the quiet threshold is 50 ms, not 200 ms. The clipboard brid
 the window is open, and each one kept the worker on the 2 ms tick for 200 ms afterwards (about 100 wake-ups a second).
 With 50 ms: window visible 5.8–6.2 %, window hidden 3.0–3.8 % (mean 3.4 %); an API request after idle still takes 5–15 ms.
 
-Not a regression, noted for later: `docker exec` and `docker run` from the host CLI take about 10 s each, while the same
-calls made directly against the API (curl, including the upgraded exec stream) take 50 ms. It is the same at the first
-commit of this stretch (9387ce4), so it predates these changes; the host's `docker` binary is the slow part, not the NAT.
+**Found and fixed: `docker exec` and `docker run` from the host took 10 s.** A client that half-closes its side of a
+hijacked stream (the Docker CLI does, when it has no stdin to send) got its EOF 10 s late; a 20-line socket script
+reproduced it (`shutdown(SHUT_WR)` right after the upgrade request: EOF after 10.08 s, against 0.04 s without it).
+Cause: the host side closed first, so the NAT's smoltcp socket sat in `FinWait`, and when the guest's FIN arrived it went
+to `TimeWait`, which the host-side shutdown check did not list, so the FIN was only passed to the host when smoltcp's
+10 s TIME-WAIT ended. `TimeWait` and `Closing` now count as "the guest has closed". After the fix: socket script 0.04 s in
+all three modes, `docker exec myvm-nginx true` 0.37 s (was 10.5 s), `docker run --rm alpine echo hi` 0.62 s (was 10.6 s).
+(It predates this stretch: 9387ce4 showed the same 10.3 s.)

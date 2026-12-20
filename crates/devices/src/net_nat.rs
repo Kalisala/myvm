@@ -980,7 +980,13 @@ impl NatEngine {
                 }
             }
             if !flow.guest_eof
-                && matches!(sock.state(), TcpState::CloseWait | TcpState::LastAck | TcpState::Closed)
+                // The guest has sent its FIN in all of these. `TimeWait` and `Closing` matter when the host side closed
+                // first (a client that half-closes a hijacked docker stream): without them the guest's FIN is only
+                // passed on when smoltcp's 10 s TIME-WAIT ends, and the client waits that long for its EOF.
+                && matches!(
+                    sock.state(),
+                    TcpState::CloseWait | TcpState::LastAck | TcpState::Closed | TcpState::TimeWait | TcpState::Closing
+                )
                 && flow.pending_to_host.is_empty()
             {
                 flow.guest_eof = true;
