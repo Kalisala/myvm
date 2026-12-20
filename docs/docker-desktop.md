@@ -1342,3 +1342,22 @@ Still above the 5 % budget with the desktop and a visible window. The remaining
 leads are the host-side 2 s publisher poll (`publish.rs`), the 1 s clipboard
 bridge poll while the display is visible, and the render loop of the display
 window itself. None of them is a guest wakeup cost of the dock.
+
+### 22.7 The agent watches the clipboard instead of reading it
+
+The host's clipboard bridge asks the agent for the desktop clipboard once a second while the display window is open.
+Each answer ran `wl-paste`, and measured with the window open that cost the guest about 50 timer interrupts a second
+(275 against 228 with `clipboard_sync = false`, and 218–235 with the window hidden).
+
+`SystemHost` now starts one `wl-paste --type text --watch` on the first read and keeps the last text it reported.
+A read answers from that cache; `clipboard set` updates the cache too. While the watcher is down (compositor not up
+yet, or restarted) reads fall back to a fresh `wl-paste`, and the watcher starts again after 5 s.
+
+Live check against the real desktop: host-side `clipboard set` then `get` round-trips; a `wl-copy` run inside the
+desktop container shows up in the next `get`, including a multi-line text with Chinese characters.
+
+Measured after the change (host `myvm.exe`, three 30 s windows each): display hidden 6.6–6.8 %, display visible
+8.1–9.0 % (visible was 9.3–14.8 % before 22.6 and 10.4–11.7 % after it). Guest timer interrupts with the window open:
+about 246 a second. Two things that did not help and were reverted: lengthening the renderer's idle poll from 16 ms
+to 50 ms, and (clipboard sync off) nothing else changed. The budget of 5 % still holds only for the engine without
+the desktop (4.8 %).

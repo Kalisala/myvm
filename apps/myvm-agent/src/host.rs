@@ -7,6 +7,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -51,6 +53,8 @@ const TOOL_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(20);
 const STDERR_MAX_BYTES: usize = 64 << 10;
+/// The pause before the clipboard watcher is started again after it exits.
+const WATCH_RESTART: Duration = Duration::from_secs(5);
 
 /// The desktop's own host: the Wayland tools, run with the compositor's environment.
 #[derive(Debug, Clone)]
@@ -63,6 +67,56 @@ pub struct SystemHost {
     pub clipboard_flag: PathBuf,
     /// Where the output of launched apps goes (appended to).
     pub app_log: PathBuf,
+    /// The clipboard as `wl-paste --watch` last reported it. The host polls the clipboard every second, and a
+    /// `wl-paste` per poll costs the idle desktop dozens of timer interrupts a second; the watcher costs none.
+    clip: Arc<ClipCache>,
+}
+
+/// The cached clipboard text and the watcher that keeps it current.
+#[derive(Debug, Default)]
+struct ClipCache {
+    /// `Some` while the watcher is alive and has said what the clipboard holds.
+    text: Mutex<Option<Result<Vec<u8>, HostError>>>,
+    /// Whether the watcher thread was started (it is started by the first read, and then restarts itself).
+    started: AtomicBool,
+}
+
+impl ClipCache {
+    fn get(&self) -> Option<Result<Vec<u8>, HostError>> {
+        self.text.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn put(&self, value: Option<Result<Vec<u8>, HostError>>) {
+        *self.text.lock().unwrap_or_else(PoisonError::into_inner) = value;
+    }
+}
+
+/// Splits the output of `wl-paste --watch` into the clipboard texts. The watcher's command ends every text with a NUL,
+/// which cannot be part of clipboard text. A text over `limit` bytes comes out as `Err(())`.
+#[derive(Debug, Default)]
+struct TextSplitter {
+    buf: Vec<u8>,
+    over: bool,
+}
+
+impl TextSplitter {
+    fn push(&mut self, data: &[u8], limit: usize) -> Vec<Result<Vec<u8>, ()>> {
+        let mut out = Vec::new();
+        for &byte in data {
+            if byte == 0 {
+                let text = std::mem::take(&mut self.buf);
+                out.push(if std::mem::take(&mut self.over) { Err(()) } else { Ok(text) });
+            } else if !self.over {
+                if self.buf.len() >= limit {
+                    self.over = true;
+                    self.buf = Vec::new();
+                } else {
+                    self.buf.push(byte);
+                }
+            }
+        }
+        out
+    }
 }
 
 impl SystemHost {
@@ -73,7 +127,47 @@ impl SystemHost {
             display: "wayland-0".to_owned(),
             clipboard_flag: PathBuf::from("/run/myvm/clipboard.off"),
             app_log: PathBuf::from("/run/myvm/apps.log"),
+            clip: Arc::default(),
         }
+    }
+
+    /// Keep `clip` in step with the clipboard until the process ends: one long-running `wl-paste --watch`, started
+    /// again after a pause when it exits (the compositor restarted, or is not up yet). While it is down the cache is
+    /// empty and reads go to `wl-paste` directly.
+    fn start_clipboard_watcher(&self) {
+        if self.clip.started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let host = self.clone();
+        thread::spawn(move || {
+            loop {
+                host.watch_clipboard_once();
+                host.clip.put(None);
+                thread::sleep(WATCH_RESTART);
+            }
+        });
+    }
+
+    fn watch_clipboard_once(&self) {
+        let mut cmd = self.command("wl-paste");
+        cmd.args(["--type", "text", "--watch", "sh", "-c", "cat; printf '\\0'"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let Ok(mut child) = cmd.spawn() else { return };
+        let Some(mut out) = child.stdout.take() else { return };
+        let mut splitter = TextSplitter::default();
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = out.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            for text in splitter.push(&chunk[..n], CLIPBOARD_MAX_BYTES) {
+                self.clip.put(Some(text.map_err(|()| HostError::TooLarge)));
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     fn command(&self, program: &str) -> Command {
@@ -256,6 +350,32 @@ impl Host for SystemHost {
     }
 
     fn clipboard_get(&self) -> Result<Vec<u8>, HostError> {
+        if let Some(cached) = self.clip.get() {
+            return cached;
+        }
+        let read = self.clipboard_read();
+        // Seed the cache from this read, then let the watcher keep it current.
+        if self.clip.started.load(Ordering::Acquire) {
+            // The watcher is down for now: its next start will fill the cache again.
+        } else if let Ok(bytes) = &read {
+            self.clip.put(Some(Ok(bytes.clone())));
+        }
+        self.start_clipboard_watcher();
+        read
+    }
+
+    fn clipboard_set(&self, text: &[u8]) -> Result<(), HostError> {
+        self.feed("wl-copy", &[], text, CLIPBOARD_TIMEOUT)?;
+        if self.clip.get().is_some() {
+            self.clip.put(Some(Ok(text.to_vec())));
+        }
+        Ok(())
+    }
+}
+
+impl SystemHost {
+    /// Read the clipboard with a fresh `wl-paste`.
+    fn clipboard_read(&self) -> Result<Vec<u8>, HostError> {
         let args = ["--no-newline".to_owned(), "--type".to_owned(), "text".to_owned()];
         let mut cmd = self.command("wl-paste");
         cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -274,10 +394,6 @@ impl Host for SystemHost {
         let (stderr, _) = err.join().unwrap_or_default();
         let stderr = String::from_utf8_lossy(&stderr).into_owned();
         if stderr.contains("No selection") { Ok(Vec::new()) } else { Err(HostError::Failed(format!("wl-paste failed: {}", stderr.trim()))) }
-    }
-
-    fn clipboard_set(&self, text: &[u8]) -> Result<(), HostError> {
-        self.feed("wl-copy", &[], text, CLIPBOARD_TIMEOUT)
     }
 }
 
@@ -356,6 +472,23 @@ mod tests {
 
         let (kept, over) = read_in_thread::<Cursor<Vec<u8>>>(None, 4).join().unwrap();
         assert!(kept.is_empty() && !over);
+    }
+
+    #[test]
+    fn the_watcher_output_splits_into_texts_at_the_nul() {
+        let mut s = TextSplitter::default();
+        assert!(s.push(b"hel", 100).is_empty());
+        let out = s.push(b"lo\0two\0thr", 100);
+        assert_eq!(out, vec![Ok(b"hello".to_vec()), Ok(b"two".to_vec())]);
+        assert_eq!(s.push(b"ee\0", 100), vec![Ok(b"three".to_vec())]);
+        assert_eq!(s.push(b"\0", 100), vec![Ok(Vec::new())], "an empty text is a text");
+    }
+
+    #[test]
+    fn a_watcher_text_over_the_limit_is_an_error_and_the_next_one_is_fine() {
+        let mut s = TextSplitter::default();
+        assert_eq!(s.push(b"abcdef\0ok\0", 4), vec![Err(()), Ok(b"ok".to_vec())]);
+        assert_eq!(s.push(b"abcd\0", 4), vec![Ok(b"abcd".to_vec())], "exactly the limit is allowed");
     }
 
     #[test]
