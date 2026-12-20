@@ -1184,3 +1184,35 @@ API forward's listener every 2 ms; it now polls every 10 ms when only listeners 
 16 ms after 2 s without a frame (was 8 ms). The vCPU share comes from guest timer interrupts (about 118 Hyper-V timer
 events a second per vCPU and as many function-call IPIs), which needs a guest-side look (tick rate, what wakes the
 CPUs).
+
+## 22. Phases 3a, 4a, 4b, 3a-2, 5b-1: live results and decisions (2026-12-20)
+
+Results documents: `docs/phase3a-results.md`, `docs/phase4a-results.md`, `docs/phase4b-results.md`,
+`docs/phase3a2-results.md`, `docs/phase5b1-results.md`; the Phase 5 choices are in `docs/phase5-decisions.md`.
+
+**Verified live (real engine, mouse and CLI):**
+- Settings popover: scale 100/125/150/200 % and Dark/Light apply at once, are saved in `/data/settings.json` on the
+  `myvm-dock-data` volume, and survive a restart of the dock container. F11 toggles full screen and back.
+- Desktop agent (4a): `agent status`, `screenshot`, `windows`, `clipboard get|set`, `launch`, `mode` all work against the
+  real desktop; `mode 1600 1000` changed the output (`wlr-randr` parser is right, `current` is found).
+- Chinese input (R13): Ctrl+Space then `su3` committed one character in the Docker Hub search field, drawn with Noto
+  Sans CJK TC (face 3 of the Alpine collection); search results with Chinese descriptions draw correctly.
+- Firefox quick app: runs from the catalogue; "Open" with no Firefox shows the amber line and "Open the Firefox app",
+  which opens the catalogue filtered to Firefox.
+
+**Found by the live check and fixed:**
+1. The settings could not be saved: `/data` on the volume was owned by root and the dock runs as `app` ("Permission
+   denied (os error 13)"). The image now creates `/data` owned by `app`, and `ensure_dock` chowns it as root for volumes
+   that already exist (`fix_data_owner`).
+2. `agent windows` was always empty: `lswt -c ta` separates the fields with a comma, not a tab. Parser and tests fixed.
+3. "Open" showed Firefox's own dialog "already running, but not responding": on Wayland a second `firefox <url>` can only
+   reach the running one over DBus. The Firefox app now starts a session bus (`dbus-daemon` on a fixed socket) and sets
+   `MOZ_DBUS_REMOTE=1`; verified: the link opens as a new tab in the running window.
+4. That tab said "Unable to connect" for `localhost:8080`: the browser container had its own network, so `localhost` was
+   itself. Firefox and Chromium now run on the engine's network (`network_mode: host`).
+
+**Decisions:** shared folders are 9P over TCP (crate `crates/p9`, 5b-1 merged; engine mount and UI are 5b-2); virtio-gpu is
+not built (see `docs/phase5-decisions.md`).
+
+**Not verified live yet:** unused-image cleanup window and auto-prune (3a-2), clipboard sync (4b), the stale amber
+Keep note, Chromium and the other browsers' DBus-less Open, the idle-CPU effect of the 10 ms / 16 ms polling changes.
