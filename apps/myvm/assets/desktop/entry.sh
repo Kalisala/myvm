@@ -73,6 +73,9 @@ touch $XDG_RUNTIME_DIR/ready
 if [ -e /dev/snd ]; then
   mkdir -p /run/myvm/pulse && chown pulse:pulse /run/myvm/pulse && chmod 0755 /run/myvm/pulse
   rm -f /run/myvm/pulse/native
+  # A restarted container keeps its filesystem, so the last run's pid file is still there. Another process now has that
+  # pid, and PulseAudio refuses to start ("Daemon already running") and the sound state stays unreadable.
+  rm -f /run/pulse/pid /var/run/pulse/pid
   cat > /etc/pulse/myvm.pa <<'PULSE_PA'
 load-module module-alsa-sink device=plughw:0,0
 load-module module-native-protocol-unix socket=/run/myvm/pulse/native auth-anonymous=1

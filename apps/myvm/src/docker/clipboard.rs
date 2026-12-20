@@ -114,7 +114,12 @@ fn run(config: &Path, display: &DisplayController, stop: &AtomicBool) {
 
 /// One pass: read the Windows clipboard, and poll the desktop when it is due.
 fn tick(sync: &mut ClipboardSync, link: &mut Link, settings: Settings, since_start: Duration, now: Instant) {
-    match win::read_text() {
+    let sequence = win::sequence();
+    let read = match &link.host_read {
+        Some((seen, text)) if sequence != 0 && *seen == sequence => Ok(text.clone()),
+        _ => win::read_text().inspect(|text| link.host_read = Some((sequence, text.clone()))),
+    };
+    match read {
         Ok(text) => {
             if link.host_note.ok() {
                 log::info!("clipboard sync: the Windows clipboard works again");
@@ -143,6 +148,9 @@ struct Link {
     last_poll: Option<Instant>,
     agent_note: Note,
     host_note: Note,
+    /// The Windows clipboard's text as last read, with the sequence number it had. While the number is the same the
+    /// clipboard has not changed, and the next tick does not open it.
+    host_read: Option<(u32, Option<String>)>,
 }
 
 impl Link {
@@ -150,6 +158,7 @@ impl Link {
         self.agent = None;
         self.backoff_until = None;
         self.last_poll = None;
+        self.host_read = None;
     }
 
     fn guest_due(&self, now: Instant) -> bool {
@@ -296,7 +305,8 @@ pub fn text_to_utf16(text: &str) -> Vec<u16> {
 mod win {
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+        OpenClipboard, SetClipboardData,
     };
     use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
     use windows::Win32::System::Ole::CF_UNICODETEXT;
@@ -305,6 +315,12 @@ mod win {
 
     /// The clipboard format for text, as the API takes it.
     const FORMAT: u32 = CF_UNICODETEXT.0 as u32;
+
+    /// The clipboard's change counter: it moves whenever any app changes the clipboard. 0 means it cannot be read.
+    pub fn sequence() -> u32 {
+        // SAFETY: a plain query with no arguments.
+        unsafe { GetClipboardSequenceNumber() }
+    }
 
     /// The Windows clipboard's text. `Ok(None)` when it holds no text. `Err` when another app holds the clipboard or a
     /// call failed; nothing was read in that case.
@@ -378,6 +394,10 @@ mod win {
 
 #[cfg(not(windows))]
 mod win {
+    pub fn sequence() -> u32 {
+        0
+    }
+
     pub fn read_text() -> Result<Option<String>, String> {
         Err("the Windows clipboard is only available on Windows".to_owned())
     }
