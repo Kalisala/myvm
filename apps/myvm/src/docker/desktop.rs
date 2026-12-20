@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use super::api::{self, ContainerAction, ContainerSpec, ContainerSummary};
 use super::dock;
 use super::keyboard;
+use super::prune::prune_old_builds;
 use super::tar::TarBuilder;
 use super::{DockerProgress, GUEST_API_PORT};
 // The terminal helpers live in dockerkit so the Linux dock can open terminals too; these re-exports
@@ -309,6 +310,8 @@ pub fn desktop_status(port: u16, ime: bool) -> DesktopStatus {
 /// it off the UI thread.
 pub fn ensure_desktop(port: u16, setup: &DesktopSetup, progress: &mut dyn FnMut(DockerProgress)) -> Result<(), String> {
     let tag = desktop_image_tag(setup.ime);
+    // Set when this call builds the image or creates the container, so the older builds can go once it runs.
+    let mut replaced = false;
     if !api::image_exists(port, &tag) {
         progress(DockerProgress::Info(
             "building the desktop image (the first time takes a few minutes)…".to_owned(),
@@ -323,6 +326,7 @@ pub fn ensure_desktop(port: u16, setup: &DesktopSetup, progress: &mut dyn FnMut(
         let args = desktop_build_args(setup.ime);
         api::build_image_with_args(port, &tag, &args, &context, &mut |line| progress(DockerProgress::Log(line)))
             .map_err(|e| format!("build the desktop image: {e}"))?;
+        replaced = true;
     }
 
     let existing = find_desktop(port)?;
@@ -344,6 +348,7 @@ pub fn ensure_desktop(port: u16, setup: &DesktopSetup, progress: &mut dyn FnMut(
             progress(DockerProgress::Info("creating and starting the desktop container…".to_owned()));
             api::create_container(port, &desktop_spec(setup))?;
             api::container_action(port, DESKTOP_CONTAINER, ContainerAction::Start)?;
+            replaced = true;
         }
     }
 
@@ -370,6 +375,9 @@ pub fn ensure_desktop(port: u16, setup: &DesktopSetup, progress: &mut dyn FnMut(
             return Err(message);
         }
         thread::sleep(READY_POLL);
+    }
+    if replaced {
+        prune_old_builds(port, progress);
     }
     progress(DockerProgress::Info("the desktop is ready".to_owned()));
     Ok(())

@@ -28,6 +28,7 @@ use dockerkit::ui_state::{
     SearchDebounce, check_env_rows, check_port_rows, delete_target, image_label, logs_refresh_due, resolve_open,
     size_mib,
 };
+use crate::cleanup_window::CleanupWindow;
 use crate::commit_window::CommitWindow;
 use crate::compose_window::ComposeWindow;
 use crate::container_editor::ContainerEditor;
@@ -35,7 +36,7 @@ use crate::dockerfile_window::DockerfileWindow;
 use crate::file_editor::FileEditor;
 use crate::install_window::InstallWindow;
 use crate::host;
-use crate::i18n::{self, ComposeLabel, Locale};
+use crate::i18n::{self, CleanupLabel, ComposeLabel, Locale};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::widgets::{notice_line, strip_terminal_codes};
@@ -126,6 +127,9 @@ pub enum AppsRequest {
     CommitContainer { id: String, name: String },
     /// Open the Dockerfile window: write a Dockerfile and build it into an image (see `dockerfile_window`).
     BuildImage,
+    /// Open the image cleanup window: remove the MyVM images that are superseded and used by no container
+    /// (see `cleanup_window`).
+    OpenImageCleanup,
     /// Run a new container from `image`, with the Docker Hub run form prefilled with it and its ports and environment read.
     RunPrefilled { image: String },
     /// Open the Compose window: the projects in the dock, their files, and their up, down and logs (see `compose_window`).
@@ -296,6 +300,8 @@ pub struct AppsUi {
     commits: Vec<CommitWindow>,
     /// The Dockerfile window, at most one.
     dockerfile: Option<DockerfileWindow>,
+    /// The image cleanup window, at most one.
+    cleanup: Option<CleanupWindow>,
     /// The Compose window, at most one.
     compose: Option<ComposeWindow>,
     /// Set in the dock, which runs inside the engine: the gallery then says the engine is not answering, not that
@@ -821,6 +827,12 @@ impl AppsUi {
         if let Some(window) = &mut self.dockerfile {
             window.poll();
         }
+        if let Some(window) = &mut self.cleanup {
+            window.poll();
+            if window.take_images_changed() {
+                self.images = None;
+            }
+        }
         if let Some(window) = &mut self.compose {
             window.poll(ctx);
         }
@@ -960,6 +972,10 @@ impl AppsUi {
             AppsRequest::BuildImage => match &mut self.dockerfile {
                 Some(window) => window.raise(),
                 None => self.dockerfile = Some(DockerfileWindow::start(ctx, port)),
+            },
+            AppsRequest::OpenImageCleanup => match &mut self.cleanup {
+                Some(window) => window.raise(),
+                None => self.cleanup = Some(CleanupWindow::start(ctx, port)),
             },
             AppsRequest::RunPrefilled { image } => {
                 self.window_open = true;
@@ -1282,6 +1298,12 @@ impl AppsUi {
         }
         if self.compose.as_ref().is_some_and(|window| !window.is_open()) {
             self.compose = None;
+        }
+        if let Some(window) = &mut self.cleanup {
+            window.show(ctx);
+        }
+        if self.cleanup.as_ref().is_some_and(|window| !window.is_open()) {
+            self.cleanup = None;
         }
         if self.dockerfile.as_ref().is_some_and(|window| !window.is_open()) {
             self.dockerfile = None;
@@ -2164,6 +2186,9 @@ impl AppsUi {
             }
             if ui.add_enabled(running, egui::Button::new(l.pick("Build image…", "建置映像檔…"))).clicked() {
                 requests.push(AppsRequest::BuildImage);
+            }
+            if ui.add_enabled(running, egui::Button::new(i18n::cleanup_label(l, CleanupLabel::Open))).clicked() {
+                requests.push(AppsRequest::OpenImageCleanup);
             }
             if self.images_task.is_some() {
                 ui.spinner();

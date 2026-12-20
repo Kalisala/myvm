@@ -20,6 +20,7 @@ pub mod agent;
 pub mod desktop;
 pub mod dock;
 pub mod keyboard;
+pub mod prune;
 pub mod publish;
 pub mod run;
 pub mod shell;

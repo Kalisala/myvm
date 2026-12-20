@@ -36,7 +36,8 @@ use dockerkit::files::{FileError, PathProblem, Persistence, ProblemKind as FileP
 use dockerkit::recreate::RecreateStep;
 use dockerkit::state::EngineView;
 use dockerkit::templates::{AppTemplate, OpenSpec};
-use dockerkit::ui_state::RunStage;
+use dockerkit::image_cleanup::{Reason, RemoveFailure, RowStatus, Summary};
+use dockerkit::ui_state::{RunStage, size_mib};
 
 /// Supported UI locales.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1942,6 +1943,199 @@ pub fn pull_policy_label(l: Locale, policy: PullPolicy) -> &'static str {
     }
 }
 
+/// The short labels and fixed sentences of the image cleanup window. Each has an en-US and a zh-TW text in
+/// [`cleanup_label`]. The sentences with numbers or names are the functions below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupLabel {
+    Open,
+    Title,
+    Intro,
+    Reading,
+    NothingToClean,
+    Image,
+    Size,
+    Created,
+    Why,
+    Status,
+    DanglingGroup,
+    DanglingNote,
+    Remove,
+    Back,
+    Close,
+    Waiting,
+    Removing,
+    Removed,
+    ConfirmNote,
+    ConfirmRemove,
+    Running,
+    NoTag,
+    NotLatest,
+}
+
+impl CleanupLabel {
+    /// Every label, for the completeness test.
+    pub const ALL: &'static [CleanupLabel] = &[
+        CleanupLabel::Open,
+        CleanupLabel::Title,
+        CleanupLabel::Intro,
+        CleanupLabel::Reading,
+        CleanupLabel::NothingToClean,
+        CleanupLabel::Image,
+        CleanupLabel::Size,
+        CleanupLabel::Created,
+        CleanupLabel::Why,
+        CleanupLabel::Status,
+        CleanupLabel::DanglingGroup,
+        CleanupLabel::DanglingNote,
+        CleanupLabel::Remove,
+        CleanupLabel::Back,
+        CleanupLabel::Close,
+        CleanupLabel::Waiting,
+        CleanupLabel::Removing,
+        CleanupLabel::Removed,
+        CleanupLabel::ConfirmNote,
+        CleanupLabel::ConfirmRemove,
+        CleanupLabel::Running,
+        CleanupLabel::NoTag,
+        CleanupLabel::NotLatest,
+    ];
+}
+
+/// The text of a cleanup label.
+pub fn cleanup_label(l: Locale, label: CleanupLabel) -> &'static str {
+    use CleanupLabel as C;
+    let (en, zh) = match label {
+        C::Open => ("Clean up…", "清理…"),
+        C::Title => ("Clean up images", "清理映像檔"),
+        C::Intro => (
+            "MyVM keeps the newest image of each build. The older ones below are used by no container. Removing them frees disk space; MyVM rebuilds an image when it needs it.",
+            "MyVM 會保留每種建置的最新映像檔。下列較舊的映像檔沒有任何容器使用。移除可釋出磁碟空間；需要時 MyVM 會重新建置。",
+        ),
+        C::Reading => ("Reading the images and containers…", "正在讀取映像檔與容器…"),
+        C::NothingToClean => (
+            "Nothing to clean up. Each MyVM image is the newest of its build, or a container uses it.",
+            "沒有需要清理的項目。每個 MyVM 映像檔都是該建置的最新版本，或正被容器使用。",
+        ),
+        C::Image => ("Image", "映像檔"),
+        C::Size => ("Size", "大小"),
+        C::Created => ("Created", "建立"),
+        C::Why => ("Why", "原因"),
+        C::Status => ("Status", "狀態"),
+        C::DanglingGroup => ("Untagged layers (no name)", "未命名的映像層（無標籤）"),
+        C::DanglingNote => (
+            "Left by builds that have no name. Off by default: tick them only when you know they are not needed.",
+            "由沒有名稱的建置留下。預設不選；確定不需要時才勾選。",
+        ),
+        C::Remove => ("Remove selected…", "移除所選…"),
+        C::Back => ("Back", "返回"),
+        C::Close => ("Close", "關閉"),
+        C::Waiting => ("Waiting", "等待中"),
+        C::Removing => ("Removing…", "移除中…"),
+        C::Removed => ("Removed", "已移除"),
+        C::ConfirmNote => (
+            "They are removed from the engine. MyVM can rebuild the dock, the desktop and the apps, and each rebuild takes a few minutes.",
+            "它們會從引擎移除。MyVM 可以重新建置 dock、桌面與應用程式，每次重建需要幾分鐘。",
+        ),
+        C::ConfirmRemove => ("Remove", "移除"),
+        C::Running => (
+            "Removing the images. Keep this window open until it finishes.",
+            "正在移除映像檔，完成前請保持此視窗開啟。",
+        ),
+        C::NoTag => ("No tag", "沒有標籤"),
+        C::NotLatest => ("Not myvm/dock-build:latest", "不是 myvm/dock-build:latest"),
+    };
+    l.pick(en, zh)
+}
+
+/// "1 image", "3 images" in en-US; "3 個映像檔" in zh-TW.
+fn count_images(l: Locale, n: usize) -> String {
+    match l {
+        Locale::EnUs if n == 1 => "1 image".to_owned(),
+        Locale::EnUs => format!("{n} images"),
+        Locale::ZhTw => format!("{n} 個映像檔"),
+    }
+}
+
+/// The line under the list: how many are ticked and how much they may free.
+pub fn cleanup_selected_text(l: Locale, count: usize, size_bytes: u64) -> String {
+    let size = size_mib(size_bytes);
+    match l {
+        Locale::EnUs => format!("{} selected, up to {size}.", count_images(l, count)),
+        Locale::ZhTw => format!("已選 {}，最多 {size}。", count_images(l, count)),
+    }
+}
+
+/// The confirm step's question.
+pub fn cleanup_confirm_title(l: Locale, count: usize, size_bytes: u64) -> String {
+    let size = size_mib(size_bytes);
+    match l {
+        Locale::EnUs => format!("Remove {} (up to {size})?", count_images(l, count)),
+        Locale::ZhTw => format!("移除 {}（最多 {size}）？", count_images(l, count)),
+    }
+}
+
+/// The line when the images could not be read.
+pub fn cleanup_load_failed_text(l: Locale, reason: &str) -> String {
+    match l {
+        Locale::EnUs => format!("Could not read the images: {reason}"),
+        Locale::ZhTw => format!("無法讀取映像檔：{reason}"),
+    }
+}
+
+/// Why an image is offered.
+pub fn cleanup_reason_text(l: Locale, reason: &Reason) -> String {
+    match reason {
+        Reason::Dangling => cleanup_label(l, CleanupLabel::NoTag).to_owned(),
+        Reason::Superseded { repo } if repo == dockerkit::image_cleanup::DOCK_BUILD_REPO => {
+            cleanup_label(l, CleanupLabel::NotLatest).to_owned()
+        }
+        Reason::Superseded { repo } => match l {
+            Locale::EnUs => format!("An older build of {repo}"),
+            Locale::ZhTw => format!("{repo} 的舊版建置"),
+        },
+    }
+}
+
+/// Why a removal failed. The engine's own text passes through unchanged.
+pub fn cleanup_failure_text(l: Locale, failure: &RemoveFailure) -> String {
+    match failure {
+        RemoveFailure::InUse => l
+            .pick(
+                "A container uses this image, so the engine kept it.",
+                "有容器正在使用此映像檔，引擎因此保留它。",
+            )
+            .to_owned(),
+        RemoveFailure::Engine(text) => text.clone(),
+    }
+}
+
+/// The text of a row's status.
+pub fn cleanup_row_status_text(l: Locale, status: &RowStatus) -> String {
+    match status {
+        RowStatus::Waiting => cleanup_label(l, CleanupLabel::Waiting).to_owned(),
+        RowStatus::Removing => cleanup_label(l, CleanupLabel::Removing).to_owned(),
+        RowStatus::Removed => cleanup_label(l, CleanupLabel::Removed).to_owned(),
+        RowStatus::Failed(failure) => cleanup_failure_text(l, failure),
+    }
+}
+
+/// The result after a run: what was removed and how much it may have freed, then the failures.
+pub fn cleanup_summary_text(l: Locale, summary: &Summary) -> String {
+    let freed = size_mib(summary.freed);
+    let removed = match l {
+        Locale::EnUs => format!("Removed {}, freeing up to {freed}.", count_images(l, summary.removed)),
+        Locale::ZhTw => format!("已移除 {}，最多釋出 {freed}。", count_images(l, summary.removed)),
+    };
+    if summary.failed == 0 {
+        return removed;
+    }
+    let failed = match l {
+        Locale::EnUs => format!("{} could not be removed.", count_images(l, summary.failed)),
+        Locale::ZhTw => format!("{} 無法移除。", count_images(l, summary.failed)),
+    };
+    format!("{removed} {failed}")
+}
+
 /// The line that says a project was deleted.
 pub fn delete_done_text(l: Locale, project: &str) -> String {
     match l {
@@ -2792,5 +2986,90 @@ mod dock_text_tests {
     fn the_scale_labels_are_the_percentages() {
         assert_eq!(scale_choice_text(100), "100%");
         assert_eq!(scale_choice_text(200), "200%");
+    }
+
+    fn assert_translated(en: &str, zh: &str, what: &str) {
+        assert!(!en.is_empty() && !zh.is_empty(), "{what}: empty text");
+        assert_ne!(en, zh, "{what}: the zh-TW text must differ from the en-US one");
+    }
+
+    #[test]
+    fn every_cleanup_label_has_a_zh_tw_text() {
+        for label in CleanupLabel::ALL {
+            assert_translated(
+                cleanup_label(Locale::EnUs, *label),
+                cleanup_label(Locale::ZhTw, *label),
+                &format!("{label:?}"),
+            );
+        }
+    }
+
+    #[test]
+    fn every_cleanup_reason_and_failure_has_both_texts() {
+        use dockerkit::image_cleanup::DOCK_BUILD_REPO;
+        let reasons = [
+            Reason::Dangling,
+            Reason::Superseded { repo: "myvm/dock".to_owned() },
+            Reason::Superseded { repo: DOCK_BUILD_REPO.to_owned() },
+        ];
+        for reason in &reasons {
+            assert_translated(
+                &cleanup_reason_text(Locale::EnUs, reason),
+                &cleanup_reason_text(Locale::ZhTw, reason),
+                &format!("{reason:?}"),
+            );
+        }
+        assert!(cleanup_reason_text(Locale::EnUs, &reasons[1]).contains("myvm/dock"));
+        assert!(cleanup_reason_text(Locale::ZhTw, &reasons[1]).contains("myvm/dock"));
+        let in_use = RemoveFailure::InUse;
+        assert_translated(
+            &cleanup_failure_text(Locale::EnUs, &in_use),
+            &cleanup_failure_text(Locale::ZhTw, &in_use),
+            "InUse",
+        );
+        let engine = RemoveFailure::Engine("Docker said: no such image".into());
+        assert_eq!(cleanup_failure_text(Locale::EnUs, &engine), "Docker said: no such image");
+        assert_eq!(cleanup_failure_text(Locale::ZhTw, &engine), "Docker said: no such image");
+    }
+
+    #[test]
+    fn the_cleanup_sentences_carry_their_numbers_in_both_locales() {
+        assert_eq!(cleanup_selected_text(Locale::EnUs, 1, 300 << 20), "1 image selected, up to 300 MB.");
+        assert_eq!(cleanup_selected_text(Locale::EnUs, 3, 0), "3 images selected, up to 0 MB.");
+        assert_eq!(cleanup_selected_text(Locale::ZhTw, 3, 1 << 20), "已選 3 個映像檔，最多 1 MB。");
+        assert_eq!(cleanup_confirm_title(Locale::EnUs, 2, 750 << 20), "Remove 2 images (up to 750 MB)?");
+        assert_eq!(cleanup_confirm_title(Locale::ZhTw, 2, 750 << 20), "移除 2 個映像檔（最多 750 MB）？");
+        assert!(cleanup_load_failed_text(Locale::ZhTw, "no engine").contains("no engine"));
+        assert_eq!(cleanup_load_failed_text(Locale::EnUs, "no engine"), "Could not read the images: no engine");
+        let summary = Summary { removed: 2, failed: 1, freed: 1 << 30 };
+        assert_eq!(
+            cleanup_summary_text(Locale::EnUs, &summary),
+            "Removed 2 images, freeing up to 1024 MB. 1 image could not be removed."
+        );
+        assert_eq!(
+            cleanup_summary_text(Locale::ZhTw, &Summary { removed: 1, failed: 0, freed: 2 << 20 }),
+            "已移除 1 個映像檔，最多釋出 2 MB。"
+        );
+        assert_eq!(
+            cleanup_summary_text(Locale::EnUs, &Summary { removed: 1, failed: 0, freed: 2 << 20 }),
+            "Removed 1 image, freeing up to 2 MB."
+        );
+    }
+
+    #[test]
+    fn every_cleanup_row_status_has_a_text_in_both_locales() {
+        let statuses = [
+            RowStatus::Waiting,
+            RowStatus::Removing,
+            RowStatus::Removed,
+            RowStatus::Failed(RemoveFailure::InUse),
+        ];
+        for status in &statuses {
+            assert_translated(
+                &cleanup_row_status_text(Locale::EnUs, status),
+                &cleanup_row_status_text(Locale::ZhTw, status),
+                &format!("{status:?}"),
+            );
+        }
     }
 }

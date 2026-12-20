@@ -23,6 +23,7 @@ use serde_json::Value;
 use super::api::{self, ContainerAction, ContainerSpec, ContainerSummary};
 use super::desktop::{asset_hash, desktop_access, desktop_image_tag};
 use super::tar::TarBuilder;
+use super::prune::prune_old_builds;
 use super::{DockerProgress, GUEST_API_PORT};
 
 /// The dock's container name (shared with the file tools in dockerkit).
@@ -257,6 +258,8 @@ fn ensure_dock_with(
     api::create_container(port, &dock_spec(&tag))?;
     api::container_action(port, DOCK_CONTAINER, ContainerAction::Start)?;
     fix_data_owner(port, progress);
+    // The container runs from the image it was just given, so the older dock and desktop builds can go (best effort).
+    prune_old_builds(port, progress);
     Ok(DockStatus::Running)
 }
 

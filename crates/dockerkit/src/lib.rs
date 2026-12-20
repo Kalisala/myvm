@@ -21,6 +21,7 @@ pub mod editor_state;
 pub mod file_editor_state;
 pub mod files;
 pub mod hub;
+pub mod image_cleanup;
 pub mod log_buffer;
 pub mod open_link;
 pub mod pkgmgr;
