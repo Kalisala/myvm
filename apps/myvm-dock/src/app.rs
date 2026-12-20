@@ -1,4 +1,10 @@
-//! The dock's window: a top bar (title, engine status, settings and language), the containers table, the images
+        if self.sound_available != Some(true) || self.sound_state.is_some() {
+            return;
+        }
+        if Instant::now() < self.sound_next_read {
+            ctx.request_repaint_after(SOUND_RETRY);
+            return;
+        }//! The dock's window: a top bar (title, engine status, settings and language), the containers table, the images
 //! section and the apps gallery. The table, the gallery and the images are the shared `dockui` UI; this module feeds
 //! them the engine's state and carries out the requests they record.
 //!
@@ -41,6 +47,8 @@ use crate::sound::{self, SoundEvent};
 
 /// How often the poller reads the engine.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How often the dock tries to read the desktop's sound again while no read has worked.
+const SOUND_RETRY: Duration = Duration::from_secs(5);
 
 /// The latest snapshot, shared between the poller (writer) and the UI (reader).
 type Shared = Arc<Mutex<Arc<Snapshot>>>;
@@ -99,6 +107,10 @@ pub struct DockApp {
     sound_available: Option<bool>,
     sound_state: Option<SinkState>,
     sound_draft: Option<u8>,
+    /// When the next state read may start while none has succeeded yet (the sound server can come up after the dock).
+    sound_next_read: Instant,
+    /// Whether a failed read was already shown as a notice, so the retries do not repeat it.
+    sound_failure_shown: bool,
     /// The Desktop popover's state: the windows and the picture, read while the popover is open.
     desktop: DesktopView,
     /// The picture as a texture, decoded again when a read brings a new one.
@@ -148,6 +160,8 @@ impl DockApp {
             sound_available: None,
             sound_state: None,
             sound_draft: None,
+            sound_next_read: Instant::now() + SOUND_RETRY,
+            sound_failure_shown: false,
             desktop: DesktopView::new(),
             picture: Picture::default(),
             desktop_tx,
@@ -199,13 +213,38 @@ impl DockApp {
                 SoundEvent::State(Ok(state)) => {
                     self.sound_state = Some(state);
                     self.sound_draft = None;
+                    self.sound_failure_shown = false;
                 }
                 SoundEvent::State(Err(error)) => {
                     self.sound_draft = None;
-                    self.notify(false, format!("{} {error}", i18n::dock_label(l, DockLabel::SoundFailed)));
+                    self.sound_next_read = Instant::now() + SOUND_RETRY;
+                    // The retries below run on their own, so the notice is shown once, not at every try.
+                    if !self.sound_failure_shown {
+                        self.sound_failure_shown = true;
+                        self.notify(false, format!("{} {error}", i18n::dock_label(l, DockLabel::SoundFailed)));
+                    }
                 }
             }
         }
+    }
+
+    /// While the desktop has sound but no state has been read, try again every few seconds: the sound server may have
+    /// started after the dock's first tries ran out, or been restarted.
+    fn retry_sound_read(&mut self, ctx: &egui::Context) {
+        if self.sound_available != Some(true) || self.sound_state.is_some() {
+            return;
+        }
+        if Instant::now() < self.sound_next_read {
+            ctx.request_repaint_after(SOUND_RETRY);
+            return;
+        }
+        // Wait a whole period for the answer before the next try, so one slow read is never doubled.
+        self.sound_next_read = Instant::now() + SOUND_RETRY;
+        let port = self.config.port;
+        let repaint = ctx.clone();
+        sound::spawn_state_job(move || sound::read_state(port), self.sound_sender.clone(), move || {
+            repaint.request_repaint()
+        });
     }
 
     /// Make a sound change in the desktop on a thread, and read the state back. The result arrives as a sound event.
@@ -605,6 +644,7 @@ impl eframe::App for DockApp {
         }
         self.poll_jobs();
         self.poll_sound();
+        self.retry_sound_read(ctx);
         self.poll_desktop(ctx);
         let snapshot: Arc<Snapshot> = self.shared.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let state = snapshot.engine_state();

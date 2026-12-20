@@ -71,10 +71,10 @@ touch $XDG_RUNTIME_DIR/ready
 # app reaches it at /tmp/myvm-desktop/pulse/native. Anonymous access is allowed because only the containers on this PC
 # can reach the socket, as with the Wayland socket. A failure is logged, and the desktop is ready either way.
 if [ -e /dev/snd ]; then
-  mkdir -p /run/myvm/pulse && chmod 0755 /run/myvm/pulse
+  mkdir -p /run/myvm/pulse && chown pulse:pulse /run/myvm/pulse && chmod 0755 /run/myvm/pulse
   rm -f /run/myvm/pulse/native
   cat > /etc/pulse/myvm.pa <<'PULSE_PA'
-load-module module-alsa-sink
+load-module module-alsa-sink device=plughw:0,0
 load-module module-native-protocol-unix socket=/run/myvm/pulse/native auth-anonymous=1
 load-module module-always-sink
 PULSE_PA
