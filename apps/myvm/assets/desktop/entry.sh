@@ -66,5 +66,18 @@ chmod 1777 /tmp/.X11-unix 2>/dev/null; chmod 666 /tmp/.X11-unix/X0 2>/dev/null
 # The marker the host waits for: clients may connect only once the socket is world-writable, and a client
 # that starts between the bind and the chmod fails with "Could not find wayland compositor".
 touch $XDG_RUNTIME_DIR/ready
+# The desktop agent (phase 4a): the host's control channel, started once labwc is up and only when the image has its
+# binary. The token is written first, mode 600, and the host reads it with an exec. The agent restarts a few times if
+# it exits, so a failed start (a port clash, say) does not leave the desktop without one. Its output goes to agent.log.
+if [ -x /usr/local/bin/myvm-agent ]; then
+  head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > /run/myvm/agent.token
+  chmod 600 /run/myvm/agent.token
+  (
+    for i in 1 2 3 4 5; do
+      /usr/local/bin/myvm-agent >>/run/myvm/agent.log 2>&1
+      sleep 2
+    done
+  ) &
+fi
 sh /poller.sh &
 wait $LAB

@@ -16,6 +16,7 @@ pub use dockerkit::common::{
     Stage,
 };
 pub use dockerkit::{api, desktop_ui_state, hub, tar, templates};
+pub mod agent;
 pub mod desktop;
 pub mod dock;
 pub mod keyboard;
@@ -51,7 +52,8 @@ pub const USAGE: &str = "usage:
   myvm docker run <app-or-image> [--port HOST:CONTAINER] [--env NAME=VALUE]
                      [--name <container>] [--engine docker]
   myvm docker shell <container> [--cmd <program>] [--name docker]
-  myvm docker desktop enable|disable|status|open|term <container>|layout <xkb|auto> [--name docker]";
+  myvm docker desktop enable|disable|status|open|term <container>|layout <xkb|auto> [--name docker]
+  myvm docker agent status|windows|screenshot <file.png>|clipboard get|clipboard set <text>|launch <argv...>|mode <w> <h> [--name docker]";
 
 /// Alpine cloud image the engine VM is built from (x86_64, tiny, qcow2).
 const ALPINE_VERSION: &str = "3.25.1";
@@ -130,6 +132,7 @@ pub fn docker_cmd(args: &[String]) -> ExitCode {
         "run" => return run::run_cmd(rest),
         "apps" => return run::apps_cmd(rest),
         "desktop" => return desktop_cmd(rest),
+        "agent" => return agent::agent_cmd(rest),
         "start" | "stop" | "status" | "env" => {
             let name = match parse_name(rest) {
                 Ok(name) => name,

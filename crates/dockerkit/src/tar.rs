@@ -139,7 +139,8 @@ pub fn read_back(archive: &[u8]) -> Vec<(String, u32, Vec<u8>)> {
         check[148..156].fill(b' ');
         let sum: u32 = check.iter().map(|&b| u32::from(b)).sum();
         assert_eq!(u64::from(sum), parse_octal_for_tests(&header[148..155]), "checksum of an entry");
-        assert_eq!(header[156], b'0');
+        // Regular files ('0') and directories ('5', written by add_dir; their size is 0, so no data follows).
+        assert!(header[156] == b'0' || header[156] == b'5', "typeflag {}", char::from(header[156]));
         assert_eq!(&header[257..263], b"ustar\0");
 
         let name_end = header[..100].iter().position(|&b| b == 0).unwrap_or(100);

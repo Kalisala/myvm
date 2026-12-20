@@ -1,0 +1,32 @@
+# Builds the desktop agent (myvm-agent, phase 4a) inside Alpine, so a Windows host needs no Linux toolchain. It is
+# std-only apart from serde_json (already in the workspace), and the binary is statically linked against musl, so the
+# desktop image needs nothing more than its own Alpine libc.
+#
+# The build context is assembled by scripts/build-agent.ps1: a generated workspace with the one crate (apps/myvm-agent),
+# the root Cargo.lock, and the crate's sources. The last stage is the binary alone; the script copies it out with
+# `docker create` and `docker cp`.
+#
+#   docker build -f Dockerfile.agent-build -t myvm/agent-build <context>
+
+FROM rust:alpine AS build
+RUN apk add --no-cache musl-dev gcc binutils
+WORKDIR /src
+ENV RUSTFLAGS="-C target-feature=+crt-static" CARGO_BUILD_JOBS=2
+
+# Layer 1: the dependency tree. A stub source stands in for the crate, so an edit to the source rebuilds only the crate.
+COPY Cargo.toml Cargo.lock ./
+COPY apps/myvm-agent/Cargo.toml apps/myvm-agent/Cargo.toml
+RUN mkdir -p apps/myvm-agent/src \
+ && echo '' > apps/myvm-agent/src/lib.rs \
+ && echo 'fn main() {}' > apps/myvm-agent/src/main.rs \
+ && cargo build --release -p myvm-agent
+
+# Layer 2: the real sources. The copied files may be older than the stubs, so they are touched first.
+COPY apps/myvm-agent/src apps/myvm-agent/src
+RUN find apps -type f -exec touch {} + \
+ && cargo build --release -p myvm-agent \
+ && strip --strip-unneeded target/release/myvm-agent
+
+# The export stage holds the binary and nothing else.
+FROM scratch AS export
+COPY --from=build /src/target/release/myvm-agent /myvm-agent

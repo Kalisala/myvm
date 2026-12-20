@@ -1,0 +1,12 @@
+[package]
+name = "myvm-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The control agent inside the desktop container (doc section 3.8, phase 4a). It serves the host over HTTP on the
+# guest's port. The HTTP server is hand-written on std::net (strict limits, see src/http.rs); serde_json, which the
+# workspace already uses, parses the small request bodies. It is built inside Alpine by
+# apps/myvm/assets/desktop/Dockerfile.agent-build (scripts/build-agent.ps1).
+[dependencies]
+serde_json.workspace = true
