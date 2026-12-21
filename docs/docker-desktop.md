@@ -1497,3 +1497,6 @@ also reads 0.72 with the VM silent, because other apps on this PC are using the 
 proves nothing; the per-session meter in 22.13 is the discriminating one). So the signal leaves the VM, is routed to an
 unmuted, non-zero-volume device and is not blocked on the way. That the speakers or headphones behind that device make it
 audible is the one thing left that needs ears.
+
+**Sound confirmed by ear (2026-12-21):** the user started `myvm-firefox`, played a YouTube Short in the desktop and
+reported that it sounds normal. This closes the last open item of 22.13 and 22.14.
