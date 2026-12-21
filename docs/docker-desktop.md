@@ -1471,3 +1471,22 @@ display window (`SetCursorPos` works) and called `DoDragDrop` with a file-drop l
 a test window in this sandbox, and `DoDragDrop` without a real button press never returns, so no drop was delivered.
 The copy path behind the drop (`copy-in`, collision names, folders) is verified; the `WindowEvent::DroppedFile` wiring
 is winit's own OLE drop target and is not exercised by this session.
+
+### 22.14 Clipboard sync (4b) and file drop (4c), verified live
+
+The sandbox of the coding session blocks `OpenClipboard` and synthetic mouse input, so these two were run with the
+sandbox switched off for those commands only (the user agreed to that). The engine was restarted that way too, so the
+clipboard bridge inside `myvm.exe` could use the Windows clipboard.
+
+**4b, both directions** (display window open, `clipboard_sync = true`):
+- Windows `Set-Clipboard "host-to-guest-4b-ALPHA"`, 4 s later `myvm docker agent clipboard get` returned exactly that.
+- In the desktop container `printf "guest-to-host-4b-BETA 你好" | wl-copy`, 4 s later Windows `Get-Clipboard` returned
+  `guest-to-host-4b-BETA 你好`.
+
+**4c, drop onto the window:** a WinForms drag source (scratchpad `drop.ps1`) pressed the left button over its own window,
+dragged to the middle of the MyVM display window and released there. `DoDragDrop` returned `Copy`; the cursor at release
+was over the `myvm.exe` window (pid check), and `real-drop-unique.txt` appeared in `/srv/myvm/inbox` in the dock container
+within 3 s. Two earlier attempts failed only because LINE's always-on-top Qt windows sat over the drag source or the
+target, so the press or the drop went to them; the script now looks for a clear spot first.
+
+What is still not checked by a person: that sound is audible on the speakers (the Windows mixer shows the signal, 22.13).
