@@ -1490,3 +1490,10 @@ within 3 s. Two earlier attempts failed only because LINE's always-on-top Qt win
 target, so the press or the drop went to them; the script now looks for a clear spot first.
 
 What is still not checked by a person: that sound is audible on the speakers (the Windows mixer shows the signal, 22.13).
+
+**Sound, one step further (22.13 follow-up):** the default Windows playback endpoint that the VM's audio session renders to
+was not muted (`muted=False`) and had master volume 46 %; its device-level peak was 1.0 while the VM played noise (it
+also reads 0.72 with the VM silent, because other apps on this PC are using the same endpoint, so the endpoint meter alone
+proves nothing; the per-session meter in 22.13 is the discriminating one). So the signal leaves the VM, is routed to an
+unmuted, non-zero-volume device and is not blocked on the way. That the speakers or headphones behind that device make it
+audible is the one thing left that needs ears.
