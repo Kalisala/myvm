@@ -1486,7 +1486,7 @@ clipboard bridge inside `myvm.exe` could use the Windows clipboard.
 **4c, drop onto the window:** a WinForms drag source (scratchpad `drop.ps1`) pressed the left button over its own window,
 dragged to the middle of the MyVM display window and released there. `DoDragDrop` returned `Copy`; the cursor at release
 was over the `myvm.exe` window (pid check), and `real-drop-unique.txt` appeared in `/srv/myvm/inbox` in the dock container
-within 3 s. Two earlier attempts failed only because LINE's always-on-top Qt windows sat over the drag source or the
+within 3 s. Two earlier attempts failed only because another app's always-on-top windows sat over the drag source or the
 target, so the press or the drop went to them; the script now looks for a clear spot first.
 
 What is still not checked by a person: that sound is audible on the speakers (the Windows mixer shows the signal, 22.13).
